@@ -1,0 +1,148 @@
+name: ai-creator
+
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: ai-creator-backend
+    restart: unless-stopped
+    environment:
+      PORT: "3000"
+      DATABASE_URL: postgresql://${POSTGRES_USER:-ai_creator}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-ai_creator}?schema=public
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-ai_creator}
+      POSTGRES_USER: ${POSTGRES_USER:-ai_creator}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      OLLAMA_BASE_URL: http://ollama:11434
+      OLLAMA_TEXT_MODEL: ${OLLAMA_TEXT_MODEL:-qwen2.5:3b}
+      COMFYUI_ENABLED: ${COMFYUI_ENABLED:-false}
+      COMFYUI_BASE_URL: http://comfyui:8188
+      COMFYUI_WORKFLOW_PATH: ${COMFYUI_WORKFLOW_PATH:-}
+      ESPEAK_EXECUTABLE_PATH: ${ESPEAK_EXECUTABLE_PATH:-espeak-ng}
+      ESPEAK_VOICE: ${ESPEAK_VOICE:-en}
+      ESPEAK_WORDS_PER_MINUTE: ${ESPEAK_WORDS_PER_MINUTE:-150}
+      MEDIA_STORAGE_PATH: /data/storage
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://127.0.0.1:4200,http://localhost:4200}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      OWNER_EMAIL: ${OWNER_EMAIL:-}
+      OWNER_PASSWORD: ${OWNER_PASSWORD:-}
+      OWNER_NAME: ${OWNER_NAME:-}
+    ports:
+      - "127.0.0.1:${BACKEND_PORT:-3000}:3000"
+    volumes:
+      - media_storage:/data/storage
+      - ./comfyui-workflows:/data/comfyui/workflows:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      ollama:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:3000/api/v1/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks: [creator-net]
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    container_name: ai-creator-frontend
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${FRONTEND_PORT:-4200}:4200"
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks: [creator-net]
+
+  postgres:
+    image: postgres:17-alpine
+    container_name: ai-creator-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-ai_creator}
+      POSTGRES_USER: ${POSTGRES_USER:-ai_creator}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ai_creator} -d ${POSTGRES_DB:-ai_creator}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks: [creator-net]
+
+  redis:
+    image: redis:7-alpine
+    container_name: ai-creator-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "512mb", "--maxmemory-policy", "noeviction"]
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks: [creator-net]
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: ai-creator-ollama
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${OLLAMA_PORT:-11434}:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    # Docker Desktop GPU passthrough requires NVIDIA support in WSL2/Docker Desktop.
+    # If this prevents startup, remove the gpus line and run Ollama on CPU for now.
+    gpus: all
+    environment:
+      OLLAMA_KEEP_ALIVE: ${OLLAMA_KEEP_ALIVE:-5m}
+      OLLAMA_NUM_PARALLEL: "1"
+    healthcheck:
+      test: ["CMD-SHELL", "ollama list >/dev/null 2>&1"]
+      interval: 20s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    networks: [creator-net]
+
+  # Optional image-generation service. Start it only after Docker GPU passthrough
+  # has been verified. This community image is not an official ComfyUI image.
+  comfyui:
+    image: yanwk/comfyui-boot:cu130-slim-v2
+    container_name: ai-creator-comfyui
+    profiles: ["image-generation"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${COMFYUI_PORT:-8188}:8188"
+    volumes:
+      - comfyui_data:/root
+    gpus: all
+    networks: [creator-net]
+
+networks:
+  creator-net:
+    name: ai-creator-net
+    driver: bridge
+
+volumes:
+  postgres_data:
+  redis_data:
+  ollama_data:
+  comfyui_data:
+  media_storage:

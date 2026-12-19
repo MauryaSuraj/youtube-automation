@@ -1,0 +1,343 @@
+import {
+  BadRequestException,
+  Injectable,
+  NotFoundException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
+import { CalendarStatus, IdeaStatus, Prisma } from '@prisma/client';
+import { PrismaService } from '../prisma/prisma.service';
+import { OllamaTextProvider } from '../ai/ollama-text-provider';
+import { CreateCompetitorDto } from './dto/competitor.dto';
+import { CreateResearchDto } from './dto/research.dto';
+import { UpdateIdeaDto } from './dto/idea.dto';
+import { CreateCalendarDto } from './dto/calendar.dto';
+import { ResearchIdeaResult, ResearchIdeaSchema } from './research.schema';
+
+@Injectable()
+export class ResearchService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly ollama: OllamaTextProvider,
+  ) {}
+
+  async competitors(ownerId: string, channelId: string) {
+    await this.ensureChannel(ownerId, channelId);
+    return this.prisma.channelCompetitor.findMany({
+      where: { channelId },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  async createCompetitor(ownerId: string, channelId: string, dto: CreateCompetitorDto) {
+    await this.ensureChannel(ownerId, channelId);
+    return this.prisma.channelCompetitor.create({
+      data: { channelId, ...dto },
+    });
+  }
+
+  async deleteCompetitor(ownerId: string, channelId: string, competitorId: string) {
+    await this.ensureChannel(ownerId, channelId);
+    const competitor = await this.prisma.channelCompetitor.findFirst({
+      where: { id: competitorId, channelId },
+    });
+    if (!competitor) throw new NotFoundException('Competitor not found');
+    await this.prisma.channelCompetitor.delete({ where: { id: competitorId } });
+  }
+
+  async createResearch(ownerId: string, channelId: string, dto: CreateResearchDto) {
+    const channel = await this.ensureChannel(ownerId, channelId);
+    const modelName = dto.model?.trim() || 'qwen2.5:3b';
+    const competitors = await this.prisma.channelCompetitor.findMany({
+      where: { channelId },
+      select: { name: true, niche: true, notes: true, youtubeChannelId: true },
+    });
+
+    const run = await this.prisma.researchRun.create({
+      data: {
+        ownerId,
+        channelId,
+        prompt: dto.prompt,
+        status: 'RUNNING',
+        modelName,
+      },
+    });
+
+    if (dto.sources?.length) {
+      await this.prisma.researchSource.createMany({
+        data: dto.sources.map((source) => ({
+          runId: run.id,
+          title: source.title,
+          url: source.url,
+          snippet: source.snippet,
+          sourceType: 'manual',
+          verified: false,
+        })),
+      });
+    }
+
+    const prompt = [
+      'You are a YouTube content research assistant.',
+      'Return exactly one valid JSON object and no markdown.',
+      'Do not invent YouTube statistics, views, subscribers, or competitor metrics.',
+      'All score values are AI estimates from 0 to 100 and must be clearly treated as estimates.',
+      `Channel: ${channel.name}`,
+      `Language: ${channel.language}`,
+      `Niche: ${channel.niche ?? 'Not specified'}`,
+      `Sub-niche: ${channel.subNiche ?? 'Not specified'}`,
+      `Audience: ${channel.targetAudience ?? 'General audience'}`,
+      `Format: ${channel.contentFormat ?? 'YouTube video'}`,
+      `Research request: ${dto.prompt}`,
+      competitors.length
+        ? `Known competitors: ${JSON.stringify(competitors)}`
+        : 'Known competitors: none provided',
+      dto.sources?.length
+        ? `Verified/manual sources supplied: ${dto.sources.map((source) => source.title || source.url || 'source').join(', ')}`
+        : 'No verified sources supplied.',
+      'Produce 6 to 10 original topic ideas.',
+      'productionComplexity must be an integer from 1 to 5.',
+      'JSON shape: {"ideas":[{"title":"...","description":"...","rationale":"...","productionComplexity":3,"relevance":80,"demand":70,"feasibility":75,"freshness":65,"keywords":["..."]}]}',
+    ].join('\n');
+
+    try {
+      const result = await this.ollama.generate({
+        model: modelName,
+        prompt,
+        temperature: 0.35,
+        timeoutMs: 300_000,
+        numPredict: 5000,
+        repeatPenalty: 1.12,
+        repeatLastN: 64,
+        numCtx: 8192,
+        formatSchema: {
+          type: 'object',
+          properties: {
+            ideas: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  title: { type: 'string' },
+                  description: { type: 'string' },
+                  rationale: { type: 'string' },
+                  productionComplexity: { type: 'integer', minimum: 1, maximum: 5 },
+                  relevance: { type: 'number' },
+                  demand: { type: 'number' },
+                  feasibility: { type: 'number' },
+                  freshness: { type: 'number' },
+                  keywords: { type: 'array', items: { type: 'string' } },
+                },
+                required: [
+                  'title',
+                  'description',
+                  'rationale',
+                  'productionComplexity',
+                  'relevance',
+                  'demand',
+                  'feasibility',
+                  'freshness',
+                  'keywords',
+                ],
+              },
+            },
+          },
+          required: ['ideas'],
+        },
+      });
+
+      const parsed = this.parseResearchJson(result.text);
+      await this.persistIdeas(ownerId, channelId, run.id, channel.language, parsed);
+      return this.prisma.researchRun.findUnique({
+        where: { id: run.id },
+        include: {
+          sources: true,
+          ideas: {
+            include: { scores: true, keywords: true },
+            orderBy: { estimatedScore: 'desc' },
+          },
+        },
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Research generation failed';
+      await this.prisma.researchRun.update({
+        where: { id: run.id },
+        data: { status: 'FAILED', errorMessage: message, completedAt: new Date() },
+      });
+      if (error instanceof BadRequestException) throw error;
+      if (error instanceof ServiceUnavailableException) throw error;
+      throw new BadRequestException(message);
+    }
+  }
+
+  async runs(ownerId: string, channelId: string) {
+    await this.ensureChannel(ownerId, channelId);
+    return this.prisma.researchRun.findMany({
+      where: { ownerId, channelId },
+      include: {
+        sources: true,
+        ideas: {
+          include: { scores: true, keywords: true },
+          orderBy: { estimatedScore: 'desc' },
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  async ideas(ownerId: string, channelId: string) {
+    await this.ensureChannel(ownerId, channelId);
+    return this.prisma.contentIdea.findMany({
+      where: { ownerId, channelId },
+      include: { scores: true, keywords: true },
+      orderBy: [{ estimatedScore: 'desc' }, { createdAt: 'desc' }],
+    });
+  }
+
+  async updateIdea(ownerId: string, ideaId: string, dto: UpdateIdeaDto) {
+    const idea = await this.prisma.contentIdea.findFirst({
+      where: { id: ideaId, ownerId },
+    });
+    if (!idea) throw new NotFoundException('Content idea not found');
+    return this.prisma.contentIdea.update({
+      where: { id: ideaId },
+      data: { status: dto.status ?? idea.status },
+      include: { scores: true, keywords: true },
+    });
+  }
+
+  async calendar(ownerId: string, channelId: string) {
+    await this.ensureChannel(ownerId, channelId);
+    return this.prisma.contentCalendar.findMany({
+      where: { ownerId, channelId },
+      include: { idea: true },
+      orderBy: { plannedDate: 'asc' },
+    });
+  }
+
+  async createCalendar(ownerId: string, channelId: string, dto: CreateCalendarDto) {
+    await this.ensureChannel(ownerId, channelId);
+    if (dto.ideaId) {
+      const idea = await this.prisma.contentIdea.findFirst({
+        where: { id: dto.ideaId, ownerId, channelId },
+      });
+      if (!idea) throw new NotFoundException('Content idea not found');
+    }
+    return this.prisma.contentCalendar.create({
+      data: {
+        ownerId,
+        channelId,
+        ideaId: dto.ideaId,
+        title: dto.title,
+        plannedDate: new Date(dto.plannedDate),
+        timezone: dto.timezone ?? 'UTC',
+        status: dto.status ?? CalendarStatus.PLANNED,
+        notes: dto.notes,
+      },
+      include: { idea: true },
+    });
+  }
+
+  private async persistIdeas(
+    ownerId: string,
+    channelId: string,
+    runId: string,
+    language: string,
+    result: ResearchIdeaResult,
+  ): Promise<void> {
+    await this.prisma.$transaction(async (transaction) => {
+      for (const idea of result.ideas) {
+        const total =
+          idea.relevance * 0.35 +
+          idea.demand * 0.25 +
+          idea.feasibility * 0.25 +
+          idea.freshness * 0.15;
+        const created = await transaction.contentIdea.create({
+          data: {
+            ownerId,
+            channelId,
+            researchRunId: runId,
+            title: idea.title,
+            description: idea.description,
+            rationale: idea.rationale,
+            language,
+            status: IdeaStatus.SUGGESTED,
+            productionComplexity: idea.productionComplexity,
+            estimatedScore: Math.round(total * 100) / 100,
+            isEstimate: true,
+          },
+        });
+        await transaction.topicScore.create({
+          data: {
+            ideaId: created.id,
+            relevance: idea.relevance,
+            demand: idea.demand,
+            feasibility: idea.feasibility,
+            freshness: idea.freshness,
+            totalScore: Math.round(total * 100) / 100,
+            scoringVersion: 'v1',
+            explanation:
+              'Estimated from relevance 35%, demand 25%, feasibility 25%, and freshness 15%.',
+          },
+        });
+        if (idea.keywords.length) {
+          await transaction.keyword.createMany({
+            data: idea.keywords.map((term) => ({
+              ideaId: created.id,
+              term,
+              intent: null,
+              isEstimate: true,
+            })),
+          });
+        }
+      }
+      await transaction.researchRun.update({
+        where: { id: runId },
+        data: { status: 'COMPLETED', completedAt: new Date() },
+      });
+    });
+  }
+
+  private parseResearchJson(text: string): ResearchIdeaResult {
+    let cleaned = text.trim()
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/i, '');
+    const first = cleaned.indexOf('{');
+    const last = cleaned.lastIndexOf('}');
+    if (first >= 0 && last > first) cleaned = cleaned.slice(first, last + 1);
+    cleaned = cleaned.replace(/,\s*([}\]])/g, '$1');
+    try {
+      const parsed = JSON.parse(cleaned) as {
+        ideas?: Array<Record<string, unknown>>;
+      };
+      if (parsed.ideas) {
+        for (const idea of parsed.ideas) {
+          if (typeof idea.productionComplexity === 'number') {
+            idea.productionComplexity = Math.max(
+              1,
+              Math.min(5, Math.round(idea.productionComplexity)),
+            );
+          }
+          for (const field of ['relevance', 'demand', 'feasibility', 'freshness']) {
+            if (typeof idea[field] === 'number') {
+              idea[field] = Math.max(0, Math.min(100, idea[field] as number));
+            }
+          }
+        }
+      }
+      return ResearchIdeaSchema.parse(parsed);
+    } catch (error) {
+      throw new BadRequestException(
+        error instanceof Error
+          ? `Research response validation failed: ${error.message}`
+          : 'Research response validation failed',
+      );
+    }
+  }
+
+  private async ensureChannel(ownerId: string, channelId: string) {
+    const channel = await this.prisma.channel.findFirst({
+      where: { id: channelId, ownerId },
+    });
+    if (!channel) throw new NotFoundException('Channel not found');
+    return channel;
+  }
+}

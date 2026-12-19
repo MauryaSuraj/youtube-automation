@@ -1,0 +1,27 @@
+export interface TextGenerationRequest {
+  model: string;
+  prompt: string;
+  temperature?: number;
+  timeoutMs?: number;
+  numPredict?: number;
+  repeatPenalty?: number;
+  repeatLastN?: number;
+  numCtx?: number;
+  formatSchema?: Record<string, unknown>;
+}
+
+export interface TextGenerationResult {
+  text: string;
+  model: string;
+  promptTokens: number;
+  completionTokens: number;
+  durationMs: number;
+}
+
+export interface TextGenerationProvider {
+  readonly name: string;
+  readonly supportedCapabilities: readonly string[];
+  healthCheck(): Promise<{ status: 'healthy' | 'unhealthy'; detail?: string }>;
+  listModels(): Promise<string[]>;
+  generate(request: TextGenerationRequest): Promise<TextGenerationResult>;
+}

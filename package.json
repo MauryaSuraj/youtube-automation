@@ -1,0 +1,15 @@
+{
+  "name": "ai-creator",
+  "private": true,
+  "workspaces": [
+    "backend",
+    "frontend"
+  ],
+  "scripts": {
+    "build": "npm run build --workspace=backend",
+    "test": "npm run test --workspace=backend",
+    "test:e2e": "npm run test:e2e --workspace=backend",
+    "start:backend": "npm run start:dev --workspace=backend",
+    "start:frontend": "npm run start --workspace=frontend"
+  }
+}

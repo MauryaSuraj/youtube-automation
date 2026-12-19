@@ -1,0 +1,42 @@
+export interface ImageGenerationRequest {
+  prompt: string;
+  negativePrompt?: string;
+  width?: number;
+  height?: number;
+  characterReferencePaths?: string[];
+}
+
+export interface ImageGenerationResult {
+  providerName: string;
+  providerModel?: string;
+  relativePath: string;
+  mimeType: string;
+  metadata: Record<string, unknown>;
+}
+
+export interface VoiceGenerationRequest {
+  text: string;
+  language: string;
+  voiceModelPath?: string;
+  speaker?: string;
+}
+
+export interface VoiceGenerationResult {
+  providerName: string;
+  providerModel?: string;
+  relativePath: string;
+  mimeType: string;
+  metadata: Record<string, unknown>;
+}
+
+export interface ImageGenerationProvider {
+  readonly name: string;
+  healthCheck(): Promise<{ status: 'healthy' | 'unhealthy'; detail?: string }>;
+  generate(request: ImageGenerationRequest): Promise<ImageGenerationResult>;
+}
+
+export interface VoiceGenerationProvider {
+  readonly name: string;
+  healthCheck(): Promise<{ status: 'healthy' | 'unhealthy'; detail?: string }>;
+  generate(request: VoiceGenerationRequest): Promise<VoiceGenerationResult>;
+}

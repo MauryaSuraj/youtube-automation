@@ -1,0 +1,19 @@
+import { Routes } from '@angular/router';
+
+export const routes: Routes = [
+  { path: '', pathMatch: 'full', redirectTo: 'dashboard' },
+  { path: 'dashboard', loadComponent: () => import('./pages/dashboard-page.component').then(m => m.DashboardPageComponent) },
+  { path: 'channels', loadComponent: () => import('./pages/channels-page.component').then(m => m.ChannelsPageComponent) },
+  { path: 'research', loadComponent: () => import('./pages/research-page.component').then(m => m.ResearchPageComponent) },
+  { path: 'calendar', loadComponent: () => import('./pages/calendar-page.component').then(m => m.CalendarPageComponent) },
+  { path: 'studio', loadComponent: () => import('./pages/studio-page.component').then(m => m.StudioPageComponent) },
+  { path: 'characters', loadComponent: () => import('./pages/characters-page.component').then(m => m.CharactersPageComponent) },
+  { path: 'production', loadComponent: () => import('./pages/production-page.component').then(m => m.ProductionPageComponent) },
+  { path: 'media', loadComponent: () => import('./pages/media-page.component').then(m => m.MediaPageComponent) },
+  { path: 'approvals', loadComponent: () => import('./pages/approvals-page.component').then(m => m.ApprovalsPageComponent) },
+  { path: 'publishing', loadComponent: () => import('./pages/placeholders.component').then(m => m.PublishingPageComponent) },
+  { path: 'analytics', loadComponent: () => import('./pages/placeholders.component').then(m => m.AnalyticsPageComponent) },
+  { path: 'providers', loadComponent: () => import('./pages/providers-page.component').then(m => m.ProvidersPageComponent) },
+  { path: 'settings', loadComponent: () => import('./pages/placeholders.component').then(m => m.SettingsPageComponent) },
+  { path: '**', redirectTo: 'dashboard' },
+];

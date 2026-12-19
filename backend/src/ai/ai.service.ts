@@ -1,0 +1,362 @@
+import {
+  BadRequestException,
+  Injectable,
+  NotFoundException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
+import { Prisma } from '@prisma/client';
+import { PrismaService } from '../prisma/prisma.service';
+import { OllamaTextProvider } from './ollama-text-provider';
+import { TextGenerationResult } from './text-generation-provider.interface';
+import { GenerateScriptDto } from './dto/generate-script.dto';
+import { GeneratedScript, GeneratedScriptSchema } from './script.schema';
+
+@Injectable()
+export class AiService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly ollama: OllamaTextProvider,
+  ) {}
+
+  async discoverModels(ownerId: string) {
+    const health = await this.ollama.healthCheck();
+    if (health.status !== 'healthy') {
+      return {
+        provider: this.ollama.name,
+        status: health.status,
+        detail: health.detail,
+        models: [],
+      };
+    }
+
+    const modelNames = await this.ollama.listModels();
+    let provider = await this.prisma.aiProvider.findUnique({
+      where: { name: 'ollama' },
+    });
+
+    if (!provider) {
+      provider = await this.prisma.aiProvider.create({
+        data: {
+          name: 'ollama',
+          baseUrl: process.env.OLLAMA_BASE_URL ?? 'http://ollama:11434',
+          status: 'ACTIVE',
+        },
+      });
+    }
+
+    await this.prisma.$transaction(async (transaction) => {
+      for (const modelName of modelNames) {
+        await transaction.aiModel.upsert({
+          where: {
+            providerId_name: {
+              providerId: provider!.id,
+              name: modelName,
+            },
+          },
+          create: {
+            providerId: provider!.id,
+            name: modelName,
+            modelType: 'text',
+            metadata: {},
+            isDefault: modelName === 'qwen2.5:3b',
+          },
+          update: {
+            metadata: {},
+            isDefault: modelName === 'qwen2.5:3b',
+          },
+        });
+      }
+    });
+
+    await this.prisma.aiUsageLog.create({
+      data: {
+        ownerId,
+        providerName: 'ollama',
+        modelName: 'discovery',
+        operation: 'model-discovery',
+        success: true,
+      },
+    });
+
+    return {
+      provider: this.ollama.name,
+      status: health.status,
+      models: modelNames,
+    };
+  }
+
+  async getModels() {
+    const provider = await this.prisma.aiProvider.findUnique({
+      where: { name: 'ollama' },
+      include: { models: { orderBy: { name: 'asc' } } },
+    });
+    return provider?.models ?? [];
+  }
+
+  async generateScript(
+    ownerId: string,
+    channelId: string,
+    dto: GenerateScriptDto,
+  ) {
+    const channel = await this.prisma.channel.findFirst({
+      where: { id: channelId, ownerId },
+    });
+    if (!channel) {
+      throw new NotFoundException('Channel not found');
+    }
+
+    const modelName =
+      dto.model?.trim() ||
+      (await this.prisma.aiModel.findFirst({
+        where: {
+          provider: { name: 'ollama' },
+          isDefault: true,
+        },
+      }))?.name ||
+      'qwen2.5:3b';
+
+    const latestPrompt = await this.prisma.promptTemplate.findFirst({
+      where: { channelId, name: 'channel-script' },
+      orderBy: { version: 'desc' },
+      select: { version: true },
+    });
+    const promptTemplate = await this.prisma.promptTemplate.create({
+      data: {
+        channelId,
+        name: 'channel-script',
+        type: 'script-generation',
+        version: (latestPrompt?.version ?? 0) + 1,
+        content: this.buildPrompt(channel, dto),
+      },
+    });
+
+    const startedAt = Date.now();
+    try {
+      const generated = await this.generateValidatedScript({
+        model: modelName,
+        prompt: promptTemplate.content,
+      });
+      const result = generated.result;
+      const parsed = generated.parsed;
+      const script = await this.prisma.$transaction(async (transaction) => {
+        const latest = await transaction.script.findFirst({
+          where: { channelId, ownerId },
+          orderBy: { version: 'desc' },
+          select: { version: true },
+        });
+        const created = await transaction.script.create({
+          data: {
+            ownerId,
+            channelId,
+            title: parsed.title,
+            language: parsed.language,
+            content: parsed as unknown as Prisma.JsonObject,
+            status: 'DRAFT',
+            version: (latest?.version ?? 0) + 1,
+            modelName,
+            promptId: promptTemplate.id,
+          },
+        });
+        await transaction.scriptVersion.create({
+          data: {
+            scriptId: created.id,
+            version: created.version,
+            content: parsed as unknown as Prisma.JsonObject,
+            modelName,
+            promptId: promptTemplate.id,
+          },
+        });
+        await transaction.approval.create({
+          data: {
+            ownerId,
+            entityId: created.id,
+            entityType: 'SCRIPT',
+            status: 'PENDING',
+            version: created.version,
+          },
+        });
+        await transaction.aiUsageLog.create({
+          data: {
+            ownerId,
+            channelId,
+            providerName: 'ollama',
+            modelName,
+            operation: 'script-generation',
+            inputTokens: result.promptTokens,
+            outputTokens: result.completionTokens,
+            durationMs: Date.now() - startedAt,
+            success: true,
+          },
+        });
+        return created;
+      });
+
+      return script;
+    } catch (error) {
+      await this.prisma.aiUsageLog.create({
+        data: {
+          ownerId,
+          channelId,
+          providerName: 'ollama',
+          modelName,
+          operation: 'script-generation',
+          durationMs: Date.now() - startedAt,
+          success: false,
+          errorMessage: error instanceof Error ? error.message : 'Unknown error',
+        },
+      });
+      if (error instanceof BadRequestException) {
+        throw error;
+      }
+      throw error;
+    }
+  }
+
+  async listScripts(ownerId: string, channelId: string) {
+    await this.ensureOwnedChannel(ownerId, channelId);
+    return this.prisma.script.findMany({
+      where: { ownerId, channelId },
+      orderBy: [{ version: 'desc' }, { createdAt: 'desc' }],
+    });
+  }
+
+  private async generateValidatedScript(request: {
+    model: string;
+    prompt: string;
+  }): Promise<{ result: TextGenerationResult; parsed: GeneratedScript }> {
+    try {
+      const result = await this.generateWithRepeatLimitRetry(request);
+      return { result, parsed: this.parseGeneratedJson(result.text) };
+    } catch (error) {
+      if (!(error instanceof BadRequestException)) {
+        throw error;
+      }
+
+      const result = await this.ollama.generate({
+        model: request.model,
+        prompt:
+          `${request.prompt}\n` +
+          'Return a single JSON object only. Use 3 scenes. Do not add commentary or code fences.',
+        temperature: 0.1,
+        timeoutMs: 300_000,
+        numPredict: 5000,
+        repeatPenalty: 1.20,
+        repeatLastN: 128,
+        numCtx: 8192,
+      });
+      return { result, parsed: this.parseGeneratedJson(result.text) };
+    }
+  }
+
+  private async generateWithRepeatLimitRetry(request: {
+    model: string;
+    prompt: string;
+  }): Promise<TextGenerationResult> {
+    try {
+      return await this.ollama.generate({
+        model: request.model,
+        prompt: request.prompt,
+        temperature: 0.35,
+        timeoutMs: 300_000,
+        numPredict: 5000,
+        repeatPenalty: 1.12,
+        repeatLastN: 64,
+        numCtx: 8192,
+      });
+    } catch (error) {
+      if (
+        error instanceof ServiceUnavailableException &&
+        error.message.includes('repeat limit')
+      ) {
+        return this.ollama.generate({
+          model: request.model,
+          prompt:
+            `${request.prompt}\n` +
+            'Keep the output concise: use 3 to 5 scenes only, and stop after valid JSON.',
+          temperature: 0.2,
+          timeoutMs: 300_000,
+          numPredict: 2400,
+          repeatPenalty: 1.18,
+          repeatLastN: 96,
+          numCtx: 8192,
+        });
+      }
+      throw error;
+    }
+  }
+
+  private async ensureOwnedChannel(ownerId: string, channelId: string): Promise<void> {
+    const channel = await this.prisma.channel.findFirst({
+      where: { id: channelId, ownerId },
+      select: { id: true },
+    });
+    if (!channel) {
+      throw new NotFoundException('Channel not found');
+    }
+  }
+
+  private buildPrompt(
+    channel: {
+      name: string;
+      language: string;
+      niche: string | null;
+      subNiche: string | null;
+      targetAudience: string | null;
+      contentFormat: string | null;
+    },
+    dto: GenerateScriptDto,
+  ): string {
+    return [
+      'You are an original YouTube scriptwriter.',
+      'Return exactly one valid JSON object and no markdown.',
+      'Do not invent sources, statistics, or competitor claims.',
+      'Target scene count: 8 to 12 scenes for a 10-minute video; otherwise use 3 to 5 scenes.',
+      `Channel name: ${channel.name}`,
+      `Channel language: ${channel.language}`,
+      `Niche: ${channel.niche ?? 'Not specified'}`,
+      `Sub-niche: ${channel.subNiche ?? 'Not specified'}`,
+      `Target audience: ${channel.targetAudience ?? 'General audience'}`,
+      `Content format: ${channel.contentFormat ?? 'YouTube video'}`,
+      `Topic: ${dto.topic}`,
+      dto.instructions ? `Additional instructions: ${dto.instructions}` : '',
+      '',
+      'JSON shape:',
+      '{"title":"string","language":"language code","summary":"string","scenes":[{"sceneNumber":1,"sceneTitle":"string","durationSeconds":60,"narration":"string","visualDescription":"string"}],"closingCallToAction":"string"}',
+      `Write naturally in ${channel.language}.`,
+    ].filter(Boolean).join('\n');
+  }
+
+  private parseGeneratedJson(text: string): GeneratedScript {
+    let cleaned = text
+      .trim()
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/i, '');
+
+    const firstBrace = cleaned.indexOf('{');
+    const lastBrace = cleaned.lastIndexOf('}');
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      cleaned = cleaned.slice(firstBrace, lastBrace + 1);
+    }
+
+    try {
+      let parsedText = cleaned;
+      try {
+        return GeneratedScriptSchema.parse(JSON.parse(parsedText));
+      } catch (error) {
+        parsedText = parsedText
+          .replace(/,\s*([}\]])/g, '$1')
+          .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, ' ');
+        return GeneratedScriptSchema.parse(JSON.parse(parsedText));
+      }
+    } catch (error) {
+      if (error instanceof SyntaxError) {
+        throw new BadRequestException('Ollama returned invalid JSON');
+      }
+      throw new BadRequestException(
+        error instanceof Error
+          ? `Ollama response validation failed: ${error.message}`
+          : 'Ollama response validation failed',
+      );
+    }
+  }
+}

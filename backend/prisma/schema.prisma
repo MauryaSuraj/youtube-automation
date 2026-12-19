@@ -1,0 +1,685 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  OWNER
+}
+
+enum UserStatus {
+  ACTIVE
+  DISABLED
+}
+
+enum ChannelStatus {
+  ACTIVE
+  PAUSED
+  ARCHIVED
+}
+
+model User {
+  id           String       @id @default(uuid()) @db.Uuid
+  email        String       @unique
+  name         String
+  passwordHash String       @map("password_hash")
+  role         UserRole     @default(OWNER)
+  status       UserStatus   @default(ACTIVE)
+  sessions     Session[]
+  auditLogs    AuditLog[]
+  channels     Channel[]
+  createdAt    DateTime     @default(now()) @map("created_at")
+  updatedAt    DateTime     @updatedAt @map("updated_at")
+
+  @@map("users")
+}
+
+model Session {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @map("user_id") @db.Uuid
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash String    @unique @map("token_hash")
+  csrfHash  String    @map("csrf_hash")
+  expiresAt DateTime  @map("expires_at")
+  revokedAt DateTime? @map("revoked_at")
+  ipAddress String?   @map("ip_address")
+  userAgent String?   @map("user_agent")
+  createdAt DateTime  @default(now()) @map("created_at")
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("sessions")
+}
+
+model AuditLog {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String?  @map("user_id") @db.Uuid
+  user      User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  action    String
+  entityType String  @map("entity_type")
+  entityId  String?  @map("entity_id")
+  metadata  Json?
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([entityType, entityId])
+  @@map("audit_logs")
+}
+
+model Channel {
+  id                   String           @id @default(uuid()) @db.Uuid
+  ownerId              String           @map("owner_id") @db.Uuid
+  owner                User             @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  name                 String
+  youtubeChannelId     String?          @unique @map("youtube_channel_id")
+  description          String?
+  niche                String?
+  subNiche             String?          @map("sub_niche")
+  language             String           @default("en")
+  targetAudience       String?          @map("target_audience")
+  contentFormat        String?          @map("content_format")
+  defaultVideoDuration Int?             @map("default_video_duration")
+  preferredAspectRatio String           @default("16:9") @map("preferred_aspect_ratio")
+  publishingFrequency  String?          @map("publishing_frequency")
+  preferredPublishingDays String[]     @default([]) @map("preferred_publishing_days")
+  preferredPublishingTime String?      @map("preferred_publishing_time")
+  timezone             String           @default("UTC")
+  status               ChannelStatus    @default(ACTIVE)
+  settings             ChannelSettings?
+  branding             ChannelBranding?
+  schedules            ChannelSchedule[]
+  createdAt            DateTime         @default(now()) @map("created_at")
+  updatedAt            DateTime         @updatedAt @map("updated_at")
+
+  @@index([ownerId, status])
+  @@map("channels")
+}
+
+model ChannelSettings {
+  id                 String   @id @default(uuid()) @db.Uuid
+  channelId          String   @unique @map("channel_id") @db.Uuid
+  channel            Channel  @relation(fields: [channelId], references: [id], onDelete: Cascade)
+  seoPreferences     Json     @default("{}") @map("seo_preferences")
+  aiPromptConfig     Json     @default("{}") @map("ai_prompt_config")
+  monetizationEnabled Boolean @default(false) @map("monetization_enabled")
+  createdAt          DateTime @default(now()) @map("created_at")
+  updatedAt          DateTime @updatedAt @map("updated_at")
+
+  @@map("channel_settings")
+}
+
+model ChannelBranding {
+  id           String   @id @default(uuid()) @db.Uuid
+  channelId    String   @unique @map("channel_id") @db.Uuid
+  channel      Channel  @relation(fields: [channelId], references: [id], onDelete: Cascade)
+  logoUrl      String?  @map("logo_url")
+  bannerUrl    String?  @map("banner_url")
+  primaryColor String?  @map("primary_color")
+  secondaryColor String? @map("secondary_color")
+  brandIdentity Json    @default("{}") @map("brand_identity")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  @@map("channel_branding")
+}
+
+model ChannelSchedule {
+  id          String   @id @default(uuid()) @db.Uuid
+  channelId   String   @map("channel_id") @db.Uuid
+  channel     Channel  @relation(fields: [channelId], references: [id], onDelete: Cascade)
+  dayOfWeek   Int      @map("day_of_week")
+  timeLocal   String   @map("time_local")
+  enabled     Boolean  @default(true)
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  @@unique([channelId, dayOfWeek, timeLocal])
+  @@index([channelId, enabled])
+  @@map("channel_schedules")
+}
+
+enum AiProviderStatus {
+  ACTIVE
+  DISABLED
+}
+
+enum ScriptStatus {
+  DRAFT
+  APPROVED
+  ARCHIVED
+}
+
+model AiProvider {
+  id        String           @id @default(uuid()) @db.Uuid
+  name      String           @unique
+  status    AiProviderStatus @default(ACTIVE)
+  baseUrl   String           @map("base_url")
+  createdAt DateTime         @default(now()) @map("created_at")
+  updatedAt DateTime         @updatedAt @map("updated_at")
+  models    AiModel[]
+
+  @@map("ai_providers")
+}
+
+model AiModel {
+  id         String     @id @default(uuid()) @db.Uuid
+  providerId String     @map("provider_id") @db.Uuid
+  provider   AiProvider @relation(fields: [providerId], references: [id], onDelete: Cascade)
+  name       String
+  modelType  String     @default("text") @map("model_type")
+  metadata   Json       @default("{}")
+  isDefault  Boolean    @default(false) @map("is_default")
+  createdAt  DateTime   @default(now()) @map("created_at")
+  updatedAt  DateTime   @updatedAt @map("updated_at")
+
+  @@unique([providerId, name])
+  @@index([modelType, isDefault])
+  @@map("ai_models")
+}
+
+model AiUsageLog {
+  id            String   @id @default(uuid()) @db.Uuid
+  ownerId       String   @map("owner_id") @db.Uuid
+  channelId     String?  @map("channel_id") @db.Uuid
+  providerName  String   @map("provider_name")
+  modelName     String   @map("model_name")
+  operation     String
+  inputTokens   Int      @default(0) @map("input_tokens")
+  outputTokens  Int      @default(0) @map("output_tokens")
+  durationMs    Int      @default(0) @map("duration_ms")
+  success       Boolean  @default(true)
+  errorMessage  String?  @map("error_message")
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  @@index([ownerId, channelId, createdAt])
+  @@map("ai_usage_logs")
+}
+
+model PromptTemplate {
+  id        String   @id @default(uuid()) @db.Uuid
+  channelId String?  @map("channel_id") @db.Uuid
+  name      String
+  type      String
+  content   String
+  version   Int      @default(1)
+  isActive  Boolean  @default(true) @map("is_active")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@unique([channelId, name, version])
+  @@index([type, isActive])
+  @@map("prompt_templates")
+}
+
+model Script {
+  id        String       @id @default(uuid()) @db.Uuid
+  ownerId   String       @map("owner_id") @db.Uuid
+  channelId String       @map("channel_id") @db.Uuid
+  title     String
+  language  String
+  content   Json
+  status    ScriptStatus @default(DRAFT)
+  version   Int          @default(1)
+  modelName String       @map("model_name")
+  promptId  String?      @map("prompt_id") @db.Uuid
+  createdAt DateTime     @default(now()) @map("created_at")
+  updatedAt DateTime     @updatedAt @map("updated_at")
+  versions  ScriptVersion[]
+  scenes    ScriptScene[]
+
+  @@index([channelId, status, createdAt])
+  @@index([ownerId, channelId])
+  @@map("scripts")
+}
+
+enum ResearchRunStatus {
+  PENDING
+  RUNNING
+  COMPLETED
+  FAILED
+}
+
+enum IdeaStatus {
+  SUGGESTED
+  APPROVED
+  REJECTED
+  ARCHIVED
+}
+
+enum CalendarStatus {
+  PLANNED
+  APPROVED
+  IN_PRODUCTION
+  PUBLISHED
+  CANCELLED
+}
+
+model ChannelCompetitor {
+  id           String   @id @default(uuid()) @db.Uuid
+  channelId    String   @map("channel_id") @db.Uuid
+  name         String
+  youtubeUrl   String?  @map("youtube_url")
+  youtubeChannelId String? @map("youtube_channel_id")
+  niche        String?
+  notes        String?
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  @@unique([channelId, name])
+  @@index([channelId])
+  @@map("channel_competitors")
+}
+
+model ResearchRun {
+  id            String            @id @default(uuid()) @db.Uuid
+  ownerId       String            @map("owner_id") @db.Uuid
+  channelId     String            @map("channel_id") @db.Uuid
+  prompt        String
+  status        ResearchRunStatus @default(PENDING)
+  modelName     String?           @map("model_name")
+  errorMessage  String?           @map("error_message")
+  completedAt   DateTime?         @map("completed_at")
+  createdAt     DateTime          @default(now()) @map("created_at")
+  updatedAt     DateTime          @updatedAt @map("updated_at")
+  sources       ResearchSource[]
+  ideas         ContentIdea[]
+
+  @@index([channelId, status, createdAt])
+  @@map("research_runs")
+}
+
+model ResearchSource {
+  id         String   @id @default(uuid()) @db.Uuid
+  runId      String   @map("run_id") @db.Uuid
+  run        ResearchRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  title      String?
+  url        String?
+  snippet    String?
+  sourceType String   @default("manual") @map("source_type")
+  verified   Boolean  @default(false)
+  metadata   Json     @default("{}")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@index([runId, verified])
+  @@map("research_sources")
+}
+
+model ContentIdea {
+  id            String     @id @default(uuid()) @db.Uuid
+  ownerId       String     @map("owner_id") @db.Uuid
+  channelId     String     @map("channel_id") @db.Uuid
+  researchRunId String?    @map("research_run_id") @db.Uuid
+  researchRun   ResearchRun? @relation(fields: [researchRunId], references: [id], onDelete: SetNull)
+  title         String
+  description   String
+  rationale     String
+  language      String     @default("en")
+  status        IdeaStatus @default(SUGGESTED)
+  productionComplexity Int @default(3) @map("production_complexity")
+  estimatedScore Float     @default(0) @map("estimated_score")
+  isEstimate    Boolean    @default(true) @map("is_estimate")
+  createdAt     DateTime   @default(now()) @map("created_at")
+  updatedAt     DateTime   @updatedAt @map("updated_at")
+  scores        TopicScore[]
+  keywords      Keyword[]
+  calendarItems ContentCalendar[]
+
+  @@index([channelId, status, createdAt])
+  @@map("content_ideas")
+}
+
+model TopicScore {
+  id            String      @id @default(uuid()) @db.Uuid
+  ideaId        String      @map("idea_id") @db.Uuid
+  idea          ContentIdea @relation(fields: [ideaId], references: [id], onDelete: Cascade)
+  relevance     Float
+  demand        Float
+  feasibility   Float
+  freshness     Float
+  totalScore    Float       @map("total_score")
+  scoringVersion String     @default("v1") @map("scoring_version")
+  explanation   String
+  createdAt     DateTime    @default(now()) @map("created_at")
+
+  @@index([ideaId, totalScore])
+  @@map("topic_scores")
+}
+
+model Keyword {
+  id       String      @id @default(uuid()) @db.Uuid
+  ideaId   String      @map("idea_id") @db.Uuid
+  idea     ContentIdea @relation(fields: [ideaId], references: [id], onDelete: Cascade)
+  term     String
+  intent   String?
+  isEstimate Boolean   @default(true) @map("is_estimate")
+  createdAt DateTime   @default(now()) @map("created_at")
+
+  @@index([ideaId])
+  @@map("keywords")
+}
+
+model ContentCalendar {
+  id          String         @id @default(uuid()) @db.Uuid
+  ownerId     String         @map("owner_id") @db.Uuid
+  channelId   String         @map("channel_id") @db.Uuid
+  ideaId      String?        @map("idea_id") @db.Uuid
+  idea        ContentIdea?   @relation(fields: [ideaId], references: [id], onDelete: SetNull)
+  title       String
+  plannedDate DateTime       @map("planned_date")
+  timezone    String         @default("UTC")
+  status      CalendarStatus @default(PLANNED)
+  notes       String?
+  createdAt   DateTime       @default(now()) @map("created_at")
+  updatedAt   DateTime       @updatedAt @map("updated_at")
+
+  @@index([channelId, plannedDate, status])
+  @@map("content_calendars")
+}
+
+enum CharacterStatus {
+  DRAFT
+  ACTIVE
+  ARCHIVED
+}
+
+enum ApprovalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  CHANGES_REQUESTED
+}
+
+enum ApprovalEntityType {
+  SCRIPT
+  SCRIPT_SCENE
+  CHARACTER
+}
+
+model ScriptVersion {
+  id        String   @id @default(uuid()) @db.Uuid
+  scriptId  String   @map("script_id") @db.Uuid
+  script    Script   @relation(fields: [scriptId], references: [id], onDelete: Cascade)
+  version   Int
+  content   Json
+  modelName String   @map("model_name")
+  promptId  String?  @map("prompt_id") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@unique([scriptId, version])
+  @@index([scriptId, createdAt])
+  @@map("script_versions")
+}
+
+model ScriptScene {
+  id                   String   @id @default(uuid()) @db.Uuid
+  ownerId              String   @map("owner_id") @db.Uuid
+  channelId            String   @map("channel_id") @db.Uuid
+  scriptId             String   @map("script_id") @db.Uuid
+  sceneNumber          Int      @map("scene_number")
+  sceneTitle           String   @map("scene_title")
+  durationSeconds      Int      @map("duration_seconds")
+  narration            String
+  dialogues            Json     @default("[]")
+  characterIds         String[] @default([]) @map("character_ids")
+  backgroundDescription String? @map("background_description")
+  visualDescription    String   @map("visual_description")
+  cameraDirection      String?  @map("camera_direction")
+  animationDirection   String?  @map("animation_direction")
+  soundEffects         Json     @default("[]") @map("sound_effects")
+  subtitleText         String?  @map("subtitle_text")
+  imagePrompt          String?  @map("image_prompt")
+  continuityNotes      String?  @map("continuity_notes")
+  script               Script   @relation(fields: [scriptId], references: [id], onDelete: Cascade)
+  createdAt            DateTime @default(now()) @map("created_at")
+  updatedAt            DateTime @updatedAt @map("updated_at")
+
+  @@unique([scriptId, sceneNumber])
+  @@index([channelId, scriptId])
+  @@map("script_scenes")
+}
+
+model Character {
+  id          String          @id @default(uuid()) @db.Uuid
+  ownerId     String          @map("owner_id") @db.Uuid
+  channelId   String          @map("channel_id") @db.Uuid
+  name        String
+  description String
+  status      CharacterStatus @default(DRAFT)
+  createdAt   DateTime        @default(now()) @map("created_at")
+  updatedAt   DateTime        @updatedAt @map("updated_at")
+  versions    CharacterVersion[]
+
+  @@unique([channelId, name])
+  @@index([channelId, status])
+  @@map("characters")
+}
+
+model CharacterVersion {
+  id             String   @id @default(uuid()) @db.Uuid
+  characterId    String   @map("character_id") @db.Uuid
+  character      Character @relation(fields: [characterId], references: [id], onDelete: Cascade)
+  version        Int
+  ageDescription String   @map("age_description")
+  appearance     String
+  clothing       String
+  hairstyle      String
+  skinTone       String   @map("skin_tone")
+  personality    String
+  voiceProfile   Json     @default("{}") @map("voice_profile")
+  expressions    Json     @default("[]")
+  poses          Json     @default("[]")
+  approved       Boolean  @default(false)
+  createdAt      DateTime @default(now()) @map("created_at")
+  assets         CharacterAsset[]
+
+  @@unique([characterId, version])
+  @@index([characterId, approved])
+  @@map("character_versions")
+}
+
+model CharacterAsset {
+  id                 String   @id @default(uuid()) @db.Uuid
+  characterVersionId String   @map("character_version_id") @db.Uuid
+  characterVersion   CharacterVersion @relation(fields: [characterVersionId], references: [id], onDelete: Cascade)
+  kind               String
+  relativePath       String   @map("relative_path")
+  mimeType           String   @map("mime_type")
+  metadata           Json     @default("{}")
+  createdAt          DateTime @default(now()) @map("created_at")
+
+  @@index([characterVersionId, kind])
+  @@map("character_assets")
+}
+
+model Approval {
+  id           String             @id @default(uuid()) @db.Uuid
+  ownerId      String             @map("owner_id") @db.Uuid
+  reviewerId   String?            @map("reviewer_id") @db.Uuid
+  entityId     String             @map("entity_id")
+  entityType   ApprovalEntityType @map("entity_type")
+  status       ApprovalStatus     @default(PENDING)
+  version      Int                @default(1)
+  comments     String?
+  reviewedAt   DateTime?          @map("reviewed_at")
+  createdAt    DateTime           @default(now()) @map("created_at")
+  updatedAt    DateTime           @updatedAt @map("updated_at")
+
+  @@index([ownerId, status, entityType])
+  @@index([entityType, entityId, version])
+  @@map("approvals")
+}
+
+enum MediaAssetKind {
+  SCENE_IMAGE
+  CHARACTER_REFERENCE
+  VOICE_AUDIO
+  DIALOGUE_AUDIO
+  SFX
+  PREVIEW
+}
+
+enum MediaAssetStatus {
+  PENDING
+  PROCESSING
+  READY
+  FAILED
+  ARCHIVED
+}
+
+enum MediaJobStatus {
+  QUEUE_PENDING
+  RUNNING
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+model MediaAsset {
+  id          String           @id @default(uuid()) @db.Uuid
+  ownerId     String           @map("owner_id") @db.Uuid
+  channelId   String           @map("channel_id") @db.Uuid
+  scriptId    String?          @map("script_id") @db.Uuid
+  sceneId     String?          @map("scene_id") @db.Uuid
+  characterId String?          @map("character_id") @db.Uuid
+  kind        MediaAssetKind
+  status      MediaAssetStatus @default(PENDING)
+  relativePath String?         @map("relative_path")
+  mimeType    String?          @map("mime_type")
+  providerName String          @map("provider_name")
+  providerModel String?        @map("provider_model")
+  metadata    Json             @default("{}")
+  errorMessage String?         @map("error_message")
+  createdAt   DateTime         @default(now()) @map("created_at")
+  updatedAt   DateTime         @updatedAt @map("updated_at")
+
+  @@index([ownerId, channelId, kind, status])
+  @@index([sceneId, kind])
+  @@index([characterId, kind])
+  @@map("media_assets")
+}
+
+model MediaJob {
+  id            String         @id @default(uuid()) @db.Uuid
+  ownerId       String         @map("owner_id") @db.Uuid
+  channelId     String         @map("channel_id") @db.Uuid
+  scriptId      String?        @map("script_id") @db.Uuid
+  sceneId       String?        @map("scene_id") @db.Uuid
+  queueName     String         @map("queue_name")
+  queueJobId    String         @unique @map("queue_job_id")
+  correlationId String         @map("correlation_id")
+  jobType       String         @map("job_type")
+  status        MediaJobStatus @default(QUEUE_PENDING)
+  progress      Int            @default(0)
+  attempts      Int            @default(0)
+  maxAttempts   Int            @default(3) @map("max_attempts")
+  payload       Json           @default("{}")
+  errorMessage  String?        @map("error_message")
+  startedAt     DateTime?      @map("started_at")
+  completedAt   DateTime?      @map("completed_at")
+  createdAt     DateTime       @default(now()) @map("created_at")
+  updatedAt     DateTime       @updatedAt @map("updated_at")
+
+  @@index([ownerId, channelId, status])
+  @@index([queueName, status])
+  @@index([sceneId, queueName])
+  @@map("media_jobs")
+}
+
+enum RenderProjectStatus {
+  DRAFT
+  QUEUE_PENDING
+  RENDERING
+  READY
+  FAILED
+  CANCELLED
+}
+
+enum RenderOutputType {
+  MP4
+  PREVIEW
+  THUMBNAIL
+  SUBTITLE
+}
+
+model RenderProject {
+  id             String             @id @default(uuid()) @db.Uuid
+  ownerId        String             @map("owner_id") @db.Uuid
+  channelId      String             @map("channel_id") @db.Uuid
+  scriptId       String             @map("script_id") @db.Uuid
+  title          String
+  format         String             @default("landscape")
+  width          Int                @default(1920)
+  height         Int                @default(1080)
+  fps            Int                @default(30)
+  status         RenderProjectStatus @default(DRAFT)
+  timeline       Json               @default("{}")
+  errorMessage   String?            @map("error_message")
+  createdAt      DateTime           @default(now()) @map("created_at")
+  updatedAt      DateTime           @updatedAt @map("updated_at")
+  outputs        RenderOutput[]
+  renderJobs     RenderJob[]
+  qualityChecks  RenderQualityCheck[]
+
+  @@index([ownerId, channelId, status])
+  @@index([scriptId, createdAt])
+  @@map("render_projects")
+}
+
+model RenderJob {
+  id            String             @id @default(uuid()) @db.Uuid
+  projectId     String             @map("project_id") @db.Uuid
+  project       RenderProject      @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  queueJobId    String             @unique @map("queue_job_id")
+  correlationId String             @map("correlation_id")
+  status        MediaJobStatus     @default(QUEUE_PENDING)
+  progress      Int                @default(0)
+  attempts      Int                @default(0)
+  maxAttempts   Int                @default(2) @map("max_attempts")
+  errorMessage  String?            @map("error_message")
+  startedAt     DateTime?          @map("started_at")
+  completedAt   DateTime?          @map("completed_at")
+  createdAt     DateTime           @default(now()) @map("created_at")
+  updatedAt     DateTime           @updatedAt @map("updated_at")
+
+  @@index([projectId, status])
+  @@map("render_jobs")
+}
+
+model RenderOutput {
+  id          String           @id @default(uuid()) @db.Uuid
+  projectId   String           @map("project_id") @db.Uuid
+  project     RenderProject    @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  type        RenderOutputType
+  relativePath String          @map("relative_path")
+  mimeType    String           @map("mime_type")
+  durationSeconds Float?       @map("duration_seconds")
+  width       Int?
+  height      Int?
+  metadata    Json             @default("{}")
+  createdAt   DateTime         @default(now()) @map("created_at")
+
+  @@index([projectId, type])
+  @@map("render_outputs")
+}
+
+model RenderQualityCheck {
+  id          String        @id @default(uuid()) @db.Uuid
+  projectId   String        @map("project_id") @db.Uuid
+  project     RenderProject @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  passed      Boolean
+  codec       String?
+  width       Int?
+  height      Int?
+  fps         Float?
+  durationSeconds Float?    @map("duration_seconds")
+  hasVideo    Boolean       @default(false) @map("has_video")
+  hasAudio    Boolean       @default(false) @map("has_audio")
+  details     Json          @default("{}")
+  createdAt   DateTime      @default(now()) @map("created_at")
+
+  @@index([projectId, passed])
+  @@map("render_quality_checks")
+}

@@ -1,0 +1,333 @@
+import {
+  BadRequestException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import { Prisma } from '@prisma/client';
+import { PrismaService } from '../prisma/prisma.service';
+import { CreateCharacterDto, CharacterAssetDto } from './dto/character.dto';
+import { UpdateSceneDto } from './dto/scene.dto';
+import { ReviewApprovalDto } from './dto/approval.dto';
+
+@Injectable()
+export class CreativeService {
+  constructor(private readonly prisma: PrismaService) {}
+
+  async characters(ownerId: string, channelId: string) {
+    await this.ensureChannel(ownerId, channelId);
+    return this.prisma.character.findMany({
+      where: { ownerId, channelId },
+      include: { versions: { include: { assets: true }, orderBy: { version: 'desc' } } },
+      orderBy: { name: 'asc' },
+    });
+  }
+
+  async createCharacter(ownerId: string, channelId: string, dto: CreateCharacterDto) {
+    await this.ensureChannel(ownerId, channelId);
+    return this.prisma.$transaction(async (transaction) => {
+      const character = await transaction.character.create({
+        data: {
+          ownerId,
+          channelId,
+          name: dto.name.trim(),
+          description: dto.description.trim(),
+          status: dto.status ?? 'DRAFT',
+        },
+      });
+      await transaction.characterVersion.create({
+        data: {
+          characterId: character.id,
+          version: 1,
+          ageDescription: dto.ageDescription ?? 'Fictional character',
+          appearance: dto.appearance ?? 'Not specified',
+          clothing: dto.clothing ?? 'Not specified',
+          hairstyle: dto.hairstyle ?? 'Not specified',
+          skinTone: dto.skinTone ?? 'Not specified',
+          personality: dto.personality ?? dto.description,
+          voiceProfile: (dto.voiceProfile ?? {}) as Prisma.JsonObject,
+          expressions: (dto.expressions ?? []) as Prisma.JsonArray,
+          poses: (dto.poses ?? []) as Prisma.JsonArray,
+          approved: false,
+        },
+      });
+      await transaction.approval.create({
+        data: {
+          ownerId,
+          entityId: character.id,
+          entityType: 'CHARACTER',
+          status: 'PENDING',
+          version: 1,
+        },
+      });
+      return transaction.character.findUnique({
+        where: { id: character.id },
+        include: { versions: { include: { assets: true }, orderBy: { version: 'desc' } } },
+      });
+    });
+  }
+
+  async newCharacterVersion(
+    ownerId: string,
+    channelId: string,
+    characterId: string,
+    dto: CreateCharacterDto,
+  ) {
+    await this.ensureOwnedCharacter(ownerId, channelId, characterId);
+    return this.prisma.$transaction(async (transaction) => {
+      const latest = await transaction.characterVersion.findFirst({
+        where: { characterId },
+        orderBy: { version: 'desc' },
+        select: { version: true },
+      });
+      const version = (latest?.version ?? 0) + 1;
+      const created = await transaction.characterVersion.create({
+        data: {
+          characterId,
+          version,
+          ageDescription: dto.ageDescription ?? 'Fictional character',
+          appearance: dto.appearance ?? 'Not specified',
+          clothing: dto.clothing ?? 'Not specified',
+          hairstyle: dto.hairstyle ?? 'Not specified',
+          skinTone: dto.skinTone ?? 'Not specified',
+          personality: dto.personality ?? dto.description,
+          voiceProfile: (dto.voiceProfile ?? {}) as Prisma.JsonObject,
+          expressions: (dto.expressions ?? []) as Prisma.JsonArray,
+          poses: (dto.poses ?? []) as Prisma.JsonArray,
+          approved: false,
+        },
+      });
+      await transaction.approval.create({
+        data: {
+          ownerId,
+          entityId: characterId,
+          entityType: 'CHARACTER',
+          status: 'PENDING',
+          version,
+        },
+      });
+      return created;
+    });
+  }
+
+  async addCharacterAsset(
+    ownerId: string,
+    channelId: string,
+    characterId: string,
+    version: number,
+    dto: CharacterAssetDto,
+  ) {
+    await this.ensureOwnedCharacter(ownerId, channelId, characterId);
+    this.validateRelativeAssetPath(dto.relativePath);
+    const characterVersion = await this.prisma.characterVersion.findFirst({
+      where: { characterId, version },
+    });
+    if (!characterVersion) throw new NotFoundException('Character version not found');
+    return this.prisma.characterAsset.create({
+      data: {
+        characterVersionId: characterVersion.id,
+        kind: dto.kind,
+        relativePath: dto.relativePath,
+        mimeType: dto.mimeType,
+        metadata: (dto.metadata ?? {}) as Prisma.JsonObject,
+      },
+    });
+  }
+
+  async sceneBreakdown(ownerId: string, channelId: string, scriptId: string) {
+    await this.ensureOwnedScript(ownerId, channelId, scriptId);
+    const script = await this.prisma.script.findUnique({ where: { id: scriptId } });
+    if (!script) throw new NotFoundException('Script not found');
+    const content = script.content as {
+      scenes?: Array<{
+        sceneNumber: number;
+        sceneTitle: string;
+        durationSeconds: number;
+        narration: string;
+        visualDescription: string;
+      }>;
+    };
+    if (!content.scenes?.length) {
+      throw new BadRequestException('Script does not contain a scene breakdown');
+    }
+
+    return this.prisma.$transaction(async (transaction) => {
+      await transaction.scriptScene.deleteMany({ where: { scriptId } });
+      for (const scene of content.scenes!) {
+        await transaction.scriptScene.create({
+          data: {
+            ownerId,
+            channelId,
+            scriptId,
+            sceneNumber: scene.sceneNumber,
+            sceneTitle: scene.sceneTitle,
+            durationSeconds: scene.durationSeconds,
+            narration: scene.narration,
+            visualDescription: scene.visualDescription,
+            dialogues: [],
+            characterIds: [],
+            soundEffects: [],
+            subtitleText: scene.narration,
+            imagePrompt: scene.visualDescription,
+          },
+        });
+      }
+      await transaction.approval.create({
+        data: {
+          ownerId,
+          entityId: scriptId,
+          entityType: 'SCRIPT',
+          status: 'PENDING',
+          version: script.version,
+        },
+      });
+      return transaction.scriptScene.findMany({
+        where: { scriptId, ownerId, channelId },
+        orderBy: { sceneNumber: 'asc' },
+      });
+    });
+  }
+
+  async scenes(ownerId: string, channelId: string, scriptId: string) {
+    await this.ensureOwnedScript(ownerId, channelId, scriptId);
+    return this.prisma.scriptScene.findMany({
+      where: { ownerId, channelId, scriptId },
+      orderBy: { sceneNumber: 'asc' },
+    });
+  }
+
+  async updateScene(
+    ownerId: string,
+    channelId: string,
+    scriptId: string,
+    sceneId: string,
+    dto: UpdateSceneDto,
+  ) {
+    await this.ensureOwnedScript(ownerId, channelId, scriptId);
+    const scene = await this.prisma.scriptScene.findFirst({
+      where: { id: sceneId, scriptId, ownerId, channelId },
+    });
+    if (!scene) throw new NotFoundException('Scene not found');
+    if (dto.characterIds?.length) {
+      await this.validateCharacterIds(ownerId, channelId, dto.characterIds);
+    }
+    return this.prisma.scriptScene.update({
+      where: { id: sceneId },
+      data: {
+        ...dto,
+        dialogues: dto.dialogues as Prisma.JsonArray | undefined,
+        soundEffects: dto.soundEffects as Prisma.JsonArray | undefined,
+      },
+    });
+  }
+
+  async approvals(ownerId: string, status?: string, channelId?: string) {
+    const approvals = await this.prisma.approval.findMany({
+      where: {
+        ownerId,
+        ...(status ? { status: status as never } : {}),
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (!channelId) return approvals;
+
+    const scripts = await this.prisma.script.findMany({
+      where: { ownerId, channelId },
+      select: { id: true },
+    });
+    const characters = await this.prisma.character.findMany({
+      where: { ownerId, channelId },
+      select: { id: true },
+    });
+    const allowedIds = new Set([
+      ...scripts.map((script) => script.id),
+      ...characters.map((character) => character.id),
+    ]);
+    return approvals.filter((approval) => allowedIds.has(approval.entityId));
+  }
+
+  async reviewApproval(ownerId: string, approvalId: string, dto: ReviewApprovalDto) {
+    const approval = await this.prisma.approval.findFirst({
+      where: { id: approvalId, ownerId },
+    });
+    if (!approval) throw new NotFoundException('Approval not found');
+    if (approval.status !== 'PENDING') {
+      throw new BadRequestException('Approval has already been reviewed');
+    }
+    return this.prisma.$transaction(async (transaction) => {
+      const reviewed = await transaction.approval.update({
+        where: { id: approvalId },
+        data: {
+          status: dto.status,
+          reviewerId: ownerId,
+          comments: dto.comments,
+          reviewedAt: new Date(),
+        },
+      });
+      if (approval.entityType === 'CHARACTER' && dto.status === 'APPROVED') {
+        await transaction.character.update({
+          where: { id: approval.entityId },
+          data: { status: 'ACTIVE' },
+        });
+        await transaction.characterVersion.updateMany({
+          where: { characterId: approval.entityId, version: approval.version },
+          data: { approved: true },
+        });
+      }
+      if (approval.entityType === 'SCRIPT' && dto.status === 'APPROVED') {
+        await transaction.script.update({
+          where: { id: approval.entityId },
+          data: { status: 'APPROVED' },
+        });
+      }
+      return reviewed;
+    });
+  }
+
+  async scriptVersions(ownerId: string, channelId: string, scriptId: string) {
+    await this.ensureOwnedScript(ownerId, channelId, scriptId);
+    return this.prisma.scriptVersion.findMany({
+      where: { scriptId },
+      orderBy: { version: 'desc' },
+    });
+  }
+
+  private validateRelativeAssetPath(relativePath: string): void {
+    if (
+      relativePath.startsWith('/') ||
+      relativePath.includes('..') ||
+      /^[A-Za-z]:/.test(relativePath)
+    ) {
+      throw new BadRequestException('Reference asset path must remain inside media storage');
+    }
+  }
+
+  private async validateCharacterIds(ownerId: string, channelId: string, ids: string[]) {
+    const count = await this.prisma.character.count({
+      where: { ownerId, channelId, id: { in: ids } },
+    });
+    if (count !== ids.length) {
+      throw new BadRequestException('One or more characters do not belong to this channel');
+    }
+  }
+
+  private async ensureOwnedCharacter(ownerId: string, channelId: string, characterId: string) {
+    const character = await this.prisma.character.findFirst({
+      where: { id: characterId, ownerId, channelId },
+    });
+    if (!character) throw new NotFoundException('Character not found');
+  }
+
+  private async ensureOwnedScript(ownerId: string, channelId: string, scriptId: string) {
+    const script = await this.prisma.script.findFirst({
+      where: { id: scriptId, ownerId, channelId },
+    });
+    if (!script) throw new NotFoundException('Script not found');
+  }
+
+  private async ensureChannel(ownerId: string, channelId: string) {
+    const channel = await this.prisma.channel.findFirst({
+      where: { id: channelId, ownerId },
+    });
+    if (!channel) throw new NotFoundException('Channel not found');
+  }
+}
