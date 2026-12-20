@@ -37,6 +37,8 @@ describe('RenderService', () => {
     };
     const prisma = {
       renderProject: { findFirst: jest.fn().mockResolvedValue({ id: 'project' }) },
+      script: { findFirst: jest.fn().mockResolvedValue({ status: 'APPROVED', version: 1 }) },
+      approval: { findFirst: jest.fn().mockResolvedValue({ status: 'APPROVED' }) },
       $transaction: jest.fn((callback: (tx: typeof transaction) => unknown) => callback(transaction)),
     };
     const queue = {
@@ -62,6 +64,8 @@ describe('RenderService', () => {
     };
     const prisma = {
       renderProject: { findFirst: jest.fn().mockResolvedValue({ id: 'project' }) },
+      script: { findFirst: jest.fn().mockResolvedValue({ status: 'APPROVED', version: 1 }) },
+      approval: { findFirst: jest.fn().mockResolvedValue({ status: 'APPROVED' }) },
       $transaction: jest.fn((callback: (tx: typeof transaction) => unknown) => callback(transaction)),
     };
     Object.assign(service, {
@@ -91,6 +95,8 @@ describe('RenderService', () => {
         findUnique: jest.fn().mockResolvedValue({ id: 'project', scriptId: 'script' }),
       },
       renderJob: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      script: { findFirst: jest.fn().mockResolvedValue({ status: 'APPROVED', version: 1 }) },
+      approval: { findFirst: jest.fn().mockResolvedValue({ status: 'APPROVED' }) },
       scriptScene: {
         findMany: jest.fn().mockResolvedValue([{ sceneNumber: 1, durationSeconds: 5, id: 'scene' }]),
       },
@@ -102,7 +108,7 @@ describe('RenderService', () => {
       await expect(service['processRender']({
         id: 'job',
         data: { projectId: 'project', ownerId: 'owner', channelId: 'channel' },
-      } as never)).rejects.toThrow('Scene 1 requires a ready image and voice audio');
+      } as never)).rejects.toThrow('Scene 1 requires an approved image and voice');
       expect(transaction.renderProject.update).toHaveBeenCalledWith(expect.objectContaining({
         data: expect.objectContaining({ status: 'FAILED' }),
       }));

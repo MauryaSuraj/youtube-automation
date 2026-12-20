@@ -1,4 +1,4 @@
-import { GeneratedScriptSchema } from './script.schema';
+import { GeneratedScriptSchema, scriptQualityWarnings, validateScriptLanguage } from './script.schema';
 
 describe('GeneratedScriptSchema', () => {
   it('accepts a valid Hindi script with scenes', () => {
@@ -33,5 +33,36 @@ describe('GeneratedScriptSchema', () => {
     });
 
     expect(result.success).toBe(false);
+  });
+
+  it('rejects repetitive Krishna-Sudama narration and non-sequential scenes', () => {
+    const narration = 'कृष्ण और सुदामा बचपन के सच्चे मित्र थे और एक साथ पढ़ते थे।';
+    const scene = { sceneNumber: 1, sceneTitle: 'मित्रता', durationSeconds: 30, narration, visualDescription: 'दो मित्र साथ में आश्रम में पढ़ रहे हैं।' };
+    const result = GeneratedScriptSchema.safeParse({
+      title: 'कृष्ण सुदामा की मित्रता',
+      language: 'hi',
+      summary: 'यह कृष्ण और सुदामा की गहरी मित्रता की कहानी है।',
+      scenes: [scene, { ...scene, sceneNumber: 3 }],
+    });
+    expect(result.success).toBe(false);
+    if (!result.success) {
+      expect(result.error.issues.map((issue) => issue.message)).toEqual(expect.arrayContaining([
+        'Scene numbers must start at 1 and be sequential',
+        'Narration duplicates scene 1',
+      ]));
+    }
+  });
+
+  it('flags similar narration and checks the actual Hindi writing', () => {
+    const scene = { sceneNumber: 1, sceneTitle: 'मित्रता', durationSeconds: 30, narration: 'कृष्ण और सुदामा बचपन के सच्चे मित्र थे और एक साथ पढ़ते थे।', visualDescription: 'दो मित्र साथ में आश्रम में पढ़ रहे हैं।' };
+    const script = GeneratedScriptSchema.parse({
+      title: 'कृष्ण सुदामा की मित्रता', language: 'hi',
+      summary: 'यह कृष्ण और सुदामा की गहरी मित्रता की कहानी है।',
+      scenes: [scene, { ...scene, sceneNumber: 2, narration: `${scene.narration} दोनों बहुत खुश थे।` }],
+    });
+    expect(scriptQualityWarnings(script)).toHaveLength(1);
+    expect(() => validateScriptLanguage(script, 'hi-IN')).not.toThrow();
+    expect(() => validateScriptLanguage({ ...script, language: 'en' }, 'hi')).toThrow('language');
+    expect(() => validateScriptLanguage({ ...script, scenes: script.scenes.map((item) => ({ ...item, narration: 'This is English narration for a scene.' })) }, 'hi')).toThrow('Devanagari');
   });
 });

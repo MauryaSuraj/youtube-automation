@@ -151,8 +151,13 @@ export class CreativeService {
     }
 
     return this.prisma.$transaction(async (transaction) => {
-      await transaction.scriptScene.deleteMany({ where: { scriptId } });
+      const existing = await transaction.scriptScene.findMany({
+        where: { scriptId, ownerId, channelId },
+        select: { sceneNumber: true },
+      });
+      const existingNumbers = new Set(existing.map((scene) => scene.sceneNumber));
       for (const scene of content.scenes!) {
+        if (existingNumbers.has(scene.sceneNumber)) continue;
         await transaction.scriptScene.create({
           data: {
             ownerId,
@@ -170,21 +175,27 @@ export class CreativeService {
             imagePrompt: scene.visualDescription,
           },
         });
+        existingNumbers.add(scene.sceneNumber);
       }
-      await transaction.approval.create({
-        data: {
-          ownerId,
-          entityId: scriptId,
-          entityType: 'SCRIPT',
-          status: 'PENDING',
-          version: script.version,
-        },
+      const approval = await transaction.approval.findFirst({
+        where: { ownerId, entityId: scriptId, entityType: 'SCRIPT', version: script.version },
       });
+      if (!approval) {
+        await transaction.approval.create({
+          data: {
+            ownerId,
+            entityId: scriptId,
+            entityType: 'SCRIPT',
+            status: 'PENDING',
+            version: script.version,
+          },
+        });
+      }
       return transaction.scriptScene.findMany({
         where: { scriptId, ownerId, channelId },
         orderBy: { sceneNumber: 'asc' },
       });
-    });
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   }
 
   async scenes(ownerId: string, channelId: string, scriptId: string) {
@@ -210,14 +221,48 @@ export class CreativeService {
     if (dto.characterIds?.length) {
       await this.validateCharacterIds(ownerId, channelId, dto.characterIds);
     }
-    return this.prisma.scriptScene.update({
-      where: { id: sceneId },
-      data: {
-        ...dto,
-        dialogues: dto.dialogues as Prisma.JsonArray | undefined,
-        soundEffects: dto.soundEffects as Prisma.JsonArray | undefined,
-      },
-    });
+    if (!Object.keys(dto).length) return scene;
+    return this.prisma.$transaction(async (transaction) => {
+      const script = await transaction.script.findFirst({ where: { id: scriptId, ownerId, channelId } });
+      if (!script) throw new NotFoundException('Script not found');
+      const updated = await transaction.scriptScene.update({
+        where: { id: sceneId },
+        data: {
+          ...dto,
+          dialogues: dto.dialogues as Prisma.JsonArray | undefined,
+          soundEffects: dto.soundEffects as Prisma.JsonArray | undefined,
+        },
+      });
+      const scenes = await transaction.scriptScene.findMany({
+        where: { scriptId, ownerId, channelId },
+        orderBy: { sceneNumber: 'asc' },
+      });
+      const previous = script.content && typeof script.content === 'object' && !Array.isArray(script.content)
+        ? script.content : {};
+      const snapshot: Prisma.InputJsonObject = {
+        ...previous,
+        scenes: scenes.map(({ id, sceneNumber, sceneTitle, durationSeconds, narration,
+          dialogues, characterIds, backgroundDescription, visualDescription, cameraDirection,
+          animationDirection, soundEffects, subtitleText, imagePrompt, continuityNotes }) => ({
+          id, sceneNumber, sceneTitle, durationSeconds, narration,
+          dialogues: dialogues as Prisma.InputJsonValue, characterIds, backgroundDescription,
+          visualDescription, cameraDirection, animationDirection,
+          soundEffects: soundEffects as Prisma.InputJsonValue, subtitleText, imagePrompt, continuityNotes,
+        })),
+      };
+      const version = script.version + 1;
+      await transaction.script.update({
+        where: { id: scriptId },
+        data: { version, status: 'DRAFT', content: snapshot },
+      });
+      await transaction.scriptVersion.create({
+        data: { scriptId, version, content: snapshot, modelName: script.modelName, promptId: script.promptId },
+      });
+      await transaction.approval.create({
+        data: { ownerId, entityId: scriptId, entityType: 'SCRIPT', status: 'PENDING', version },
+      });
+      return updated;
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   }
 
   async approvals(ownerId: string, status?: string, channelId?: string) {
@@ -274,10 +319,11 @@ export class CreativeService {
         });
       }
       if (approval.entityType === 'SCRIPT' && dto.status === 'APPROVED') {
-        await transaction.script.update({
-          where: { id: approval.entityId },
+        const updated = await transaction.script.updateMany({
+          where: { id: approval.entityId, ownerId, version: approval.version },
           data: { status: 'APPROVED' },
         });
+        if (!updated.count) throw new BadRequestException('This script version is no longer current');
       }
       return reviewed;
     });

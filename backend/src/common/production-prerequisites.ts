@@ -1,0 +1,36 @@
+import { BadRequestException, NotFoundException } from '@nestjs/common';
+import { createHash } from 'node:crypto';
+import { Prisma, ScriptScene } from '@prisma/client';
+import { PrismaService } from '../prisma/prisma.service';
+
+export async function requireApprovedScript(
+  prisma: Pick<PrismaService, 'script' | 'approval'>, ownerId: string, channelId: string, scriptId: string,
+) {
+  const script = await prisma.script.findFirst({ where: { id: scriptId, ownerId, channelId } });
+  if (!script) throw new NotFoundException('Script not found');
+  const approval = await prisma.approval.findFirst({
+    where: { ownerId, entityId: scriptId, entityType: 'SCRIPT', version: script.version, status: 'APPROVED' },
+  });
+  if (script.status !== 'APPROVED' || !approval) {
+    throw new BadRequestException('Approve the current script version before generating production assets');
+  }
+  return script;
+}
+
+export function isApprovedAsset(metadata: Prisma.JsonValue, scriptVersion: number, revision: string): boolean {
+  if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) return false;
+  const review = metadata.review;
+  return metadata.scriptVersion === scriptVersion && metadata.sceneRevision === revision &&
+    Boolean(review && typeof review === 'object' && !Array.isArray(review) && review.status === 'APPROVED');
+}
+
+export function sceneRevision(scene: ScriptScene): string {
+  const { id, sceneNumber, sceneTitle, durationSeconds, narration, dialogues, characterIds,
+    backgroundDescription, visualDescription, cameraDirection, animationDirection, soundEffects,
+    subtitleText, imagePrompt, continuityNotes } = scene;
+  return createHash('sha256').update(JSON.stringify({
+    id, sceneNumber, sceneTitle, durationSeconds, narration, dialogues, characterIds,
+    backgroundDescription, visualDescription, cameraDirection, animationDirection, soundEffects,
+    subtitleText, imagePrompt, continuityNotes,
+  })).digest('hex');
+}

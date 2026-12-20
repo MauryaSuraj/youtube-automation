@@ -9,13 +9,15 @@ import { PrismaService } from '../prisma/prisma.service';
 import { OllamaTextProvider } from './ollama-text-provider';
 import { TextGenerationResult } from './text-generation-provider.interface';
 import { GenerateScriptDto } from './dto/generate-script.dto';
-import { GeneratedScript, GeneratedScriptSchema } from './script.schema';
+import { GeneratedScript, GeneratedScriptSchema, scriptQualityWarnings, validateScriptLanguage } from './script.schema';
+import { ModelRegistryService } from './model-registry.service';
 
 @Injectable()
 export class AiService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly ollama: OllamaTextProvider,
+    private readonly models: ModelRegistryService,
   ) {}
 
   async discoverModels(ownerId: string) {
@@ -58,12 +60,9 @@ export class AiService {
             name: modelName,
             modelType: 'text',
             metadata: {},
-            isDefault: modelName === 'qwen2.5:3b',
+            isDefault: false,
           },
-          update: {
-            metadata: {},
-            isDefault: modelName === 'qwen2.5:3b',
-          },
+          update: {},
         });
       }
     });
@@ -86,11 +85,7 @@ export class AiService {
   }
 
   async getModels() {
-    const provider = await this.prisma.aiProvider.findUnique({
-      where: { name: 'ollama' },
-      include: { models: { orderBy: { name: 'asc' } } },
-    });
-    return provider?.models ?? [];
+    return this.models.installedModels();
   }
 
   async generateScript(
@@ -105,15 +100,7 @@ export class AiService {
       throw new NotFoundException('Channel not found');
     }
 
-    const modelName =
-      dto.model?.trim() ||
-      (await this.prisma.aiModel.findFirst({
-        where: {
-          provider: { name: 'ollama' },
-          isDefault: true,
-        },
-      }))?.name ||
-      'qwen2.5:3b';
+    const modelName = await this.models.resolve('script', channelId, dto.model);
 
     const latestPrompt = await this.prisma.promptTemplate.findFirst({
       where: { channelId, name: 'channel-script' },
@@ -135,9 +122,10 @@ export class AiService {
       const generated = await this.generateValidatedScript({
         model: modelName,
         prompt: promptTemplate.content,
+        language: channel.language,
       });
       const result = generated.result;
-      const parsed = generated.parsed;
+      const parsed = { ...generated.parsed, qualityWarnings: scriptQualityWarnings(generated.parsed) };
       const script = await this.prisma.$transaction(async (transaction) => {
         const latest = await transaction.script.findFirst({
           where: { channelId, ownerId },
@@ -223,10 +211,11 @@ export class AiService {
   private async generateValidatedScript(request: {
     model: string;
     prompt: string;
+    language: string;
   }): Promise<{ result: TextGenerationResult; parsed: GeneratedScript }> {
     try {
       const result = await this.generateWithRepeatLimitRetry(request);
-      return { result, parsed: this.parseGeneratedJson(result.text) };
+      return { result, parsed: this.parseAndValidateScript(result.text, request.language) };
     } catch (error) {
       if (!(error instanceof BadRequestException)) {
         throw error;
@@ -244,7 +233,7 @@ export class AiService {
         repeatLastN: 128,
         numCtx: 8192,
       });
-      return { result, parsed: this.parseGeneratedJson(result.text) };
+      return { result, parsed: this.parseAndValidateScript(result.text, request.language) };
     }
   }
 
@@ -303,6 +292,7 @@ export class AiService {
       subNiche: string | null;
       targetAudience: string | null;
       contentFormat: string | null;
+      defaultVideoDuration: number | null;
     },
     dto: GenerateScriptDto,
   ): string {
@@ -310,20 +300,36 @@ export class AiService {
       'You are an original YouTube scriptwriter.',
       'Return exactly one valid JSON object and no markdown.',
       'Do not invent sources, statistics, or competitor claims.',
-      'Target scene count: 8 to 12 scenes for a 10-minute video; otherwise use 3 to 5 scenes.',
+      'Plan a distinct story outline before writing scenes; each scene must advance the story without repeating narration.',
+      channel.defaultVideoDuration
+        ? `Target total duration: ${channel.defaultVideoDuration} seconds; distribute it across the scenes.`
+        : 'Choose scene durations appropriate to the topic.',
       `Channel name: ${channel.name}`,
       `Channel language: ${channel.language}`,
       `Niche: ${channel.niche ?? 'Not specified'}`,
       `Sub-niche: ${channel.subNiche ?? 'Not specified'}`,
       `Target audience: ${channel.targetAudience ?? 'General audience'}`,
       `Content format: ${channel.contentFormat ?? 'YouTube video'}`,
+      channel.language.toLowerCase().startsWith('hi') || channel.language.toLowerCase() === 'hindi'
+        ? 'Write natural Hindi in Devanagari with clear spoken sentences; avoid repetitive phrasing and unnecessary English.'
+        : '',
       `Topic: ${dto.topic}`,
       dto.instructions ? `Additional instructions: ${dto.instructions}` : '',
       '',
       'JSON shape:',
-      '{"title":"string","language":"language code","summary":"string","scenes":[{"sceneNumber":1,"sceneTitle":"string","durationSeconds":60,"narration":"string","visualDescription":"string"}],"closingCallToAction":"string"}',
+      '{"title":"string","language":"language code","summary":"string","scenes":[{"sceneNumber":1,"sceneTitle":"string","durationSeconds":12,"narration":"string","visualDescription":"string"}],"closingCallToAction":"string"}',
       `Write naturally in ${channel.language}.`,
     ].filter(Boolean).join('\n');
+  }
+
+  private parseAndValidateScript(text: string, language: string): GeneratedScript {
+    const parsed = this.parseGeneratedJson(text);
+    try {
+      validateScriptLanguage(parsed, language);
+    } catch (error) {
+      throw new BadRequestException(error instanceof Error ? error.message : 'Invalid script language');
+    }
+    return parsed;
   }
 
   private parseGeneratedJson(text: string): GeneratedScript {

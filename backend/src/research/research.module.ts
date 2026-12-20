@@ -1,11 +1,12 @@
 import { Module } from '@nestjs/common';
 import { ResearchController } from './research.controller';
 import { ResearchService } from './research.service';
-import { OllamaTextProvider } from '../ai/ollama-text-provider';
+import { AiModule } from '../ai/ai.module';
 import { SessionGuard } from '../common/auth/session.guard';
 
 @Module({
   controllers: [ResearchController],
-  providers: [ResearchService, OllamaTextProvider, SessionGuard],
+  imports: [AiModule],
+  providers: [ResearchService, SessionGuard],
 })
 export class ResearchModule {}

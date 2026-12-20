@@ -8,6 +8,8 @@ import {
   VoiceGenerationRequest,
   VoiceGenerationResult,
 } from './providers';
+import { normalizeVoiceLanguage } from './voice-language';
+import { measureAudio } from './audio-metadata';
 
 @Injectable()
 export class EspeakVoiceProvider implements VoiceGenerationProvider {
@@ -56,18 +58,13 @@ export class EspeakVoiceProvider implements VoiceGenerationProvider {
       metadata: {
         language: request.language,
         speaker: request.speaker ?? null,
+        ...await measureAudio(destination),
       },
     };
   }
 
   private voiceForLanguage(language: string): string {
-    const voices: Record<string, string> = {
-      hi: 'hi',
-      hindi: 'hi',
-      en: 'en',
-      english: 'en',
-    };
-    return voices[language.toLowerCase()] ?? process.env.ESPEAK_VOICE ?? 'en';
+    return normalizeVoiceLanguage(language) === 'hi-IN' ? 'hi' : 'en';
   }
 
   private runEspeak(

@@ -4,6 +4,7 @@ import {
   TextGenerationRequest,
   TextGenerationResult,
 } from './text-generation-provider.interface';
+import { GpuSchedulerService } from '../redis/gpu-scheduler.service';
 
 interface OllamaTagsResponse {
   models?: Array<{ name?: string }>;
@@ -21,7 +22,7 @@ export class OllamaTextProvider implements TextGenerationProvider {
   readonly name = 'ollama';
   readonly supportedCapabilities = ['text-generation', 'structured-json'] as const;
 
-  constructor() {}
+  constructor(private readonly gpu: GpuSchedulerService) {}
 
   private get baseUrl(): string {
     return (process.env.OLLAMA_BASE_URL ?? 'http://127.0.0.1:11434').replace(/\/$/, '');
@@ -88,40 +89,43 @@ export class OllamaTextProvider implements TextGenerationProvider {
       },
       required: ['title', 'language', 'summary', 'scenes'],
     };
-    const response = await fetch(`${this.baseUrl}/api/generate`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+    return this.gpu.runExclusive(async () => {
+      const response = await fetch(`${this.baseUrl}/api/generate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: request.model,
+          prompt: request.prompt,
+          stream: false,
+          keep_alive: 0,
+          format: request.formatSchema ?? scriptSchema,
+          options: {
+            temperature: request.temperature ?? 0.7,
+            num_predict: request.numPredict ?? 5000,
+            repeat_penalty: request.repeatPenalty ?? 1.12,
+            repeat_last_n: request.repeatLastN ?? 64,
+            num_ctx: request.numCtx ?? 8192,
+            top_p: 0.9,
+          },
+        }),
+        signal: AbortSignal.timeout(request.timeoutMs ?? 120_000),
+      });
+
+      if (!response.ok) {
+        const detail = await response.text();
+        throw new ServiceUnavailableException(
+          `Ollama generation failed (${response.status}): ${detail}`,
+        );
+      }
+
+      const data = (await response.json()) as OllamaGenerateResponse;
+      return {
+        text: data.response ?? '',
         model: request.model,
-        prompt: request.prompt,
-        stream: false,
-        format: request.formatSchema ?? scriptSchema,
-        options: {
-          temperature: request.temperature ?? 0.7,
-          num_predict: request.numPredict ?? 5000,
-          repeat_penalty: request.repeatPenalty ?? 1.12,
-          repeat_last_n: request.repeatLastN ?? 64,
-          num_ctx: request.numCtx ?? 8192,
-          top_p: 0.9,
-        },
-      }),
-      signal: AbortSignal.timeout(request.timeoutMs ?? 120_000),
+        promptTokens: data.prompt_eval_count ?? 0,
+        completionTokens: data.eval_count ?? 0,
+        durationMs: Date.now() - startedAt,
+      };
     });
-
-    if (!response.ok) {
-      const detail = await response.text();
-      throw new ServiceUnavailableException(
-        `Ollama generation failed (${response.status}): ${detail}`,
-      );
-    }
-
-    const data = (await response.json()) as OllamaGenerateResponse;
-    return {
-      text: data.response ?? '',
-      model: request.model,
-      promptTokens: data.prompt_eval_count ?? 0,
-      completionTokens: data.eval_count ?? 0,
-      durationMs: Date.now() - startedAt,
-    };
   }
 }

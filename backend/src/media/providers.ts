@@ -4,6 +4,7 @@ export interface ImageGenerationRequest {
   width?: number;
   height?: number;
   characterReferencePaths?: string[];
+  seed?: number;
 }
 
 export interface ImageGenerationResult {
@@ -39,4 +40,8 @@ export interface VoiceGenerationProvider {
   readonly name: string;
   healthCheck(): Promise<{ status: 'healthy' | 'unhealthy'; detail?: string }>;
   generate(request: VoiceGenerationRequest): Promise<VoiceGenerationResult>;
+}
+
+export interface NeuralVoiceGenerationProvider extends VoiceGenerationProvider {
+  supportsLanguage(language: string): Promise<boolean>;
 }

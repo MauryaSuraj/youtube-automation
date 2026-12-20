@@ -1,18 +1,23 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   NotFoundException,
   OnModuleDestroy,
   OnModuleInit,
 } from '@nestjs/common';
-import { Queue, Worker, Job } from 'bullmq';
+import { Queue, Worker, Job, JobsOptions } from 'bullmq';
 import Redis from 'ioredis';
 import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { ComfyUiImageProvider } from './comfyui-image-provider';
-import { EspeakVoiceProvider } from './espeak-voice-provider';
+import { VisualPromptService } from './visual-prompt.service';
+import { VoiceRegistryService } from './voice-registry.service';
+import { normalizeVoiceLanguage } from './voice-language';
+import { requireApprovedScript, sceneRevision } from '../common/production-prerequisites';
 
 interface ImageJobPayload {
   assetId: string;
@@ -21,6 +26,11 @@ interface ImageJobPayload {
   width: number;
   height: number;
   characterReferencePaths: string[];
+  promptInstructions?: string;
+  promptModel?: string;
+  seed?: number;
+  scriptVersion?: number;
+  sceneRevision?: string;
 }
 
 interface VoiceJobPayload {
@@ -29,6 +39,9 @@ interface VoiceJobPayload {
   language: string;
   speaker?: string;
   voiceModelPath?: string;
+  providerName?: string;
+  scriptVersion?: number;
+  sceneRevision?: string;
 }
 
 @Injectable()
@@ -42,7 +55,8 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
   constructor(
     private readonly prisma: PrismaService,
     private readonly imageProvider: ComfyUiImageProvider,
-    private readonly voiceProvider: EspeakVoiceProvider,
+    private readonly voices: VoiceRegistryService,
+    private readonly visualPrompts: VisualPromptService,
   ) {
     this.connection = new Redis({
       host: process.env.REDIS_HOST ?? '127.0.0.1',
@@ -61,7 +75,14 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
   async onModuleInit(): Promise<void> {
     this.imageWorker = new Worker<ImageJobPayload>(
       'image-generation',
-      async (job) => this.processImageJob(job),
+      async (job) => {
+        try {
+          return await this.processImageJob(job);
+        } catch (error) {
+          await this.markJobFailed(job, error instanceof Error ? error : new Error(String(error)));
+          throw error;
+        }
+      },
       {
         connection: this.connection,
         concurrency: 1,
@@ -69,18 +90,19 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     );
     this.voiceWorker = new Worker<VoiceJobPayload>(
       'voice-generation',
-      async (job) => this.processVoiceJob(job),
+      async (job) => {
+        try {
+          return await this.processVoiceJob(job);
+        } catch (error) {
+          await this.markJobFailed(job, error instanceof Error ? error : new Error(String(error)));
+          throw error;
+        }
+      },
       {
         connection: this.connection,
         concurrency: 1,
       },
     );
-    this.imageWorker.on('failed', async (job, error) => {
-      await this.markJobFailed(job?.data.assetId, job?.id, error);
-    });
-    this.voiceWorker.on('failed', async (job, error) => {
-      await this.markJobFailed(job?.data.assetId, job?.id, error);
-    });
   }
 
   async onModuleDestroy(): Promise<void> {
@@ -98,9 +120,18 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     channelId: string,
     scriptId: string,
     sceneId: string,
+    seed?: number,
   ) {
-    const scene = await this.ensureScene(ownerId, channelId, scriptId, sceneId);
-    const imagePrompt = this.buildImagePrompt(scene);
+    const { scene, script } = await this.ensureScene(ownerId, channelId, scriptId, sceneId);
+    const channel = await this.prisma.channel.findFirst({
+      where: { id: channelId, ownerId },
+      include: { settings: true },
+    });
+    if (!channel) throw new NotFoundException('Channel not found');
+    if (!['16:9', '9:16'].includes(channel.preferredAspectRatio)) {
+      throw new BadRequestException('Image generation supports 16:9 landscape and 9:16 portrait channel formats');
+    }
+    const imagePrompt = await this.visualPrompts.generate(channel, scene);
     const characters = await this.prisma.character.findMany({
       where: {
         ownerId,
@@ -121,8 +152,21 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
       .filter((asset) => asset.relativePath)
       .map((asset) => asset.relativePath);
 
-    const asset = await this.prisma.mediaAsset.create({
-      data: {
+    const metadata = {
+      characterReferencePaths,
+      generationPrompt: imagePrompt.prompt,
+      promptInstructions: imagePrompt.instructions,
+      promptModel: imagePrompt.model,
+      referenceConditioning: false,
+      scriptVersion: script.version,
+      sceneRevision: sceneRevision(scene),
+    };
+    return this.dispatchMediaJob<ImageJobPayload>({
+      ownerId, channelId, scriptId, sceneId,
+      queueName: 'image-generation',
+      jobType: 'scene-image',
+      inputKey: JSON.stringify({ version: script.version, revision: sceneRevision(scene), seed: seed ?? null }),
+      assetData: {
         ownerId,
         channelId,
         scriptId,
@@ -131,42 +175,24 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
         status: 'PENDING',
         providerName: 'comfyui',
         providerModel: process.env.COMFYUI_MODEL ?? 'configured-workflow',
-        metadata: {
-          characterReferencePaths,
-        },
+        metadata,
       },
-    });
-
-    const correlationId = randomUUID();
-    const job = await this.imageQueue.add(
-      'scene-image',
-      {
-        assetId: asset.id,
-        prompt: imagePrompt,
+      addJob: (payload, options) => this.imageQueue.add('scene-image', payload, options),
+      payload: (assetId) => ({
+        assetId,
+        prompt: imagePrompt.prompt,
+        promptInstructions: imagePrompt.instructions,
+        promptModel: imagePrompt.model,
         negativePrompt:
           'blurry, distorted faces, duplicate limbs, deformed hands, extra fingers, duplicate characters, text, watermark, low resolution, low detail',
-        width: 768,
-        height: 432,
+        width: channel.preferredAspectRatio === '9:16' ? 432 : 768,
+        height: channel.preferredAspectRatio === '9:16' ? 768 : 432,
         characterReferencePaths,
-      },
-      {
-        jobId: randomUUID(),
-        attempts: 3,
-        backoff: { type: 'exponential', delay: 30_000 },
-        removeOnComplete: false,
-        removeOnFail: false,
-      },
-    );
-    return this.createMediaJobRecord({
-      ownerId,
-      channelId,
-      scriptId,
-      sceneId,
-      queueName: 'image-generation',
-      queueJobId: job.id!,
-      correlationId,
-      jobType: 'scene-image',
-      assetId: asset.id,
+        seed,
+        scriptVersion: script.version,
+        sceneRevision: sceneRevision(scene),
+      }),
+      backoff: 30_000,
     });
   }
 
@@ -176,53 +202,44 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     scriptId: string,
     sceneId: string,
   ) {
-    const scene = await this.ensureScene(ownerId, channelId, scriptId, sceneId);
-    const script = await this.prisma.script.findFirst({
-      where: { id: scriptId, ownerId, channelId },
+    const { scene, script } = await this.ensureScene(ownerId, channelId, scriptId, sceneId);
+    const channel = await this.prisma.channel.findFirst({
+      where: { id: channelId, ownerId },
       select: { language: true },
     });
-    const language = script?.language ?? 'en';
-    const asset = await this.prisma.mediaAsset.create({
-      data: {
+    if (!script || !channel) throw new NotFoundException('Script or channel not found');
+    const language = normalizeVoiceLanguage(channel.language);
+    if (normalizeVoiceLanguage(script.language) !== language) {
+      throw new BadRequestException('Script language does not match the channel language');
+    }
+    const provider = await this.voices.select(language);
+    return this.dispatchMediaJob<VoiceJobPayload>({
+      ownerId, channelId, scriptId, sceneId,
+      queueName: 'voice-generation',
+      jobType: 'scene-voice',
+      inputKey: JSON.stringify({ version: script.version, revision: sceneRevision(scene), provider: provider.name, language }),
+      assetData: {
         ownerId,
         channelId,
         scriptId,
         sceneId,
         kind: 'VOICE_AUDIO',
         status: 'PENDING',
-        providerName: 'espeak-ng',
+        providerName: provider.name,
         providerModel: language,
-        metadata: { language, speaker: null },
+        metadata: { language, speaker: null, scriptVersion: script.version, sceneRevision: sceneRevision(scene) },
       },
-    });
-
-    const correlationId = randomUUID();
-    const job = await this.voiceQueue.add(
-      'scene-voice',
-      {
-        assetId: asset.id,
+      addJob: (payload, options) => this.voiceQueue.add('scene-voice', payload, options),
+      payload: (assetId) => ({
+        assetId,
         text: scene.narration,
         language,
+        providerName: provider.name,
+        scriptVersion: script.version,
+        sceneRevision: sceneRevision(scene),
         voiceModelPath: undefined,
-      },
-      {
-        jobId: randomUUID(),
-        attempts: 3,
-        backoff: { type: 'exponential', delay: 10_000 },
-        removeOnComplete: false,
-        removeOnFail: false,
-      },
-    );
-    return this.createMediaJobRecord({
-      ownerId,
-      channelId,
-      scriptId,
-      sceneId,
-      queueName: 'voice-generation',
-      queueJobId: job.id!,
-      correlationId,
-      jobType: 'scene-voice',
-      assetId: asset.id,
+      }),
+      backoff: 10_000,
     });
   }
 
@@ -246,6 +263,34 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
       },
       orderBy: { createdAt: 'desc' },
     });
+  }
+
+  async approveAsset(ownerId: string, channelId: string, assetId: string) {
+    const asset = await this.prisma.mediaAsset.findFirst({
+      where: { id: assetId, ownerId, channelId, status: 'READY' },
+    });
+    if (!asset?.scriptId || !asset.sceneId) throw new NotFoundException('Ready scene asset not found');
+    const script = await requireApprovedScript(this.prisma, ownerId, channelId, asset.scriptId);
+    const scene = await this.prisma.scriptScene.findFirst({
+      where: { id: asset.sceneId, scriptId: asset.scriptId, ownerId, channelId },
+    });
+    if (!scene) throw new NotFoundException('Scene not found');
+    const metadata = asset.metadata;
+    if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata) ||
+        metadata.scriptVersion !== script.version || metadata.sceneRevision !== sceneRevision(scene)) {
+      throw new BadRequestException('Asset has missing or stale input revision; generate a new asset');
+    }
+    const updated = await this.prisma.mediaAsset.updateMany({
+      where: { id: asset.id, ownerId, channelId, status: 'READY', updatedAt: asset.updatedAt },
+      data: {
+        metadata: {
+          ...metadata,
+          review: { status: 'APPROVED', reviewerId: ownerId, reviewedAt: new Date().toISOString() },
+        } as Prisma.InputJsonObject,
+      },
+    });
+    if (!updated.count) throw new BadRequestException('Asset changed during review; refresh and try again');
+    return { id: asset.id, status: 'APPROVED' };
   }
 
   async getAssetFile(ownerId: string, channelId: string, assetId: string): Promise<{
@@ -295,10 +340,11 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
 
   private async processImageJob(job: Job<ImageJobPayload>): Promise<string> {
     const payload = job.data;
-    await this.prisma.mediaJob.updateMany({
-      where: { queueJobId: job.id },
+    const started = await this.prisma.mediaJob.updateMany({
+      where: { queueJobId: job.id, status: 'QUEUE_PENDING' },
       data: { status: 'RUNNING', progress: 5, attempts: { increment: 1 }, startedAt: new Date() },
     });
+    if (!started.count) throw new Error('Media job is not queued');
     await this.prisma.mediaAsset.update({
       where: { id: payload.assetId },
       data: { status: 'PROCESSING', errorMessage: null },
@@ -311,6 +357,7 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
       width: payload.width,
       height: payload.height,
       characterReferencePaths: payload.characterReferencePaths,
+      seed: payload.seed,
     });
 
     await job.updateProgress(90);
@@ -322,7 +369,16 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
         mimeType: result.mimeType,
         providerName: result.providerName,
         providerModel: result.providerModel,
-        metadata: result.metadata as never,
+        metadata: {
+          ...result.metadata,
+          generationPrompt: payload.prompt,
+          promptInstructions: payload.promptInstructions ?? null,
+          promptModel: payload.promptModel ?? null,
+          characterReferencePaths: payload.characterReferencePaths,
+          referenceConditioning: false,
+          scriptVersion: payload.scriptVersion ?? null,
+          sceneRevision: payload.sceneRevision ?? null,
+        } as never,
       },
     });
     await this.prisma.mediaJob.updateMany({
@@ -334,17 +390,19 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
 
   private async processVoiceJob(job: Job<VoiceJobPayload>): Promise<string> {
     const payload = job.data;
-    await this.prisma.mediaJob.updateMany({
-      where: { queueJobId: job.id },
+    const started = await this.prisma.mediaJob.updateMany({
+      where: { queueJobId: job.id, status: 'QUEUE_PENDING' },
       data: { status: 'RUNNING', progress: 5, attempts: { increment: 1 }, startedAt: new Date() },
     });
+    if (!started.count) throw new Error('Media job is not queued');
     await this.prisma.mediaAsset.update({
       where: { id: payload.assetId },
       data: { status: 'PROCESSING', errorMessage: null },
     });
     await job.updateProgress(20);
 
-    const result = await this.voiceProvider.generate(payload);
+    const provider = await this.voices.select(payload.language, payload.providerName ?? 'espeak-ng');
+    const result = await provider.generate(payload);
 
     await job.updateProgress(90);
     await this.prisma.mediaAsset.update({
@@ -355,7 +413,11 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
         mimeType: result.mimeType,
         providerName: result.providerName,
         providerModel: result.providerModel,
-        metadata: result.metadata as never,
+        metadata: {
+          ...result.metadata,
+          scriptVersion: payload.scriptVersion ?? null,
+          sceneRevision: payload.sceneRevision ?? null,
+        } as never,
       },
     });
     await this.prisma.mediaJob.updateMany({
@@ -365,86 +427,95 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     return result.relativePath;
   }
 
-  private async markJobFailed(
-    assetId: string | undefined,
-    queueJobId: string | undefined,
-    error: Error,
-  ): Promise<void> {
-    if (assetId) {
-      await this.prisma.mediaAsset.update({
-        where: { id: assetId },
+  private async markJobFailed(job: Job<ImageJobPayload | VoiceJobPayload> | undefined, error: Error): Promise<void> {
+    if (!job) return;
+    const retrying = job.attemptsMade + 1 < (job.opts.attempts ?? 1);
+    if (job.id) {
+      const failed = await this.prisma.mediaJob.updateMany({
+        where: { queueJobId: job.id, status: 'RUNNING' },
         data: {
-          status: 'FAILED',
-          errorMessage: error.message,
-        },
-      });
-    }
-    if (queueJobId) {
-      await this.prisma.mediaJob.updateMany({
-        where: { queueJobId },
-        data: {
-          status: 'FAILED',
+          status: retrying ? 'QUEUE_PENDING' : 'FAILED',
           progress: 0,
-          errorMessage: error.message,
-          completedAt: new Date(),
+          errorMessage: retrying ? `Retrying: ${error.message}` : error.message,
+          completedAt: retrying ? null : new Date(),
         },
       });
+      if (failed.count && job.data.assetId) {
+        await this.prisma.mediaAsset.update({
+          where: { id: job.data.assetId },
+          data: { status: retrying ? 'PENDING' : 'FAILED', errorMessage: error.message },
+        });
+      }
     }
   }
 
-  private async createMediaJobRecord(input: {
+  private async dispatchMediaJob<T extends ImageJobPayload | VoiceJobPayload>(input: {
     ownerId: string;
     channelId: string;
     scriptId: string;
     sceneId: string;
     queueName: string;
-    queueJobId: string;
-    correlationId: string;
     jobType: string;
-    assetId: string;
+    inputKey: string;
+    assetData: Prisma.MediaAssetUncheckedCreateInput;
+    addJob: (payload: T, options: JobsOptions) => Promise<unknown>;
+    payload: (assetId: string) => T;
+    backoff: number;
   }) {
-    return this.prisma.mediaJob.create({
-      data: {
-        ownerId: input.ownerId,
-        channelId: input.channelId,
-        scriptId: input.scriptId,
-        sceneId: input.sceneId,
-        queueName: input.queueName,
-        queueJobId: input.queueJobId,
-        correlationId: input.correlationId,
-        jobType: input.jobType,
-        status: 'QUEUE_PENDING',
-        progress: 0,
-        payload: { assetId: input.assetId },
-        maxAttempts: 3,
-      },
-    });
-  }
-
-  private buildImagePrompt(scene: {
-    sceneTitle: string;
-    visualDescription: string;
-  }): string {
-    const visual = scene.visualDescription
-      .replace(/[^\x20-\x7E]/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim();
-    const title = scene.sceneTitle
-      .replace(/[^\x20-\x7E]/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim();
-    const fallback = 'A detailed devotional scene in an ancient Indian temple';
-    return [
-      'A detailed cinematic Indian devotional animation',
-      title || fallback,
-      visual || fallback,
-      'soft natural lighting',
-      'respectful character expressions',
-      'consistent poses',
-      'Indian clothing and temple architecture',
-      '16:9 composition',
-      'high detail',
-    ].join(', ');
+    const queueJobId = randomUUID();
+    const createRecord = () => this.prisma.$transaction(async (transaction) => {
+      const active = await transaction.mediaJob.findFirst({
+        where: { ownerId: input.ownerId, channelId: input.channelId, sceneId: input.sceneId,
+          jobType: input.jobType, status: { in: ['QUEUE_PENDING', 'RUNNING'] } },
+      });
+      if (active) {
+        const payload = active.payload;
+        if (!payload || typeof payload !== 'object' || Array.isArray(payload) || payload.inputKey !== input.inputKey) {
+          throw new ConflictException('A different generation is already queued for this scene');
+        }
+        return { record: active, assetId: null };
+      }
+      const asset = await transaction.mediaAsset.create({ data: input.assetData });
+      const record = await transaction.mediaJob.create({
+        data: {
+          ownerId: input.ownerId, channelId: input.channelId, scriptId: input.scriptId, sceneId: input.sceneId,
+          queueName: input.queueName, queueJobId, correlationId: randomUUID(), jobType: input.jobType,
+          status: 'QUEUE_PENDING', progress: 0, payload: { assetId: asset.id, inputKey: input.inputKey }, maxAttempts: 3,
+        },
+      });
+      return { record, assetId: asset.id };
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    let result: Awaited<ReturnType<typeof createRecord>>;
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        result = await createRecord();
+        break;
+      } catch (error) {
+        if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2034') throw error;
+        if (attempt >= 2) throw new ConflictException('Concurrent generation request; please retry');
+      }
+    }
+    if (!result.assetId) return result.record;
+    try {
+      await input.addJob(input.payload(result.assetId), {
+        jobId: queueJobId, attempts: 3, backoff: { type: 'exponential', delay: input.backoff },
+        removeOnComplete: false, removeOnFail: false,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Queue dispatch failed';
+      await this.prisma.$transaction(async (transaction) => {
+        const failed = await transaction.mediaJob.updateMany({
+          where: { queueJobId, status: 'QUEUE_PENDING' },
+          data: { status: 'FAILED', errorMessage: message, completedAt: new Date() },
+        });
+        if (failed.count) await transaction.mediaAsset.update({
+          where: { id: result.assetId! },
+          data: { status: 'FAILED', errorMessage: message },
+        });
+      });
+      throw error;
+    }
+    return result.record;
   }
 
   private async ensureScene(
@@ -453,10 +524,11 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     scriptId: string,
     sceneId: string,
   ) {
+    const script = await requireApprovedScript(this.prisma, ownerId, channelId, scriptId);
     const scene = await this.prisma.scriptScene.findFirst({
       where: { id: sceneId, ownerId, channelId, scriptId },
     });
     if (!scene) throw new NotFoundException('Scene not found');
-    return scene;
+    return { scene, script };
   }
 }

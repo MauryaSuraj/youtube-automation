@@ -1,16 +1,19 @@
 import { Injectable, ServiceUnavailableException } from '@nestjs/common';
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { randomInt, randomUUID } from 'node:crypto';
 import {
   ImageGenerationProvider,
   ImageGenerationRequest,
   ImageGenerationResult,
 } from './providers';
+import { GpuSchedulerService } from '../redis/gpu-scheduler.service';
 
 @Injectable()
 export class ComfyUiImageProvider implements ImageGenerationProvider {
   readonly name = 'comfyui';
+
+  constructor(private readonly gpu: GpuSchedulerService) {}
 
   private get baseUrl(): string {
     return (process.env.COMFYUI_BASE_URL ?? 'http://127.0.0.1:8188').replace(/\/$/, '');
@@ -49,38 +52,37 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     }
 
     let workflow: Record<string, unknown>;
+    let settings: Record<string, string | number | boolean>;
     try {
       const raw = await fs.readFile(workflowPath, 'utf8');
-      const prepared = raw
-        .replaceAll('{{prompt}}', request.prompt.replaceAll('"', '\\"'))
-        .replaceAll('{{negative_prompt}}', (request.negativePrompt ?? '').replaceAll('"', '\\"'))
-        .replaceAll('{{width}}', String(request.width ?? 1920))
-        .replaceAll('{{height}}', String(request.height ?? 1080));
-      workflow = JSON.parse(prepared) as Record<string, unknown>;
+      ({ workflow, settings } = this.prepareWorkflow(JSON.parse(raw), request));
     } catch (error) {
       throw new ServiceUnavailableException(
         `Unable to load ComfyUI workflow: ${error instanceof Error ? error.message : 'Unknown error'}`,
       );
     }
 
-    const submit = await fetch(`${this.baseUrl}/prompt`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prompt: workflow }),
-      signal: AbortSignal.timeout(30_000),
+    const { submitted, output } = await this.gpu.runExclusive(async () => {
+      const submit = await fetch(`${this.baseUrl}/prompt`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt: workflow }),
+        signal: AbortSignal.timeout(30_000),
+      });
+      if (!submit.ok) {
+        throw new ServiceUnavailableException(
+          `ComfyUI prompt submission failed (${submit.status}): ${await submit.text()}`,
+        );
+      }
+
+      const submitted = await submit.json() as { prompt_id?: string };
+      if (!submitted.prompt_id) {
+        throw new ServiceUnavailableException('ComfyUI did not return a prompt ID');
+      }
+
+      const output = await this.waitForOutput(submitted.prompt_id);
+      return { submitted, output };
     });
-    if (!submit.ok) {
-      throw new ServiceUnavailableException(
-        `ComfyUI prompt submission failed (${submit.status}): ${await submit.text()}`,
-      );
-    }
-
-    const submitted = await submit.json() as { prompt_id?: string };
-    if (!submitted.prompt_id) {
-      throw new ServiceUnavailableException('ComfyUI did not return a prompt ID');
-    }
-
-    const output = await this.waitForOutput(submitted.prompt_id);
     const storageRoot =
       process.env.MEDIA_STORAGE_PATH ?? path.resolve(process.cwd(), '../storage');
     const relativePath = `channels/shared/images/${randomUUID()}.png`;
@@ -90,15 +92,62 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
 
     return {
       providerName: this.name,
-      providerModel: process.env.COMFYUI_MODEL ?? 'configured-workflow',
+      providerModel: String(settings.checkpoint),
       relativePath,
       mimeType: 'image/png',
       metadata: {
         promptId: submitted.prompt_id,
-        width: request.width ?? 1920,
-        height: request.height ?? 1080,
+        ...settings,
+        referenceConditioning: false,
       },
     };
+  }
+
+  private prepareWorkflow(raw: unknown, request: ImageGenerationRequest): {
+    workflow: Record<string, unknown>;
+    settings: Record<string, string | number | boolean>;
+  } {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Workflow must be a JSON object');
+    const workflow = raw as Record<string, unknown>;
+    const nodes = Object.values(workflow).map((value) => {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid workflow node');
+      const node = value as { class_type?: unknown; inputs?: unknown };
+      if (typeof node.class_type !== 'string' || !node.inputs || typeof node.inputs !== 'object' || Array.isArray(node.inputs)) {
+        throw new Error('Invalid workflow node inputs');
+      }
+      return { type: node.class_type, inputs: node.inputs as Record<string, unknown> };
+    });
+    const one = (type: string) => {
+      const matches = nodes.filter((node) => node.type === type);
+      if (matches.length !== 1) throw new Error(`Workflow must contain exactly one ${type} node`);
+      return matches[0].inputs;
+    };
+    const sampler = one('KSampler');
+    const latent = one('EmptyLatentImage');
+    const checkpoint = one('CheckpointLoaderSimple');
+    const positive = nodes.filter((node) => node.type === 'CLIPTextEncode' && node.inputs.text === '{{prompt}}');
+    const negative = nodes.filter((node) => node.type === 'CLIPTextEncode' && node.inputs.text === '{{negative_prompt}}');
+    if (positive.length !== 1 || negative.length !== 1) throw new Error('Workflow requires distinct prompt placeholders');
+    positive[0].inputs.text = request.prompt;
+    negative[0].inputs.text = request.negativePrompt ?? '';
+    const width = request.width ?? 768;
+    const height = request.height ?? 432;
+    const steps = process.env.COMFYUI_STEPS ? Number(process.env.COMFYUI_STEPS) : sampler.steps;
+    const seed = request.seed ?? randomInt(0, 2 ** 48 - 1);
+    const samplerName = process.env.COMFYUI_SAMPLER?.trim() || sampler.sampler_name;
+    const checkpointName = process.env.COMFYUI_CHECKPOINT?.trim() || checkpoint.ckpt_name;
+    if (!Number.isInteger(width) || !Number.isInteger(height) || width < 64 || height < 64 ||
+        width > 4096 || height > 4096 || width % 8 !== 0 || height % 8 !== 0 ||
+        typeof steps !== 'number' || !Number.isInteger(steps) || steps < 1 || steps > 200 ||
+        !Number.isSafeInteger(seed) || seed < 0 ||
+        typeof samplerName !== 'string' || !samplerName ||
+        typeof checkpointName !== 'string' || !checkpointName) {
+      throw new Error('Invalid dimensions, seed, steps, sampler, or checkpoint');
+    }
+    Object.assign(sampler, { seed, steps, sampler_name: samplerName });
+    Object.assign(latent, { width, height });
+    checkpoint.ckpt_name = checkpointName;
+    return { workflow, settings: { width, height, seed, steps, sampler: samplerName, checkpoint: checkpointName } };
   }
 
   private async waitForOutput(promptId: string): Promise<{ bytes: Buffer }> {
@@ -106,11 +155,18 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
       const response = await fetch(`${this.baseUrl}/history/${promptId}`, {
         signal: AbortSignal.timeout(10_000),
       });
+      if (!response.ok) {
+        throw new ServiceUnavailableException(`ComfyUI history request failed (${response.status}): ${await response.text()}`);
+      }
       if (response.ok) {
         const history = await response.json() as Record<string, {
           outputs?: Record<string, { images?: Array<{ filename: string; subfolder?: string; type?: string }> }>;
+          status?: { status_str?: string; messages?: unknown };
         }>;
         const promptHistory = history[promptId];
+        if (promptHistory?.status?.status_str === 'error') {
+          throw new ServiceUnavailableException(`ComfyUI execution failed: ${JSON.stringify(promptHistory.status.messages ?? [])}`);
+        }
         const image = Object.values(promptHistory?.outputs ?? {})
           .flatMap((output) => output.images ?? [])
           .find((item) => item.filename);

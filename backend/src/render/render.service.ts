@@ -13,6 +13,7 @@ import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { isApprovedAsset, requireApprovedScript, sceneRevision } from '../common/production-prerequisites';
 
 interface RenderJobPayload {
   projectId: string;
@@ -28,6 +29,8 @@ type TimelineScene = {
   subtitleText: string;
   imagePath: string;
   audioPath: string;
+  sceneId: string;
+  revision: string;
 };
 
 @Injectable()
@@ -116,6 +119,7 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
       where: { id: projectId, ownerId, channelId },
     });
     if (!project) throw new NotFoundException('Render project not found');
+    await requireApprovedScript(this.prisma, ownerId, channelId, project.scriptId);
 
     const correlationId = randomUUID();
     const queueJobId = randomUUID();
@@ -400,6 +404,7 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
         where: { id: payload.projectId },
       });
       if (!project) throw new NotFoundException('Render project not found');
+      const script = await requireApprovedScript(this.prisma, payload.ownerId, payload.channelId, project.scriptId);
 
       const storageRoot =
         process.env.MEDIA_STORAGE_PATH ?? path.resolve(process.cwd(), '../storage');
@@ -432,7 +437,6 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
             status: 'READY',
           },
           orderBy: { createdAt: 'desc' },
-          take: 1,
         });
         const voiceAssets = await this.prisma.mediaAsset.findMany({
           where: {
@@ -444,14 +448,16 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
             status: 'READY',
           },
           orderBy: { createdAt: 'desc' },
-          take: 1,
         });
 
-        if (!imageAssets[0]?.relativePath || !voiceAssets[0]?.relativePath) {
-          throw new Error(`Scene ${scene.sceneNumber} requires a ready image and voice audio`);
+        const revision = sceneRevision(scene);
+        const image = imageAssets.find((asset) => isApprovedAsset(asset.metadata, script.version, revision));
+        const voice = voiceAssets.find((asset) => isApprovedAsset(asset.metadata, script.version, revision));
+        if (!image?.relativePath || !voice?.relativePath) {
+          throw new Error(`Scene ${scene.sceneNumber} requires an approved image and voice for the current script and scene revision`);
         }
-        const imageSource = await this.resolveStorageFile(storageRoot, imageAssets[0].relativePath);
-        const audioSource = await this.resolveStorageFile(storageRoot, voiceAssets[0].relativePath);
+        const imageSource = await this.resolveStorageFile(storageRoot, image.relativePath);
+        const audioSource = await this.resolveStorageFile(storageRoot, voice.relativePath);
         const audioProbe = await this.runFfprobe([
           '-v', 'error', '-show_entries', 'format=duration:stream=codec_type', '-of', 'json', audioSource,
         ]) as { format?: { duration?: string }; streams?: Array<{ codec_type?: string }> };
@@ -470,6 +476,8 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
 
         timeline.push({
           sceneNumber: scene.sceneNumber,
+          sceneId: scene.id,
+          revision,
           sceneTitle: scene.sceneTitle,
           durationSeconds: scene.durationSeconds,
           narration: scene.narration,
@@ -533,6 +541,15 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
       const relativeBase = `projects/${project.id}/renders/${job.id}/output`;
       await job.updateProgress(100);
       await this.prisma.$transaction(async (transaction) => {
+        const currentScript = await requireApprovedScript(transaction, payload.ownerId, payload.channelId, project.scriptId);
+        const currentScenes = await transaction.scriptScene.findMany({
+          where: { scriptId: project.scriptId, ownerId: payload.ownerId, channelId: payload.channelId },
+          orderBy: { sceneNumber: 'asc' },
+        });
+        if (currentScript.version !== script.version || currentScenes.length !== timeline.length ||
+            currentScenes.some((scene, index) => scene.id !== timeline[index].sceneId || sceneRevision(scene) !== timeline[index].revision)) {
+          throw new Error('Script or scenes changed during rendering; approve the new revision and render again');
+        }
         await transaction.renderOutput.deleteMany({ where: { projectId: project.id } });
         await transaction.renderOutput.createMany({
           data: [
@@ -591,7 +608,7 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
             errorMessage: null,
           },
         });
-      });
+      }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
 
       return mp4Path;
     } catch (error) {

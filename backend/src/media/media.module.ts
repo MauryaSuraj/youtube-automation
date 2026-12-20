@@ -4,13 +4,21 @@ import { MediaService } from './media.service';
 import { ComfyUiImageProvider } from './comfyui-image-provider';
 import { EspeakVoiceProvider } from './espeak-voice-provider';
 import { SessionGuard } from '../common/auth/session.guard';
+import { AiModule } from '../ai/ai.module';
+import { VisualPromptService } from './visual-prompt.service';
+import { PiperVoiceProvider } from './piper-voice-provider';
+import { VoiceRegistryService } from './voice-registry.service';
 
 @Module({
   controllers: [MediaController],
+  imports: [AiModule],
   providers: [
     MediaService,
     ComfyUiImageProvider,
     EspeakVoiceProvider,
+    VisualPromptService,
+    PiperVoiceProvider,
+    VoiceRegistryService,
     SessionGuard,
   ],
   exports: [MediaService],

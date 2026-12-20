@@ -12,12 +12,14 @@ import { CreateResearchDto } from './dto/research.dto';
 import { UpdateIdeaDto } from './dto/idea.dto';
 import { CreateCalendarDto } from './dto/calendar.dto';
 import { ResearchIdeaResult, ResearchIdeaSchema } from './research.schema';
+import { ModelRegistryService } from '../ai/model-registry.service';
 
 @Injectable()
 export class ResearchService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly ollama: OllamaTextProvider,
+    private readonly models: ModelRegistryService,
   ) {}
 
   async competitors(ownerId: string, channelId: string) {
@@ -46,7 +48,7 @@ export class ResearchService {
 
   async createResearch(ownerId: string, channelId: string, dto: CreateResearchDto) {
     const channel = await this.ensureChannel(ownerId, channelId);
-    const modelName = dto.model?.trim() || 'qwen2.5:3b';
+    const modelName = await this.models.resolve('research', channelId, dto.model);
     const competitors = await this.prisma.channelCompetitor.findMany({
       where: { channelId },
       select: { name: true, niche: true, notes: true, youtubeChannelId: true },

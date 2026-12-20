@@ -6,7 +6,7 @@ describe('ResearchService', () => {
     const prisma = {
       channel: { findFirst: jest.fn().mockResolvedValue(null) },
     };
-    const service = new ResearchService(prisma as never, {} as never);
+    const service = new ResearchService(prisma as never, {} as never, {} as never);
 
     await expect(
       service.ideas('owner-a', 'channel-b'),
@@ -18,7 +18,7 @@ describe('ResearchService', () => {
       channel: { findFirst: jest.fn().mockResolvedValue({ id: 'channel-a' }) },
       contentIdea: { findMany: jest.fn().mockResolvedValue([]) },
     };
-    const service = new ResearchService(prisma as never, {} as never);
+    const service = new ResearchService(prisma as never, {} as never, {} as never);
 
     await service.ideas('owner-a', 'channel-a');
 

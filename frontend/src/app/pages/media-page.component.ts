@@ -1,5 +1,5 @@
 import { Component, effect, inject, signal } from '@angular/core';
-import { HttpClient } from '@angular/common/http';
+import { HttpClient, HttpHeaders } from '@angular/common/http';
 import { ChannelContextService } from '../channel-context.service';
 
 interface Job {
@@ -16,6 +16,7 @@ interface Asset {
   status: 'PENDING' | 'PROCESSING' | 'READY' | 'FAILED' | 'ARCHIVED';
   relativePath: string | null;
   mimeType: string | null;
+  metadata: { review?: { status?: string } } | null;
 }
 
 @Component({
@@ -23,6 +24,7 @@ interface Asset {
   template: `
     <div class="page">
       <header><p>CHANNEL MEDIA</p><h1>Media Library</h1></header>
+      @if (error()) { <p role="alert">{{ error() }}</p> }
       @if (!context.selectedChannel()) {
         <div class="empty">Select a channel first.</div>
       } @else {
@@ -45,8 +47,11 @@ interface Asset {
             @for (asset of assets(); track asset.id) {
               <article class="asset-card">
                 <div class="asset-heading">
-                  <div><strong>{{ asset.kind }}</strong><small>{{ asset.status }}</small></div>
+                  <div><strong>{{ asset.kind }}</strong><small>{{ asset.status }} · {{ asset.metadata?.review?.status === 'APPROVED' ? 'Approved' : 'Not approved' }}</small></div>
                   @if (asset.status === 'READY') {
+                    @if ((asset.kind === 'SCENE_IMAGE' || asset.kind === 'VOICE_AUDIO') && asset.metadata?.review?.status !== 'APPROVED') {
+                      <button type="button" (click)="approveAsset(asset)">Approve</button>
+                    }
                     <button type="button" (click)="downloadAsset(asset)">Download</button>
                   }
                 </div>
@@ -90,6 +95,7 @@ export class MediaPageComponent {
   readonly jobs = signal<Job[]>([]);
   readonly assets = signal<Asset[]>([]);
   readonly previewUrls = signal<Record<string, string>>({});
+  readonly error = signal('');
 
   constructor() {
     effect(() => {
@@ -145,6 +151,20 @@ export class MediaPageComponent {
       anchor.download = asset.relativePath?.split('/').pop() ?? 'generated-media';
       anchor.click();
       URL.revokeObjectURL(url);
+    });
+  }
+
+  approveAsset(asset: Asset): void {
+    const channelId = this.context.selectedChannelId();
+    if (!channelId) return;
+    this.error.set('');
+    this.http.post(
+      `http://localhost:3000/api/v1/channels/${channelId}/media/assets/${asset.id}/approve`,
+      {},
+      { withCredentials: true, headers: new HttpHeaders({ 'X-CSRF-Token': this.context.csrfToken() }) },
+    ).subscribe({
+      next: () => this.load(),
+      error: (error) => this.error.set(error.error?.message ?? 'Could not approve asset.'),
     });
   }
 }
