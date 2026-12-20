@@ -1,6 +1,7 @@
 import { Component, effect, inject, signal } from '@angular/core';
 import { HttpClient, HttpHeaders } from '@angular/common/http';
 import { FormBuilder, ReactiveFormsModule, Validators } from '@angular/forms';
+import { EMPTY, catchError, switchMap, timer } from 'rxjs';
 import { ChannelContextService } from '../channel-context.service';
 
 interface Script {
@@ -35,6 +36,7 @@ interface RenderProject {
   template: `
     <div class="page">
       <header><p>VIDEO PRODUCTION</p><h1>Render Studio</h1></header>
+      @if (error()) { <p class="error">{{ error() }}</p> }
 
       @if (!context.selectedChannel()) {
         <div class="empty">Select a channel first.</div>
@@ -74,6 +76,9 @@ interface RenderProject {
 
               @if (project.errorMessage) {
                 <p class="error">{{ project.errorMessage }}</p>
+              }
+              @if ((project.status === 'QUEUE_PENDING' || project.status === 'RENDERING') && project.renderJobs[0]; as job) {
+                <p>Progress: {{ job.progress }}%</p>
               }
 
               @if (project.status === 'READY') {
@@ -120,6 +125,7 @@ export class ProductionPageComponent {
   readonly context = inject(ChannelContextService);
   readonly scripts = signal<Script[]>([]);
   readonly projects = signal<RenderProject[]>([]);
+  readonly error = signal('');
 
   readonly form = this.fb.nonNullable.group({
     scriptId: ['', [Validators.required]],
@@ -127,30 +133,38 @@ export class ProductionPageComponent {
   });
 
   constructor() {
-    effect(() => {
+    effect((onCleanup) => {
       this.context.channelVersion();
-      this.load();
-    });
-  }
-
-  private load(): void {
-    const channelId = this.context.selectedChannelId();
-    if (!channelId) {
+      const channelId = this.context.selectedChannelId();
       this.scripts.set([]);
       this.projects.set([]);
-      return;
-    }
-    this.http.get<Script[]>(
-      `http://localhost:3000/api/v1/channels/${channelId}/scripts`,
-      { withCredentials: true },
-    ).subscribe((scripts) => {
-      this.scripts.set(scripts);
-      if (scripts[0]) this.form.controls.scriptId.setValue(scripts[0].id);
+      this.error.set('');
+      this.form.controls.scriptId.setValue('');
+      if (!channelId) return;
+      const scriptsSubscription = this.http.get<Script[]>(
+        `http://localhost:3000/api/v1/channels/${channelId}/scripts`,
+        { withCredentials: true },
+      ).subscribe({
+        next: (scripts) => {
+          this.scripts.set(scripts);
+          if (scripts[0]) this.form.controls.scriptId.setValue(scripts[0].id);
+        },
+        error: () => this.error.set('Could not load scripts.'),
+      });
+      const projectsSubscription = timer(0, 3000).pipe(
+        switchMap(() => this.http.get<RenderProject[]>(
+          `http://localhost:3000/api/v1/channels/${channelId}/render-projects`,
+          { withCredentials: true },
+        ).pipe(catchError(() => {
+          this.error.set('Could not load render projects. Retrying.');
+          return EMPTY;
+        }))),
+      ).subscribe((projects) => this.projects.set(projects));
+      onCleanup(() => {
+        scriptsSubscription.unsubscribe();
+        projectsSubscription.unsubscribe();
+      });
     });
-    this.http.get<RenderProject[]>(
-      `http://localhost:3000/api/v1/channels/${channelId}/render-projects`,
-      { withCredentials: true },
-    ).subscribe((projects) => this.projects.set(projects));
   }
 
   createProject(): void {
@@ -161,7 +175,13 @@ export class ProductionPageComponent {
       `http://localhost:3000/api/v1/channels/${channelId}/render-projects`,
       { scriptId: value.scriptId, format: value.format },
       { withCredentials: true, headers: this.headers() },
-    ).subscribe(() => this.load());
+    ).subscribe({
+      error: (error) => {
+        if (this.context.selectedChannelId() === channelId) {
+          this.error.set(error.error?.message ?? 'Could not create render project.');
+        }
+      },
+    });
   }
 
   enqueue(projectId: string): void {
@@ -171,24 +191,13 @@ export class ProductionPageComponent {
       `http://localhost:3000/api/v1/channels/${channelId}/render-projects/${projectId}/render`,
       {},
       { withCredentials: true, headers: this.headers() },
-    ).subscribe(() => this.poll(projectId));
-  }
-
-  private poll(projectId: string): void {
-    const channelId = this.context.selectedChannelId();
-    if (!channelId) return;
-    const interval = window.setInterval(() => {
-      this.http.get<RenderProject>(
-        `http://localhost:3000/api/v1/channels/${channelId}/render-projects/${projectId}`,
-        { withCredentials: true },
-      ).subscribe((project) => {
-        this.projects.update((projects) =>
-          projects.map((item) => item.id === project.id ? project : item));
-        if (project.status === 'READY' || project.status === 'FAILED') {
-          window.clearInterval(interval);
+    ).subscribe({
+      error: (error) => {
+        if (this.context.selectedChannelId() === channelId) {
+          this.error.set(error.error?.message ?? 'Could not queue render.');
         }
-      });
-    }, 3000);
+      },
+    });
   }
 
   outputUrl(projectId: string, output: RenderOutput): string {

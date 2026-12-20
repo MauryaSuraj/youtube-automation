@@ -121,6 +121,27 @@ Providers return explicit unavailable or failed states. The system never creates
 placeholder images or audio and preserves existing scene assets during
 regeneration.
 
+## Phase 7 — Render Studio
+
+Select a channel in the dashboard, open Render Studio, create a project from a
+script with a scene breakdown, and start a render. Each scene needs a ready
+image and voice asset in that channel. Voice audio must fit within the scene's
+duration; otherwise rendering fails instead of truncating it. Rendering uses
+local Remotion, Chromium and FFmpeg from the backend image, not paid APIs.
+
+The project page reports queue state and errors and links to the MP4, thumbnail
+and SRT through authenticated endpoints. The video includes one subtitle per
+scene; cues use scene boundaries, not word-level narration timing. Current
+renders use one voice track per scene: music, separate dialogue and sound effect
+mixing are not yet supported. Review the picture, voice and subtitle timing
+manually; the automated checks validate decoding, streams, format and duration,
+not artistic quality.
+
+Files are stored in the media volume under
+`projects/<project-id>/renders/<job-id>/output/`. Successful rerenders replace
+the project's output references; older files remain on disk. A render uses one
+worker, and failed jobs can be started again from the dashboard.
+
 ## Where generated data is stored
 
 PostgreSQL stores structured records:

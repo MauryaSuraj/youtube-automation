@@ -1,4 +1,5 @@
 import {
+  ConflictException,
   Injectable,
   NotFoundException,
   OnModuleDestroy,
@@ -19,15 +20,15 @@ interface RenderJobPayload {
   channelId: string;
 }
 
-interface TimelineScene {
+type TimelineScene = {
   sceneNumber: number;
   sceneTitle: string;
   durationSeconds: number;
   narration: string;
   subtitleText: string;
-  imagePath?: string;
-  audioPath?: string;
-}
+  imagePath: string;
+  audioPath: string;
+};
 
 @Injectable()
 export class RenderService implements OnModuleInit, OnModuleDestroy {
@@ -116,32 +117,49 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
     });
     if (!project) throw new NotFoundException('Render project not found');
 
-    await this.prisma.renderProject.update({
-      where: { id: projectId },
-      data: { status: 'QUEUE_PENDING', errorMessage: null },
-    });
     const correlationId = randomUUID();
-    const job = await this.queue.add(
-      'render-project',
-      { projectId, ownerId, channelId },
-      {
-        jobId: randomUUID(),
-        attempts: 2,
-        backoff: { type: 'exponential', delay: 30_000 },
+    const queueJobId = randomUUID();
+    const record = await this.prisma.$transaction(async (transaction) => {
+      const claimed = await transaction.renderProject.updateMany({
+        where: { id: projectId, ownerId, channelId, status: { notIn: ['QUEUE_PENDING', 'RENDERING'] } },
+        data: { status: 'QUEUE_PENDING', errorMessage: null },
+      });
+      if (!claimed.count) throw new ConflictException('Render is already queued or running');
+      return transaction.renderJob.create({
+        data: {
+          projectId,
+          queueJobId,
+          correlationId,
+          status: 'QUEUE_PENDING',
+          progress: 0,
+          maxAttempts: 1,
+        },
+      });
+    });
+    try {
+      await this.queue.add('render-project', { projectId, ownerId, channelId }, {
+        jobId: queueJobId,
+        attempts: 1,
         removeOnComplete: false,
         removeOnFail: false,
-      },
-    );
-    return this.prisma.renderJob.create({
-      data: {
-        projectId,
-        queueJobId: job.id!,
-        correlationId,
-        status: 'QUEUE_PENDING',
-        progress: 0,
-        maxAttempts: 2,
-      },
-    });
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to enqueue render';
+      await this.prisma.$transaction(async (transaction) => {
+        const failed = await transaction.renderJob.updateMany({
+          where: { queueJobId, status: 'QUEUE_PENDING' },
+          data: { status: 'FAILED', errorMessage: message, completedAt: new Date() },
+        });
+        if (failed.count) {
+          await transaction.renderProject.updateMany({
+            where: { id: projectId, status: 'QUEUE_PENDING' },
+            data: { status: 'FAILED', errorMessage: message },
+          });
+        }
+      });
+      throw error;
+    }
+    return record;
   }
 
   async getProject(ownerId: string, channelId: string, projectId: string) {
@@ -169,16 +187,34 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
         type: outputType,
         project: { ownerId, channelId },
       },
+      orderBy: { createdAt: 'desc' },
     });
     if (!output) throw new NotFoundException('Render output not found');
     const storageRoot =
       process.env.MEDIA_STORAGE_PATH ?? path.resolve(process.cwd(), '../storage');
-    const absolutePath = path.resolve(storageRoot, ...output.relativePath.split('/'));
-    const prefix = path.resolve(storageRoot);
-    if (!absolutePath.startsWith(`${prefix}${path.sep}`)) {
-      throw new NotFoundException('Invalid render output path');
-    }
+    const absolutePath = await this.resolveStorageFile(storageRoot, output.relativePath);
     return { absolutePath, mimeType: output.mimeType, fileName: path.basename(absolutePath) };
+  }
+
+  private async resolveStorageFile(storageRoot: string, relativePath: string): Promise<string> {
+    const root = await fs.realpath(storageRoot);
+    const candidate = path.resolve(root, relativePath);
+    if (!candidate.startsWith(`${root}${path.sep}`)) {
+      throw new Error('Invalid storage path');
+    }
+    const resolved = await fs.realpath(candidate);
+    if (!resolved.startsWith(`${root}${path.sep}`)) {
+      throw new Error('Storage path resolves outside storage root');
+    }
+    return resolved;
+  }
+
+  private async updateProgress(job: Job<RenderJobPayload>, progress: number): Promise<void> {
+    await this.prisma.renderJob.updateMany({
+      where: { queueJobId: job.id },
+      data: { progress },
+    });
+    await job.updateProgress(progress);
   }
 
   private async renderWithRemotion(
@@ -247,8 +283,9 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
   }
 
   private formatSrtTime(seconds: number): string {
-    const safe = Math.max(0, Math.floor(seconds));
-    const milliseconds = Math.round((seconds - safe) * 1000);
+    const totalMilliseconds = Math.max(0, Math.round(seconds * 1000));
+    const safe = Math.floor(totalMilliseconds / 1000);
+    const milliseconds = totalMilliseconds % 1000;
     const hours = Math.floor(safe / 3600);
     const minutes = Math.floor((safe % 3600) / 60);
     const secs = safe % 60;
@@ -282,6 +319,8 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
     probe: unknown,
     expectedWidth: number,
     expectedHeight: number,
+    expectedFps: number,
+    expectedDuration: number,
   ): {
     passed: boolean;
     codec?: string;
@@ -319,7 +358,11 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
       video?.codec_name === 'h264' &&
       width === expectedWidth &&
       height === expectedHeight &&
-      durationSeconds > 0;
+      Boolean(audio) &&
+      fps !== undefined &&
+      Math.abs(fps - expectedFps) < 0.01 &&
+      Number.isFinite(durationSeconds) &&
+      Math.abs(durationSeconds - expectedDuration) <= 1 / expectedFps + 0.05;
     return {
       passed,
       codec: video?.codec_name,
@@ -332,6 +375,8 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
       details: {
         expectedWidth,
         expectedHeight,
+        expectedFps,
+        expectedDuration,
         streamCount: streams.length,
       },
     };
@@ -339,16 +384,18 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
 
   private async processRender(job: Job<RenderJobPayload>): Promise<string> {
     const payload = job.data;
-    await this.prisma.renderJob.updateMany({
-      where: { queueJobId: job.id },
-      data: { status: 'RUNNING', progress: 5, attempts: { increment: 1 }, startedAt: new Date() },
-    });
-    await this.prisma.renderProject.update({
-      where: { id: payload.projectId },
-      data: { status: 'RENDERING', errorMessage: null },
-    });
-
+    let claimed = false;
     try {
+      const started = await this.prisma.renderJob.updateMany({
+        where: { queueJobId: job.id, projectId: payload.projectId, status: 'QUEUE_PENDING' },
+        data: { status: 'RUNNING', progress: 5, attempts: { increment: 1 }, startedAt: new Date() },
+      });
+      if (!started.count) throw new Error('Render job is not queued');
+      claimed = true;
+      await this.prisma.renderProject.update({
+        where: { id: payload.projectId },
+        data: { status: 'RENDERING', errorMessage: null },
+      });
       const project = await this.prisma.renderProject.findUnique({
         where: { id: payload.projectId },
       });
@@ -356,7 +403,8 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
 
       const storageRoot =
         process.env.MEDIA_STORAGE_PATH ?? path.resolve(process.cwd(), '../storage');
-      const projectDir = path.join(storageRoot, 'projects', project.id);
+      if (!job.id) throw new Error('Render job ID is missing');
+      const projectDir = path.join(storageRoot, 'projects', project.id, 'renders', job.id);
       const publicDir = path.join(projectDir, 'public');
       const outputDir = path.join(projectDir, 'output');
       await fs.mkdir(path.join(publicDir, 'images'), { recursive: true });
@@ -371,6 +419,9 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
 
       const timeline: TimelineScene[] = [];
       for (const scene of scenes) {
+        if (!Number.isInteger(scene.durationSeconds) || scene.durationSeconds <= 0) {
+          throw new Error(`Scene ${scene.sceneNumber} has an invalid duration`);
+        }
         const imageAssets = await this.prisma.mediaAsset.findMany({
           where: {
             ownerId: payload.ownerId,
@@ -396,31 +447,26 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
           take: 1,
         });
 
-        let imagePath: string | undefined;
-        if (imageAssets[0]?.relativePath) {
-          const source = path.resolve(storageRoot, ...imageAssets[0].relativePath.split('/'));
-          try {
-            await fs.access(source);
-            const targetName = `scene-${scene.sceneNumber}.png`;
-            await fs.copyFile(source, path.join(publicDir, 'images', targetName));
-            imagePath = `images/${targetName}`;
-          } catch {
-            imagePath = undefined;
-          }
+        if (!imageAssets[0]?.relativePath || !voiceAssets[0]?.relativePath) {
+          throw new Error(`Scene ${scene.sceneNumber} requires a ready image and voice audio`);
         }
-
-        let audioPath: string | undefined;
-        if (voiceAssets[0]?.relativePath) {
-          const source = path.resolve(storageRoot, ...voiceAssets[0].relativePath.split('/'));
-          try {
-            await fs.access(source);
-            const targetName = `scene-${scene.sceneNumber}.wav`;
-            await fs.copyFile(source, path.join(publicDir, 'audio', targetName));
-            audioPath = `audio/${targetName}`;
-          } catch {
-            audioPath = undefined;
-          }
+        const imageSource = await this.resolveStorageFile(storageRoot, imageAssets[0].relativePath);
+        const audioSource = await this.resolveStorageFile(storageRoot, voiceAssets[0].relativePath);
+        const audioProbe = await this.runFfprobe([
+          '-v', 'error', '-show_entries', 'format=duration:stream=codec_type', '-of', 'json', audioSource,
+        ]) as { format?: { duration?: string }; streams?: Array<{ codec_type?: string }> };
+        const audioDuration = Number(audioProbe.format?.duration);
+        if (!audioProbe.streams?.some((stream) => stream.codec_type === 'audio') ||
+            !Number.isFinite(audioDuration) || audioDuration <= 0) {
+          throw new Error(`Scene ${scene.sceneNumber} has invalid voice audio`);
         }
+        if (audioDuration > scene.durationSeconds + 0.05) {
+          throw new Error(`Scene ${scene.sceneNumber} voice audio exceeds its duration`);
+        }
+        const imageName = `scene-${scene.sceneNumber}${path.extname(imageSource)}`;
+        const audioName = `scene-${scene.sceneNumber}${path.extname(audioSource)}`;
+        await fs.copyFile(imageSource, path.join(publicDir, 'images', imageName));
+        await fs.copyFile(audioSource, path.join(publicDir, 'audio', audioName));
 
         timeline.push({
           sceneNumber: scene.sceneNumber,
@@ -428,16 +474,16 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
           durationSeconds: scene.durationSeconds,
           narration: scene.narration,
           subtitleText: scene.subtitleText ?? scene.narration,
-          imagePath,
-          audioPath,
+          imagePath: `images/${imageName}`,
+          audioPath: `audio/${audioName}`,
         });
       }
 
       await this.prisma.renderProject.update({
         where: { id: project.id },
-        data: { timeline: timeline as unknown as never, status: 'RENDERING' },
+        data: { timeline, status: 'RENDERING' },
       });
-      await job.updateProgress(20);
+      await this.updateProgress(job, 20);
 
       const srtPath = path.join(outputDir, 'subtitles.srt');
       await fs.writeFile(srtPath, this.buildSrt(timeline), 'utf8');
@@ -445,30 +491,18 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
       const remotionTempPath = path.join(outputDir, '.remotion-output.mp4');
       const mp4Path = path.join(outputDir, 'output.mp4');
       await this.renderWithRemotion(project, timeline, publicDir, remotionTempPath);
-      await job.updateProgress(85);
+      await this.updateProgress(job, 85);
 
       await this.runFfmpeg([
         '-y',
         '-i',
         remotionTempPath,
-        '-map',
-        '0:v:0',
-        '-map',
-        '0:a?',
-        '-vf',
-        `subtitles=${srtPath}`,
-        '-c:v',
-        'libx264',
-        '-pix_fmt',
-        'yuv420p',
-        '-c:a',
-        'aac',
-        '-b:a',
-        '128k',
-        '-shortest',
+        '-c', 'copy',
+        '-movflags', '+faststart',
         mp4Path,
       ]);
 
+      await this.runFfmpeg(['-v', 'error', '-xerror', '-i', mp4Path, '-f', 'null', '-']);
       const ffprobe = await this.runFfprobe([
         '-v',
         'error',
@@ -478,7 +512,11 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
         'json',
         mp4Path,
       ]);
-      const quality = this.evaluateQuality(ffprobe, project.width, project.height);
+      const quality = this.evaluateQuality(
+        ffprobe, project.width, project.height, project.fps,
+        timeline.reduce((total, scene) => total + scene.durationSeconds, 0),
+      );
+      if (!quality.passed) throw new Error('Rendered video failed quality checks');
 
       const thumbnailPath = path.join(outputDir, 'thumbnail.jpg');
       await this.runFfmpeg([
@@ -492,8 +530,10 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
         thumbnailPath,
       ]);
 
-      const relativeBase = `projects/${project.id}/output`;
+      const relativeBase = `projects/${project.id}/renders/${job.id}/output`;
+      await job.updateProgress(100);
       await this.prisma.$transaction(async (transaction) => {
+        await transaction.renderOutput.deleteMany({ where: { projectId: project.id } });
         await transaction.renderOutput.createMany({
           data: [
             {
@@ -553,18 +593,21 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
         });
       });
 
-      await job.updateProgress(100);
       return mp4Path;
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Render failed';
-      await this.prisma.renderProject.update({
-        where: { id: payload.projectId },
-        data: { status: 'FAILED', errorMessage: message },
-      });
-      await this.prisma.renderJob.updateMany({
-        where: { queueJobId: job.id },
-        data: { status: 'FAILED', progress: 0, errorMessage: message, completedAt: new Date() },
-      });
+      if (claimed) {
+        await this.prisma.$transaction(async (transaction) => {
+          await transaction.renderProject.update({
+            where: { id: payload.projectId },
+            data: { status: 'FAILED', errorMessage: message },
+          });
+          await transaction.renderJob.updateMany({
+            where: { queueJobId: job.id },
+            data: { status: 'FAILED', errorMessage: message, completedAt: new Date() },
+          });
+        });
+      }
       throw error;
     }
   }
