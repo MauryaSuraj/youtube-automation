@@ -1,4 +1,4 @@
-import { Injectable, ServiceUnavailableException } from '@nestjs/common';
+import { ConflictException, Injectable, ServiceUnavailableException } from '@nestjs/common';
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 import { randomInt, randomUUID } from 'node:crypto';
@@ -7,7 +7,21 @@ import {
   ImageGenerationRequest,
   ImageGenerationResult,
 } from './providers';
-import { GpuSchedulerService } from '../redis/gpu-scheduler.service';
+import { GpuExecutionFinishedError, GpuSchedulerService } from '../redis/gpu-scheduler.service';
+
+export interface ComfyUiConfigurationCheck {
+  state: 'checks_passed' | 'blocked' | 'unknown';
+  detail: string;
+  workflow?: string;
+  checkpoint?: string;
+  sampler?: string;
+}
+
+export class ImageGenerationCancelled extends GpuExecutionFinishedError {
+  constructor() {
+    super('Image generation was cancelled');
+  }
+}
 
 @Injectable()
 export class ComfyUiImageProvider implements ImageGenerationProvider {
@@ -38,7 +52,164 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     }
   }
 
-  async generate(request: ImageGenerationRequest): Promise<ImageGenerationResult> {
+  async configurationCheck(
+    connectivity: { status: 'healthy' | 'unhealthy'; detail?: string },
+  ): Promise<ComfyUiConfigurationCheck> {
+    if ((process.env.COMFYUI_ENABLED ?? 'false').toLowerCase() !== 'true') {
+      return { state: 'blocked', detail: 'ComfyUI is disabled' };
+    }
+    const workflowPath = process.env.COMFYUI_WORKFLOW_PATH;
+    if (!workflowPath) return { state: 'blocked', detail: 'COMFYUI_WORKFLOW_PATH is not configured' };
+
+    let prepared: ReturnType<ComfyUiImageProvider['prepareWorkflow']>;
+    try {
+      const raw = await fs.readFile(workflowPath, 'utf8');
+      prepared = this.prepareWorkflow(JSON.parse(raw), { prompt: 'Configuration check' });
+    } catch (error) {
+      return {
+        state: 'blocked',
+        workflow: path.basename(workflowPath),
+        detail: `Workflow configuration is invalid: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+    const settings = {
+      workflow: path.basename(workflowPath),
+      checkpoint: String(prepared.settings.checkpoint),
+      sampler: String(prepared.settings.sampler),
+    };
+    if (connectivity.status !== 'healthy') {
+      return { ...settings, state: 'unknown', detail: connectivity.detail ?? 'ComfyUI is unreachable' };
+    }
+
+    let info: unknown;
+    try {
+      const response = await fetch(`${this.baseUrl}/object_info`, { signal: AbortSignal.timeout(5000) });
+      if (!response.ok) {
+        return { ...settings, state: 'unknown', detail: `ComfyUI node information returned ${response.status}` };
+      }
+      info = await response.json();
+    } catch (error) {
+      return {
+        ...settings, state: 'unknown',
+        detail: `Could not inspect ComfyUI nodes: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+    if (!info || typeof info !== 'object' || Array.isArray(info)) {
+      return { ...settings, state: 'unknown', detail: 'ComfyUI returned invalid node information' };
+    }
+    const nodes = info as Record<string, unknown>;
+    const missing = prepared.nodeTypes
+      .filter((name) => !Object.prototype.hasOwnProperty.call(nodes, name));
+    if (missing.length) {
+      return { ...settings, state: 'blocked', detail: `ComfyUI is missing workflow nodes: ${missing.join(', ')}` };
+    }
+    if (prepared.nodeTypes.some((name) => !nodes[name] || typeof nodes[name] !== 'object' || Array.isArray(nodes[name]))) {
+      return { ...settings, state: 'unknown', detail: 'ComfyUI returned invalid workflow node information' };
+    }
+    const checkpointChoices = this.nodeChoices(nodes.CheckpointLoaderSimple, 'ckpt_name');
+    const samplerChoices = this.nodeChoices(nodes.KSampler, 'sampler_name');
+    if (!checkpointChoices || !samplerChoices) {
+      return { ...settings, state: 'unknown', detail: 'ComfyUI did not provide checkpoint or sampler choices' };
+    }
+    if (!checkpointChoices.includes(settings.checkpoint)) {
+      return { ...settings, state: 'blocked', detail: `Configured checkpoint is not available: ${settings.checkpoint}` };
+    }
+    if (!samplerChoices.includes(settings.sampler)) {
+      return { ...settings, state: 'blocked', detail: `Configured sampler is not available: ${settings.sampler}` };
+    }
+    return {
+      ...settings, state: 'checks_passed',
+      detail: 'Required workflow nodes and placeholders, checkpoint and sampler were checked; execution and image quality were not tested',
+    };
+  }
+
+  private nodeChoices(node: unknown, name: string): string[] | null {
+    if (!node || typeof node !== 'object' || Array.isArray(node)) return null;
+    const input = (node as { input?: unknown }).input;
+    if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
+    const required = (input as { required?: unknown }).required;
+    if (!required || typeof required !== 'object' || Array.isArray(required)) return null;
+    const spec = (required as Record<string, unknown>)[name];
+    if (!Array.isArray(spec) || !Array.isArray(spec[0])) return null;
+    const choices: unknown[] = spec[0];
+    if (!choices.every((item): item is string => typeof item === 'string')) return null;
+    return choices;
+  }
+
+  async recoverGpuReservation(operatorId: string): Promise<{ state: 'released'; providerJobId: string }> {
+    return this.gpu.recoverComfyUi(operatorId, this.baseUrl, (promptId) => this.verifyRecovery(promptId));
+  }
+
+  async verifyEmptyQueue(): Promise<void> {
+    if ((process.env.COMFYUI_ENABLED ?? 'false').toLowerCase() !== 'true') return;
+    let queue: unknown;
+    try {
+      const response = await fetch(`${this.baseUrl}/queue`, { signal: AbortSignal.timeout(10_000) });
+      if (!response.ok) throw new Error(`ComfyUI returned ${response.status}`);
+      queue = await response.json();
+    } catch (error) {
+      throw new ServiceUnavailableException(
+        `Cannot check ComfyUI; reservation retained: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    if (!queue || typeof queue !== 'object' || Array.isArray(queue)) {
+      throw new ConflictException('ComfyUI queue state is invalid; reservation retained');
+    }
+    const state = queue as { queue_running?: unknown; queue_pending?: unknown };
+    if (!Array.isArray(state.queue_running) || !Array.isArray(state.queue_pending)) {
+      throw new ConflictException('ComfyUI queue state is invalid; reservation retained');
+    }
+    if (state.queue_running.length || state.queue_pending.length) {
+      throw new ConflictException('ComfyUI still has running or queued work; reservation retained');
+    }
+  }
+
+  private async verifyRecovery(promptId: string): Promise<void> {
+    let history: unknown;
+    let queue: unknown;
+    try {
+      const response = await fetch(`${this.baseUrl}/history/${encodeURIComponent(promptId)}`, {
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!response.ok) throw new Error(`ComfyUI history returned ${response.status}`);
+      history = await response.json();
+      const queueResponse = await fetch(`${this.baseUrl}/queue`, { signal: AbortSignal.timeout(10_000) });
+      if (!queueResponse.ok) throw new Error(`ComfyUI queue returned ${queueResponse.status}`);
+      queue = await queueResponse.json();
+    } catch (error) {
+      throw new ServiceUnavailableException(
+        `Cannot verify ComfyUI execution; reservation retained: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    if (!history || typeof history !== 'object' || Array.isArray(history) ||
+        !queue || typeof queue !== 'object' || Array.isArray(queue)) {
+      throw new ConflictException('ComfyUI execution state is invalid; reservation retained');
+    }
+    const entry = (history as Record<string, unknown>)[promptId];
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new ConflictException('ComfyUI has no terminal history for this prompt; reservation retained');
+    }
+    const status = (entry as { status?: unknown }).status;
+    if (!status || typeof status !== 'object' || Array.isArray(status)) {
+      throw new ConflictException('ComfyUI prompt status is unknown; reservation retained');
+    }
+    const terminal = status as { status_str?: unknown; completed?: unknown };
+    if (!(terminal.status_str === 'error' || (terminal.status_str === 'success' && terminal.completed === true))) {
+      throw new ConflictException('ComfyUI has not confirmed terminal execution; reservation retained');
+    }
+    const state = queue as { queue_running?: unknown; queue_pending?: unknown };
+    if (!Array.isArray(state.queue_running) || !Array.isArray(state.queue_pending)) {
+      throw new ConflictException('ComfyUI queue state is invalid; reservation retained');
+    }
+    if (state.queue_running.length || state.queue_pending.length) {
+      throw new ConflictException('ComfyUI still has running or queued work; reservation retained');
+    }
+  }
+
+  async generate(
+    request: ImageGenerationRequest,
+    isCancellationRequested: () => Promise<boolean> = async () => false,
+  ): Promise<ImageGenerationResult> {
     const health = await this.healthCheck();
     if (health.status !== 'healthy') {
       throw new ServiceUnavailableException(health.detail ?? 'ComfyUI unavailable');
@@ -62,16 +233,23 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
       );
     }
 
-    const { submitted, output } = await this.gpu.runExclusive(async () => {
+    const { submitted, output } = await this.gpu.runExclusive(async (reservation) => {
+      if (await isCancellationRequested()) throw new ImageGenerationCancelled();
+      const requestedPromptId = randomUUID();
+      await reservation.recordProviderJob(requestedPromptId);
       const submit = await fetch(`${this.baseUrl}/prompt`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prompt: workflow }),
+        body: JSON.stringify({ prompt: workflow, prompt_id: requestedPromptId }),
         signal: AbortSignal.timeout(30_000),
       });
       if (!submit.ok) {
+        const detail = await submit.text();
+        if ([400, 404, 422].includes(submit.status)) {
+          throw new GpuExecutionFinishedError(`ComfyUI rejected prompt (${submit.status}): ${detail}`);
+        }
         throw new ServiceUnavailableException(
-          `ComfyUI prompt submission failed (${submit.status}): ${await submit.text()}`,
+          `ComfyUI prompt submission failed (${submit.status}): ${detail}`,
         );
       }
 
@@ -79,10 +257,13 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
       if (!submitted.prompt_id) {
         throw new ServiceUnavailableException('ComfyUI did not return a prompt ID');
       }
+      if (submitted.prompt_id !== requestedPromptId) {
+        await reservation.recordProviderJob(submitted.prompt_id);
+      }
 
-      const output = await this.waitForOutput(submitted.prompt_id);
+      const output = await this.waitForOutput(submitted.prompt_id, isCancellationRequested);
       return { submitted, output };
-    });
+    }, 'comfyui', this.baseUrl);
     const storageRoot =
       process.env.MEDIA_STORAGE_PATH ?? path.resolve(process.cwd(), '../storage');
     const relativePath = `channels/shared/images/${randomUUID()}.png`;
@@ -106,6 +287,7 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
   private prepareWorkflow(raw: unknown, request: ImageGenerationRequest): {
     workflow: Record<string, unknown>;
     settings: Record<string, string | number | boolean>;
+    nodeTypes: string[];
   } {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Workflow must be a JSON object');
     const workflow = raw as Record<string, unknown>;
@@ -147,11 +329,41 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     Object.assign(sampler, { seed, steps, sampler_name: samplerName });
     Object.assign(latent, { width, height });
     checkpoint.ckpt_name = checkpointName;
-    return { workflow, settings: { width, height, seed, steps, sampler: samplerName, checkpoint: checkpointName } };
+    return {
+      workflow,
+      settings: { width, height, seed, steps, sampler: samplerName, checkpoint: checkpointName },
+      nodeTypes: [...new Set(nodes.map((node) => node.type))],
+    };
   }
 
-  private async waitForOutput(promptId: string): Promise<{ bytes: Buffer }> {
+  private async waitForOutput(
+    promptId: string,
+    isCancellationRequested: () => Promise<boolean> = async () => false,
+  ): Promise<{ bytes: Buffer }> {
+    let cancellationAccepted = false;
     for (let attempt = 0; attempt < 120; attempt += 1) {
+      if (cancellationAccepted) {
+        if (!(await this.isPromptQueued(promptId))) throw new ImageGenerationCancelled();
+      } else if (await isCancellationRequested()) {
+        const cancel = await fetch(`${this.baseUrl}/api/jobs/${encodeURIComponent(promptId)}/cancel`, {
+          method: 'POST',
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (!cancel.ok) {
+          throw new ServiceUnavailableException(`ComfyUI cancellation failed (${cancel.status}); execution state is unknown`);
+        }
+        const result: unknown = await cancel.json();
+        if (!result || typeof result !== 'object' || Array.isArray(result) ||
+            typeof (result as { cancelled?: unknown }).cancelled !== 'boolean') {
+          throw new ServiceUnavailableException('ComfyUI cancellation response is invalid; execution state is unknown');
+        }
+        cancellationAccepted = (result as { cancelled: boolean }).cancelled;
+        if (cancellationAccepted) {
+          if (!(await this.isPromptQueued(promptId))) throw new ImageGenerationCancelled();
+          await new Promise((resolve) => setTimeout(resolve, 3000));
+          continue;
+        }
+      }
       const response = await fetch(`${this.baseUrl}/history/${promptId}`, {
         signal: AbortSignal.timeout(10_000),
       });
@@ -161,16 +373,19 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
       if (response.ok) {
         const history = await response.json() as Record<string, {
           outputs?: Record<string, { images?: Array<{ filename: string; subfolder?: string; type?: string }> }>;
-          status?: { status_str?: string; messages?: unknown };
+          status?: { status_str?: string; completed?: boolean; messages?: unknown };
         }>;
         const promptHistory = history[promptId];
         if (promptHistory?.status?.status_str === 'error') {
-          throw new ServiceUnavailableException(`ComfyUI execution failed: ${JSON.stringify(promptHistory.status.messages ?? [])}`);
+          const message = `ComfyUI execution failed: ${JSON.stringify(promptHistory.status.messages ?? [])}`;
+          if (!(await this.isPromptQueued(promptId))) throw new GpuExecutionFinishedError(message);
+          throw new ServiceUnavailableException(`${message}; prompt is still queued`);
         }
         const image = Object.values(promptHistory?.outputs ?? {})
           .flatMap((output) => output.images ?? [])
           .find((item) => item.filename);
-        if (image) {
+        if (image && promptHistory?.status?.status_str === 'success' &&
+            promptHistory.status.completed === true && !(await this.isPromptQueued(promptId))) {
           const params = new URLSearchParams({
             filename: image.filename,
             subfolder: image.subfolder ?? '',
@@ -190,5 +405,19 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
       await new Promise((resolve) => setTimeout(resolve, 3000));
     }
     throw new ServiceUnavailableException('ComfyUI image generation timed out');
+  }
+
+  private async isPromptQueued(promptId: string): Promise<boolean> {
+    const response = await fetch(`${this.baseUrl}/queue`, { signal: AbortSignal.timeout(10_000) });
+    if (!response.ok) {
+      throw new ServiceUnavailableException(`ComfyUI queue check failed (${response.status})`);
+    }
+    const queue = await response.json() as { queue_running?: unknown; queue_pending?: unknown };
+    const valid = (value: unknown): value is Array<[unknown, string, ...unknown[]]> =>
+      Array.isArray(value) && value.every((item) => Array.isArray(item) && typeof item[1] === 'string');
+    if (!valid(queue.queue_running) || !valid(queue.queue_pending)) {
+      throw new ServiceUnavailableException('ComfyUI queue status is invalid');
+    }
+    return [...queue.queue_running, ...queue.queue_pending].some((item) => item[1] === promptId);
   }
 }

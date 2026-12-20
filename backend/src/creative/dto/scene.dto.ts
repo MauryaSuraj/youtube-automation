@@ -5,9 +5,15 @@ import {
   IsString,
   MaxLength,
   Min,
+  ValidateIf,
 } from 'class-validator';
 
 export class UpdateSceneDto {
+  @IsInt()
+  @Min(1)
+  @ValidateIf((_object, value) => value !== undefined)
+  expectedScriptVersion?: number;
+
   @IsString()
   @IsOptional()
   @MaxLength(200)

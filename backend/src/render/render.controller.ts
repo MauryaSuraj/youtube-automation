@@ -45,6 +45,27 @@ export class RenderController {
     return this.render.enqueueRender(user.id, channelId, projectId);
   }
 
+  @Post('channels/:channelId/render-projects/:projectId/jobs/:jobId/cancel')
+  cancelJob(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('channelId') channelId: string,
+    @Param('projectId') projectId: string,
+    @Param('jobId') jobId: string,
+  ) {
+    return this.render.cancelJob(user.id, channelId, projectId, jobId);
+  }
+
+  @Post('channels/:channelId/render-projects/:projectId/jobs/:jobId/recover-stopped')
+  recoverStoppedJob(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('channelId') channelId: string,
+    @Param('projectId') projectId: string,
+    @Param('jobId') jobId: string,
+    @Body() body: { confirmedStopped?: boolean },
+  ) {
+    return this.render.recoverStoppedJob(user.id, channelId, projectId, jobId, body?.confirmedStopped);
+  }
+
   @Get('channels/:channelId/render-projects/:projectId')
   getProject(
     @CurrentUser() user: AuthenticatedUser,

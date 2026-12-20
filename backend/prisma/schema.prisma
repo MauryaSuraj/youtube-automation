@@ -32,6 +32,7 @@ model User {
   sessions     Session[]
   auditLogs    AuditLog[]
   channels     Channel[]
+  videoProjects VideoProject[]
   createdAt    DateTime     @default(now()) @map("created_at")
   updatedAt    DateTime     @updatedAt @map("updated_at")
 
@@ -91,6 +92,7 @@ model Channel {
   settings             ChannelSettings?
   branding             ChannelBranding?
   schedules            ChannelSchedule[]
+  videoProjects        VideoProject[]
   createdAt            DateTime         @default(now()) @map("created_at")
   updatedAt            DateTime         @updatedAt @map("updated_at")
 
@@ -229,6 +231,7 @@ model Script {
   updatedAt DateTime     @updatedAt @map("updated_at")
   versions  ScriptVersion[]
   scenes    ScriptScene[]
+  videoProject VideoProject?
 
   @@index([channelId, status, createdAt])
   @@index([ownerId, channelId])
@@ -326,6 +329,7 @@ model ContentIdea {
   scores        TopicScore[]
   keywords      Keyword[]
   calendarItems ContentCalendar[]
+  videoProjects VideoProject[]
 
   @@index([channelId, status, createdAt])
   @@map("content_ideas")
@@ -374,9 +378,103 @@ model ContentCalendar {
   notes       String?
   createdAt   DateTime       @default(now()) @map("created_at")
   updatedAt   DateTime       @updatedAt @map("updated_at")
+  videoProject VideoProject?
 
   @@index([channelId, plannedDate, status])
   @@map("content_calendars")
+}
+
+model VideoProject {
+  id         String           @id @default(uuid()) @db.Uuid
+  ownerId    String           @map("owner_id") @db.Uuid
+  owner      User             @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  channelId  String           @map("channel_id") @db.Uuid
+  channel    Channel          @relation(fields: [channelId], references: [id], onDelete: Cascade)
+  title      String
+  ideaId     String?          @map("idea_id") @db.Uuid
+  idea       ContentIdea?     @relation(fields: [ideaId], references: [id], onDelete: SetNull)
+  calendarId String?          @unique @map("calendar_id") @db.Uuid
+  calendar   ContentCalendar? @relation(fields: [calendarId], references: [id], onDelete: SetNull)
+  scriptId   String?          @unique @map("script_id") @db.Uuid
+  script     Script?          @relation(fields: [scriptId], references: [id], onDelete: SetNull)
+  contextVersion Int          @default(0) @map("context_version")
+  workflows  ProductionWorkflow[]
+  createdAt  DateTime         @default(now()) @map("created_at")
+  updatedAt  DateTime         @updatedAt @map("updated_at")
+
+  @@index([ownerId, channelId, createdAt])
+  @@map("video_projects")
+}
+
+enum WorkflowMode {
+  MANUAL
+  HYBRID
+  AUTOMATIC
+}
+
+enum WorkflowStatus {
+  ACTIVE
+  WAITING_APPROVAL
+  WAITING_MANUAL
+  WAITING_RENDER
+  FAILED
+  CANCELLED
+}
+
+enum WorkflowStageName {
+  SCRIPT
+  STORYBOARD
+  MEDIA
+  RENDER
+  FINAL_RENDER
+}
+
+enum WorkflowStageStatus {
+  QUEUE_PENDING
+  RUNNING
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+model ProductionWorkflow {
+  id           String           @id @default(uuid()) @db.Uuid
+  projectId    String           @map("project_id") @db.Uuid
+  project      VideoProject     @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  mode         WorkflowMode     @default(HYBRID)
+  status       WorkflowStatus
+  currentStage String           @map("current_stage")
+  message      String?
+  createdAt    DateTime         @default(now()) @map("created_at")
+  updatedAt    DateTime         @updatedAt @map("updated_at")
+  stages       ProductionWorkflowStage[]
+
+  @@index([projectId, createdAt])
+  @@index([status, updatedAt])
+  @@map("production_workflows")
+}
+
+model ProductionWorkflowStage {
+  id            String              @id @default(uuid()) @db.Uuid
+  workflowId    String              @map("workflow_id") @db.Uuid
+  workflow      ProductionWorkflow  @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+  name          WorkflowStageName
+  status        WorkflowStageStatus @default(QUEUE_PENDING)
+  input         Json
+  output        Json?
+  progress      Int                 @default(0)
+  attempts      Int                 @default(0)
+  errorMessage  String?             @map("error_message")
+  dispatchedAt  DateTime?           @map("dispatched_at")
+  nextAttemptAt DateTime            @default(now()) @map("next_attempt_at")
+  startedAt     DateTime?           @map("started_at")
+  completedAt   DateTime?           @map("completed_at")
+  createdAt     DateTime            @default(now()) @map("created_at")
+  updatedAt     DateTime            @updatedAt @map("updated_at")
+
+  @@unique([workflowId, name])
+  @@index([status, nextAttemptAt])
+  @@map("production_workflow_stages")
 }
 
 enum CharacterStatus {
@@ -526,6 +624,7 @@ enum MediaAssetStatus {
   PROCESSING
   READY
   FAILED
+  CANCELLED
   ARCHIVED
 }
 
@@ -579,8 +678,10 @@ model MediaJob {
   errorMessage  String?        @map("error_message")
   startedAt     DateTime?      @map("started_at")
   completedAt   DateTime?      @map("completed_at")
+  cancelRequestedAt DateTime?  @map("cancel_requested_at")
   createdAt     DateTime       @default(now()) @map("created_at")
   updatedAt     DateTime       @updatedAt @map("updated_at")
+  dispatch      QueueDispatch?
 
   @@index([ownerId, channelId, status])
   @@index([queueName, status])
@@ -643,9 +744,45 @@ model RenderJob {
   completedAt   DateTime?          @map("completed_at")
   createdAt     DateTime           @default(now()) @map("created_at")
   updatedAt     DateTime           @updatedAt @map("updated_at")
+  dispatch      QueueDispatch?
 
   @@index([projectId, status])
   @@map("render_jobs")
+}
+
+model QueueDispatch {
+  id           String     @id @default(uuid()) @db.Uuid
+  mediaJobId   String?    @unique @map("media_job_id") @db.Uuid
+  mediaJob     MediaJob?  @relation(fields: [mediaJobId], references: [id], onDelete: Cascade)
+  renderJobId  String?    @unique @map("render_job_id") @db.Uuid
+  renderJob    RenderJob? @relation(fields: [renderJobId], references: [id], onDelete: Cascade)
+  queueName    String     @map("queue_name")
+  queueJobId   String     @unique @map("queue_job_id")
+  jobName      String     @map("job_name")
+  payload      Json
+  maxAttempts  Int        @map("max_attempts")
+  backoffMs    Int?       @map("backoff_ms")
+  attempts     Int        @default(0)
+  lastError    String?    @map("last_error")
+  nextAttemptAt DateTime  @default(now()) @map("next_attempt_at")
+  dispatchedAt DateTime?  @map("dispatched_at")
+  createdAt    DateTime   @default(now()) @map("created_at")
+  updatedAt    DateTime   @updatedAt @map("updated_at")
+
+  @@index([dispatchedAt, nextAttemptAt])
+  @@map("queue_dispatches")
+}
+
+model GpuReservation {
+  resource      String    @id
+  ownerToken    String    @map("owner_token")
+  provider      String?
+  providerJobId String?   @map("provider_job_id")
+  providerEndpoint String? @map("provider_endpoint")
+  heartbeatAt   DateTime? @map("heartbeat_at")
+  createdAt     DateTime  @default(now()) @map("created_at")
+
+  @@map("gpu_reservations")
 }
 
 model RenderOutput {

@@ -11,6 +11,8 @@ import { ResearchModule } from './research/research.module';
 import { CreativeModule } from './creative/creative.module';
 import { MediaModule } from './media/media.module';
 import { RenderModule } from './render/render.module';
+import { QueueDispatchModule } from './queue/queue-dispatch.module';
+import { VideoProjectsModule } from './video-projects/video-projects.module';
 
 @Module({
   imports: [
@@ -18,6 +20,7 @@ import { RenderModule } from './render/render.module';
     ThrottlerModule.forRoot([{ ttl: 60_000, limit: 120 }]),
     PrismaModule,
     RedisModule,
+    QueueDispatchModule,
     AuthModule,
     ChannelsModule,
     AiModule,
@@ -25,6 +28,7 @@ import { RenderModule } from './render/render.module';
     CreativeModule,
     MediaModule,
     RenderModule,
+    VideoProjectsModule,
     HealthModule,
   ],
 })

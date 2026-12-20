@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
@@ -8,6 +9,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { CreateCharacterDto, CharacterAssetDto } from './dto/character.dto';
 import { UpdateSceneDto } from './dto/scene.dto';
 import { ReviewApprovalDto } from './dto/approval.dto';
+import { completeWorkflowStage, WorkflowClaim } from '../video-projects/workflow-fence';
 
 @Injectable()
 export class CreativeService {
@@ -133,7 +135,10 @@ export class CreativeService {
     });
   }
 
-  async sceneBreakdown(ownerId: string, channelId: string, scriptId: string) {
+  async sceneBreakdown(
+    ownerId: string, channelId: string, scriptId: string,
+    workflow?: { claim: WorkflowClaim; scriptVersion: number },
+  ) {
     await this.ensureOwnedScript(ownerId, channelId, scriptId);
     const script = await this.prisma.script.findUnique({ where: { id: scriptId } });
     if (!script) throw new NotFoundException('Script not found');
@@ -151,6 +156,16 @@ export class CreativeService {
     }
 
     return this.prisma.$transaction(async (transaction) => {
+      if (workflow) {
+        const current = await transaction.script.findFirst({ where: { id: scriptId, ownerId, channelId } });
+        const approved = await transaction.approval.findFirst({
+          where: { ownerId, entityId: scriptId, entityType: 'SCRIPT', version: workflow.scriptVersion, status: 'APPROVED' },
+        });
+        if (!current || current.version !== workflow.scriptVersion || current.status !== 'APPROVED' || !approved ||
+            script.version !== current.version) {
+          throw new BadRequestException('The approved script changed before storyboard creation');
+        }
+      }
       const existing = await transaction.scriptScene.findMany({
         where: { scriptId, ownerId, channelId },
         select: { sceneNumber: true },
@@ -191,10 +206,18 @@ export class CreativeService {
           },
         });
       }
-      return transaction.scriptScene.findMany({
+      const scenes = await transaction.scriptScene.findMany({
         where: { scriptId, ownerId, channelId },
         orderBy: { sceneNumber: 'asc' },
       });
+      if (workflow) {
+        await completeWorkflowStage(transaction, workflow.claim, 'STORYBOARD',
+          { scriptId, scriptVersion: workflow.scriptVersion, sceneIds: scenes.map((scene) => scene.id) }, {
+            status: 'WAITING_MANUAL', stage: 'MEDIA',
+            message: 'Storyboard is ready. Media generation is the next stage.',
+          });
+      }
+      return scenes;
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   }
 
@@ -221,48 +244,59 @@ export class CreativeService {
     if (dto.characterIds?.length) {
       await this.validateCharacterIds(ownerId, channelId, dto.characterIds);
     }
-    if (!Object.keys(dto).length) return scene;
-    return this.prisma.$transaction(async (transaction) => {
-      const script = await transaction.script.findFirst({ where: { id: scriptId, ownerId, channelId } });
-      if (!script) throw new NotFoundException('Script not found');
-      const updated = await transaction.scriptScene.update({
-        where: { id: sceneId },
-        data: {
-          ...dto,
-          dialogues: dto.dialogues as Prisma.JsonArray | undefined,
-          soundEffects: dto.soundEffects as Prisma.JsonArray | undefined,
-        },
-      });
-      const scenes = await transaction.scriptScene.findMany({
-        where: { scriptId, ownerId, channelId },
-        orderBy: { sceneNumber: 'asc' },
-      });
-      const previous = script.content && typeof script.content === 'object' && !Array.isArray(script.content)
-        ? script.content : {};
-      const snapshot: Prisma.InputJsonObject = {
-        ...previous,
-        scenes: scenes.map(({ id, sceneNumber, sceneTitle, durationSeconds, narration,
-          dialogues, characterIds, backgroundDescription, visualDescription, cameraDirection,
-          animationDirection, soundEffects, subtitleText, imagePrompt, continuityNotes }) => ({
-          id, sceneNumber, sceneTitle, durationSeconds, narration,
-          dialogues: dialogues as Prisma.InputJsonValue, characterIds, backgroundDescription,
-          visualDescription, cameraDirection, animationDirection,
-          soundEffects: soundEffects as Prisma.InputJsonValue, subtitleText, imagePrompt, continuityNotes,
-        })),
-      };
-      const version = script.version + 1;
-      await transaction.script.update({
-        where: { id: scriptId },
-        data: { version, status: 'DRAFT', content: snapshot },
-      });
-      await transaction.scriptVersion.create({
-        data: { scriptId, version, content: snapshot, modelName: script.modelName, promptId: script.promptId },
-      });
-      await transaction.approval.create({
-        data: { ownerId, entityId: scriptId, entityType: 'SCRIPT', status: 'PENDING', version },
-      });
-      return updated;
-    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    const { expectedScriptVersion, ...changes } = dto;
+    if (!Object.keys(changes).length) return scene;
+    try {
+      return await this.prisma.$transaction(async (transaction) => {
+        const script = await transaction.script.findFirst({ where: { id: scriptId, ownerId, channelId } });
+        if (!script) throw new NotFoundException('Script not found');
+        if (expectedScriptVersion !== undefined && script.version !== expectedScriptVersion) {
+          throw new ConflictException('The script changed while editing; refresh the project and try again');
+        }
+        const updated = await transaction.scriptScene.update({
+          where: { id: sceneId },
+          data: {
+            ...changes,
+            dialogues: changes.dialogues as Prisma.JsonArray | undefined,
+            soundEffects: changes.soundEffects as Prisma.JsonArray | undefined,
+          },
+        });
+        const scenes = await transaction.scriptScene.findMany({
+          where: { scriptId, ownerId, channelId },
+          orderBy: { sceneNumber: 'asc' },
+        });
+        const previous = script.content && typeof script.content === 'object' && !Array.isArray(script.content)
+          ? script.content : {};
+        const snapshot: Prisma.InputJsonObject = {
+          ...previous,
+          scenes: scenes.map(({ id, sceneNumber, sceneTitle, durationSeconds, narration,
+            dialogues, characterIds, backgroundDescription, visualDescription, cameraDirection,
+            animationDirection, soundEffects, subtitleText, imagePrompt, continuityNotes }) => ({
+            id, sceneNumber, sceneTitle, durationSeconds, narration,
+            dialogues: dialogues as Prisma.InputJsonValue, characterIds, backgroundDescription,
+            visualDescription, cameraDirection, animationDirection,
+            soundEffects: soundEffects as Prisma.InputJsonValue, subtitleText, imagePrompt, continuityNotes,
+          })),
+        };
+        const version = script.version + 1;
+        await transaction.script.update({
+          where: { id: scriptId },
+          data: { version, status: 'DRAFT', content: snapshot },
+        });
+        await transaction.scriptVersion.create({
+          data: { scriptId, version, content: snapshot, modelName: script.modelName, promptId: script.promptId },
+        });
+        await transaction.approval.create({
+          data: { ownerId, entityId: scriptId, entityType: 'SCRIPT', status: 'PENDING', version },
+        });
+        return updated;
+      }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2034') {
+        throw new ConflictException('The script changed while editing; refresh the project and try again');
+      }
+      throw error;
+    }
   }
 
   async approvals(ownerId: string, status?: string, channelId?: string) {

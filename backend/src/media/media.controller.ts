@@ -4,6 +4,7 @@ import {
   Get,
   Header,
   Param,
+  ParseUUIDPipe,
   Post,
   Query,
   Res,
@@ -18,6 +19,9 @@ import { MediaService } from './media.service';
 import { ComfyUiImageProvider } from './comfyui-image-provider';
 import { VoiceRegistryService } from './voice-registry.service';
 import { GenerateImageDto } from './dto/generate-image.dto';
+import { GpuSchedulerService } from '../redis/gpu-scheduler.service';
+import { HealthService } from '../health/health.service';
+import { OllamaTextProvider } from '../ai/ollama-text-provider';
 
 @ApiTags('Media Generation')
 @ApiCookieAuth()
@@ -28,14 +32,42 @@ export class MediaController {
     private readonly media: MediaService,
     private readonly comfyui: ComfyUiImageProvider,
     private readonly voices: VoiceRegistryService,
+    private readonly gpu: GpuSchedulerService,
+    private readonly health: HealthService,
+    private readonly ollama: OllamaTextProvider,
   ) {}
 
   @Get('media/providers/health')
   async providersHealth() {
+    const [image, voice, storage] = await Promise.all([
+      this.comfyui.healthCheck(),
+      this.voices.health('hi-IN'),
+      this.health.checkMediaStorage(),
+    ]);
     return {
-      image: await this.comfyui.healthCheck(),
-      voice: await this.voices.health('hi-IN'),
+      image,
+      imageConfiguration: await this.comfyui.configurationCheck(image),
+      voice,
+      storage,
     };
+  }
+
+  @Get('media/providers/gpu')
+  gpuStatus() {
+    return this.gpu.status();
+  }
+
+  @Post('media/providers/gpu/recover')
+  recoverGpu(@CurrentUser() user: AuthenticatedUser) {
+    return this.comfyui.recoverGpuReservation(user.id);
+  }
+
+  @Post('media/providers/gpu/recover-stopped')
+  recoverStoppedGpu(@CurrentUser() user: AuthenticatedUser, @Body() body: { confirmation?: string }) {
+    return this.gpu.recoverStopped(user.id, body?.confirmation, async () => {
+      await this.comfyui.verifyEmptyQueue();
+      await this.ollama.verifyNoLoadedModels();
+    });
   }
 
   @Post('channels/:channelId/scripts/:scriptId/scenes/:sceneId/generate-image')
@@ -75,8 +107,28 @@ export class MediaController {
     @CurrentUser() user: AuthenticatedUser,
     @Param('channelId') channelId: string,
     @Query('sceneId') sceneId?: string,
+    @Query('scriptId', new ParseUUIDPipe({ optional: true })) scriptId?: string,
   ) {
-    return this.media.jobs(user.id, channelId, sceneId);
+    return this.media.jobs(user.id, channelId, sceneId, scriptId);
+  }
+
+  @Post('channels/:channelId/media/jobs/:jobId/cancel')
+  cancelJob(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('channelId') channelId: string,
+    @Param('jobId') jobId: string,
+  ) {
+    return this.media.cancelJob(user.id, channelId, jobId);
+  }
+
+  @Post('channels/:channelId/media/jobs/:jobId/recover-stopped')
+  recoverStoppedJob(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('channelId') channelId: string,
+    @Param('jobId') jobId: string,
+    @Body() body: { confirmedStopped?: boolean },
+  ) {
+    return this.media.recoverStoppedJob(user.id, channelId, jobId, body?.confirmedStopped);
   }
 
   @Get('channels/:channelId/media/assets')
@@ -84,8 +136,9 @@ export class MediaController {
     @CurrentUser() user: AuthenticatedUser,
     @Param('channelId') channelId: string,
     @Query('sceneId') sceneId?: string,
+    @Query('scriptId', new ParseUUIDPipe({ optional: true })) scriptId?: string,
   ) {
-    return this.media.assets(user.id, channelId, sceneId);
+    return this.media.assets(user.id, channelId, sceneId, scriptId);
   }
 
   @Post('channels/:channelId/media/assets/:assetId/approve')

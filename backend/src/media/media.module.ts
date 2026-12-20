@@ -8,10 +8,11 @@ import { AiModule } from '../ai/ai.module';
 import { VisualPromptService } from './visual-prompt.service';
 import { PiperVoiceProvider } from './piper-voice-provider';
 import { VoiceRegistryService } from './voice-registry.service';
+import { HealthModule } from '../health/health.module';
 
 @Module({
   controllers: [MediaController],
-  imports: [AiModule],
+  imports: [AiModule, HealthModule],
   providers: [
     MediaService,
     ComfyUiImageProvider,

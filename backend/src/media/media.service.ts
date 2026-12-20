@@ -6,20 +6,23 @@ import {
   OnModuleDestroy,
   OnModuleInit,
 } from '@nestjs/common';
-import { Queue, Worker, Job, JobsOptions } from 'bullmq';
+import { Worker, Job, UnrecoverableError } from 'bullmq';
 import Redis from 'ioredis';
 import { randomUUID } from 'node:crypto';
-import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
+import { resolveStorageFile } from '../common/storage-path';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import { ComfyUiImageProvider } from './comfyui-image-provider';
+import { ComfyUiImageProvider, ImageGenerationCancelled } from './comfyui-image-provider';
 import { VisualPromptService } from './visual-prompt.service';
 import { VoiceRegistryService } from './voice-registry.service';
 import { normalizeVoiceLanguage } from './voice-language';
 import { requireApprovedScript, sceneRevision } from '../common/production-prerequisites';
+import { QueueDispatchService } from '../queue/queue-dispatch.service';
+import { GpuExecutionUncertainError } from '../redis/gpu-scheduler.service';
+import { lockWorkflowClaim, WorkflowMediaClaim } from '../video-projects/workflow-fence';
 
-interface ImageJobPayload {
+interface ImageJobPayload extends Prisma.InputJsonObject {
   assetId: string;
   prompt: string;
   negativePrompt?: string;
@@ -33,7 +36,7 @@ interface ImageJobPayload {
   sceneRevision?: string;
 }
 
-interface VoiceJobPayload {
+interface VoiceJobPayload extends Prisma.InputJsonObject {
   assetId: string;
   text: string;
   language: string;
@@ -46,8 +49,6 @@ interface VoiceJobPayload {
 
 @Injectable()
 export class MediaService implements OnModuleInit, OnModuleDestroy {
-  readonly imageQueue: Queue<ImageJobPayload>;
-  readonly voiceQueue: Queue<VoiceJobPayload>;
   private readonly connection: Redis;
   private imageWorker?: Worker<ImageJobPayload>;
   private voiceWorker?: Worker<VoiceJobPayload>;
@@ -57,6 +58,7 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     private readonly imageProvider: ComfyUiImageProvider,
     private readonly voices: VoiceRegistryService,
     private readonly visualPrompts: VisualPromptService,
+    private readonly dispatcher: QueueDispatchService,
   ) {
     this.connection = new Redis({
       host: process.env.REDIS_HOST ?? '127.0.0.1',
@@ -64,25 +66,12 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
       maxRetriesPerRequest: null,
       enableReadyCheck: true,
     });
-    this.imageQueue = new Queue<ImageJobPayload>('image-generation', {
-      connection: this.connection,
-    });
-    this.voiceQueue = new Queue<VoiceJobPayload>('voice-generation', {
-      connection: this.connection,
-    });
   }
 
   async onModuleInit(): Promise<void> {
     this.imageWorker = new Worker<ImageJobPayload>(
       'image-generation',
-      async (job) => {
-        try {
-          return await this.processImageJob(job);
-        } catch (error) {
-          await this.markJobFailed(job, error instanceof Error ? error : new Error(String(error)));
-          throw error;
-        }
-      },
+      async (job) => this.runMediaJob(job, (claimed, attempt) => this.processImageJob(claimed, attempt)),
       {
         connection: this.connection,
         concurrency: 1,
@@ -90,14 +79,7 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     );
     this.voiceWorker = new Worker<VoiceJobPayload>(
       'voice-generation',
-      async (job) => {
-        try {
-          return await this.processVoiceJob(job);
-        } catch (error) {
-          await this.markJobFailed(job, error instanceof Error ? error : new Error(String(error)));
-          throw error;
-        }
-      },
+      async (job) => this.runMediaJob(job, (claimed, attempt) => this.processVoiceJob(claimed, attempt)),
       {
         connection: this.connection,
         concurrency: 1,
@@ -106,13 +88,8 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
   }
 
   async onModuleDestroy(): Promise<void> {
-    await Promise.all([
-      this.imageWorker?.close(),
-      this.voiceWorker?.close(),
-      this.imageQueue.close(),
-      this.voiceQueue.close(),
-      this.connection.quit(),
-    ]);
+    await Promise.all([this.imageWorker?.close(), this.voiceWorker?.close()]);
+    await this.connection.quit();
   }
 
   async requestSceneImage(
@@ -121,8 +98,12 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     scriptId: string,
     sceneId: string,
     seed?: number,
+    workflowClaim?: WorkflowMediaClaim,
   ) {
     const { scene, script } = await this.ensureScene(ownerId, channelId, scriptId, sceneId);
+    if (workflowClaim && (script.version !== workflowClaim.scriptVersion || sceneRevision(scene) !== workflowClaim.sceneRevision)) {
+      throw new ConflictException('Workflow script or scene revision changed');
+    }
     const channel = await this.prisma.channel.findFirst({
       where: { id: channelId, ownerId },
       include: { settings: true },
@@ -177,7 +158,6 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
         providerModel: process.env.COMFYUI_MODEL ?? 'configured-workflow',
         metadata,
       },
-      addJob: (payload, options) => this.imageQueue.add('scene-image', payload, options),
       payload: (assetId) => ({
         assetId,
         prompt: imagePrompt.prompt,
@@ -193,6 +173,7 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
         sceneRevision: sceneRevision(scene),
       }),
       backoff: 30_000,
+      workflowClaim,
     });
   }
 
@@ -201,8 +182,12 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     channelId: string,
     scriptId: string,
     sceneId: string,
+    workflowClaim?: WorkflowMediaClaim,
   ) {
     const { scene, script } = await this.ensureScene(ownerId, channelId, scriptId, sceneId);
+    if (workflowClaim && (script.version !== workflowClaim.scriptVersion || sceneRevision(scene) !== workflowClaim.sceneRevision)) {
+      throw new ConflictException('Workflow script or scene revision changed');
+    }
     const channel = await this.prisma.channel.findFirst({
       where: { id: channelId, ownerId },
       select: { language: true },
@@ -229,7 +214,6 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
         providerModel: language,
         metadata: { language, speaker: null, scriptVersion: script.version, sceneRevision: sceneRevision(scene) },
       },
-      addJob: (payload, options) => this.voiceQueue.add('scene-voice', payload, options),
       payload: (assetId) => ({
         assetId,
         text: scene.narration,
@@ -240,26 +224,112 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
         voiceModelPath: undefined,
       }),
       backoff: 10_000,
+      workflowClaim,
     });
   }
 
-  async jobs(ownerId: string, channelId: string, sceneId?: string) {
+  async jobs(ownerId: string, channelId: string, sceneId?: string, scriptId?: string) {
     return this.prisma.mediaJob.findMany({
       where: {
         ownerId,
         channelId,
         ...(sceneId ? { sceneId } : {}),
+        ...(scriptId ? { scriptId } : {}),
       },
       orderBy: { createdAt: 'desc' },
     });
   }
 
-  async assets(ownerId: string, channelId: string, sceneId?: string) {
+  async cancelJob(ownerId: string, channelId: string, jobId: string) {
+    const job = await this.prisma.mediaJob.findFirst({ where: { id: jobId, ownerId, channelId } });
+    if (!job) throw new NotFoundException('Media job not found');
+    if (job.status === 'CANCELLED') return { id: job.id, status: 'CANCELLED' as const };
+    if (job.status === 'RUNNING' && job.queueName === 'image-generation' && job.attempts > 0) {
+      if (job.cancelRequestedAt) return { id: job.id, status: 'RUNNING' as const, cancellationRequested: true };
+      const requested = await this.prisma.mediaJob.updateMany({
+        where: {
+          id: job.id, ownerId, channelId, status: 'RUNNING', attempts: job.attempts, cancelRequestedAt: null,
+        },
+        data: { cancelRequestedAt: new Date() },
+      });
+      if (!requested.count) {
+        const current = await this.prisma.mediaJob.findFirst({ where: { id: job.id, ownerId, channelId } });
+        if (current?.status === 'RUNNING' && current.cancelRequestedAt) {
+          return { id: job.id, status: 'RUNNING' as const, cancellationRequested: true };
+        }
+        throw new ConflictException('Job already finished or changed; refresh and try again');
+      }
+      return { id: job.id, status: 'RUNNING' as const, cancellationRequested: true };
+    }
+    if (job.status !== 'QUEUE_PENDING' || job.attempts !== 0) {
+      throw new ConflictException('Only jobs that have not started, or running ComfyUI image jobs, can be cancelled');
+    }
+    const payload = job.payload;
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload) || typeof payload.assetId !== 'string') {
+      throw new ConflictException('Job asset is missing; investigate before cancellation');
+    }
+    const assetId = payload.assetId;
+    await this.prisma.$transaction(async (transaction) => {
+      const cancelled = await transaction.mediaJob.updateMany({
+        where: { id: job.id, ownerId, channelId, status: 'QUEUE_PENDING', attempts: 0 },
+        data: { status: 'CANCELLED', errorMessage: null, completedAt: new Date() },
+      });
+      if (!cancelled.count) {
+        const current = await transaction.mediaJob.findFirst({ where: { id: job.id, ownerId, channelId } });
+        if (current?.status === 'CANCELLED') return;
+        throw new ConflictException('Job already started or changed; refresh and try again');
+      }
+      const asset = await transaction.mediaAsset.updateMany({
+        where: {
+          id: assetId, ownerId, channelId, scriptId: job.scriptId,
+          sceneId: job.sceneId, status: 'PENDING',
+        },
+        data: { status: 'CANCELLED', errorMessage: null },
+      });
+      if (!asset.count) throw new ConflictException('Job asset changed; investigate before cancellation');
+    });
+    return { id: job.id, status: 'CANCELLED' as const };
+  }
+
+  async recoverStoppedJob(ownerId: string, channelId: string, jobId: string, confirmedStopped: unknown) {
+    if (confirmedStopped !== true) {
+      throw new BadRequestException('Confirm that the worker and provider processes have stopped before recovery');
+    }
+    const job = await this.prisma.mediaJob.findFirst({ where: { id: jobId, ownerId, channelId } });
+    if (!job) throw new NotFoundException('Media job not found');
+    if (!['RUNNING', 'QUEUE_PENDING'].includes(job.status) || job.attempts < 1) {
+      throw new ConflictException('Only a previously started, unfinished job can be recovered');
+    }
+    const payload = job.payload;
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload) || typeof payload.assetId !== 'string') {
+      throw new ConflictException('Job asset is missing; investigate before recovery');
+    }
+    const assetId = payload.assetId;
+    await this.dispatcher.requireInactiveEntry(job.queueName, job.queueJobId);
+    const message = 'Marked failed by operator after confirming the worker and provider stopped';
+    await this.prisma.$transaction(async (transaction) => {
+      const failed = await transaction.mediaJob.updateMany({
+        where: { id: job.id, ownerId, channelId, status: job.status, attempts: job.attempts },
+        data: { status: 'FAILED', errorMessage: message, completedAt: new Date() },
+      });
+      if (!failed.count) throw new ConflictException('Job changed during recovery; refresh and investigate');
+      await transaction.mediaAsset.updateMany({
+        where: {
+          id: assetId, ownerId, channelId, status: { in: ['PENDING', 'PROCESSING'] },
+        },
+        data: { status: 'FAILED', errorMessage: message },
+      });
+    });
+    return { id: job.id, status: 'FAILED' as const };
+  }
+
+  async assets(ownerId: string, channelId: string, sceneId?: string, scriptId?: string) {
     return this.prisma.mediaAsset.findMany({
       where: {
         ownerId,
         channelId,
         ...(sceneId ? { sceneId } : {}),
+        ...(scriptId ? { scriptId } : {}),
       },
       orderBy: { createdAt: 'desc' },
     });
@@ -307,28 +377,14 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
 
     const storageRoot =
       process.env.MEDIA_STORAGE_PATH ?? path.resolve(process.cwd(), '../storage');
-    const normalizedRelative = asset.relativePath.replace(/\\/g, '/');
-    if (
-      normalizedRelative.startsWith('/') ||
-      normalizedRelative.includes('../') ||
-      /^[A-Za-z]:/.test(normalizedRelative)
-    ) {
-      throw new BadRequestException('Invalid media asset path');
-    }
-
-    const absolutePath = path.resolve(storageRoot, ...normalizedRelative.split('/'));
-    const storagePrefix = path.resolve(storageRoot);
-    if (
-      absolutePath !== storagePrefix &&
-      !absolutePath.startsWith(`${storagePrefix}${path.sep}`)
-    ) {
-      throw new BadRequestException('Invalid media asset path');
-    }
-
+    let absolutePath: string;
     try {
-      await fs.access(absolutePath);
-    } catch {
-      throw new NotFoundException('Generated media file is missing');
+      absolutePath = await resolveStorageFile(storageRoot, asset.relativePath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        throw new NotFoundException('Generated media file is missing');
+      }
+      throw error;
     }
 
     return {
@@ -338,17 +394,95 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
-  private async processImageJob(job: Job<ImageJobPayload>): Promise<string> {
+  private async runMediaJob<T extends ImageJobPayload | VoiceJobPayload>(
+    job: Job<T>, process: (job: Job<T>, attempt: number) => Promise<string>,
+  ): Promise<string> {
+    if (!job.id) throw new Error('Media job ID is missing');
+    const queueJobId = job.id;
+    const attempt = await this.prisma.$transaction(async (transaction) => {
+      const started = await transaction.mediaJob.updateMany({
+        where: { queueJobId, status: 'QUEUE_PENDING' },
+        data: { status: 'RUNNING', progress: 5, attempts: { increment: 1 }, startedAt: new Date(), errorMessage: null },
+      });
+      if (!started.count) throw new Error('Media job is not queued');
+      const claimed = await transaction.mediaJob.findUniqueOrThrow({ where: { queueJobId }, select: { attempts: true } });
+      return claimed.attempts;
+    });
+    try {
+      return await process(job, attempt);
+    } catch (error) {
+      if (error instanceof ImageGenerationCancelled) {
+        await this.markJobCancelled(queueJobId, attempt, job.data.assetId);
+        return 'cancelled';
+      }
+      const cancellationUnconfirmed = await this.markJobFailed(
+        job, attempt, error instanceof Error ? error : new Error(String(error)),
+      );
+      if (cancellationUnconfirmed) throw new UnrecoverableError('Cancellation could not be confirmed; inspect the provider and GPU reservation');
+      if (error instanceof GpuExecutionUncertainError) throw new UnrecoverableError(error.message);
+      throw error;
+    }
+  }
+
+  private async markJobCancelled(jobId: string, attempt: number, assetId: string): Promise<void> {
+    await this.prisma.$transaction(async (transaction) => {
+      const cancelled = await transaction.mediaJob.updateMany({
+        where: { queueJobId: jobId, status: 'RUNNING', attempts: attempt, cancelRequestedAt: { not: null } },
+        data: { status: 'CANCELLED', errorMessage: null, completedAt: new Date() },
+      });
+      if (!cancelled.count) throw new Error('Media job cancellation is no longer active');
+      const asset = await transaction.mediaAsset.updateMany({
+        where: { id: assetId, status: 'PROCESSING' },
+        data: { status: 'CANCELLED', errorMessage: null },
+      });
+      if (!asset.count) throw new Error('Media asset changed during cancellation');
+    });
+  }
+
+  private async cancellationRequested(jobId: string, attempt: number): Promise<boolean> {
+    const current = await this.prisma.mediaJob.findUnique({
+      where: { queueJobId: jobId },
+      select: { status: true, attempts: true, cancelRequestedAt: true },
+    });
+    if (!current || current.status !== 'RUNNING' || current.attempts !== attempt) {
+      throw new Error('Media job attempt is no longer active');
+    }
+    return current.cancelRequestedAt !== null;
+  }
+
+  private async startAsset(jobId: string, attempt: number, assetId: string): Promise<void> {
+    await this.prisma.$transaction(async (transaction) => {
+      const current = await transaction.mediaJob.updateMany({
+        where: { queueJobId: jobId, status: 'RUNNING', attempts: attempt },
+        data: { progress: 20 },
+      });
+      if (!current.count) throw new Error('Media job attempt is no longer active');
+      await transaction.mediaAsset.update({
+        where: { id: assetId },
+        data: { status: 'PROCESSING', errorMessage: null },
+      });
+    });
+  }
+
+  private async completeAsset(
+    jobId: string, attempt: number, assetId: string, data: Prisma.MediaAssetUpdateInput,
+  ): Promise<void> {
+    await this.prisma.$transaction(async (transaction) => {
+      const completed = await transaction.mediaJob.updateMany({
+        where: { queueJobId: jobId, status: 'RUNNING', attempts: attempt },
+        data: { status: 'COMPLETED', progress: 100, completedAt: new Date(), errorMessage: null },
+      });
+      if (!completed.count) throw new Error('Media job attempt is no longer active');
+      await transaction.mediaAsset.update({ where: { id: assetId }, data });
+    });
+  }
+
+  private async processImageJob(job: Job<ImageJobPayload>, attempt: number): Promise<string> {
+    if (!job.id) throw new Error('Media job ID is missing');
+    const jobId = job.id;
     const payload = job.data;
-    const started = await this.prisma.mediaJob.updateMany({
-      where: { queueJobId: job.id, status: 'QUEUE_PENDING' },
-      data: { status: 'RUNNING', progress: 5, attempts: { increment: 1 }, startedAt: new Date() },
-    });
-    if (!started.count) throw new Error('Media job is not queued');
-    await this.prisma.mediaAsset.update({
-      where: { id: payload.assetId },
-      data: { status: 'PROCESSING', errorMessage: null },
-    });
+    await this.requireCurrentJobInput(payload, 'SCENE_IMAGE');
+    await this.startAsset(job.id, attempt, payload.assetId);
     await job.updateProgress(20);
 
     const result = await this.imageProvider.generate({
@@ -358,12 +492,10 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
       height: payload.height,
       characterReferencePaths: payload.characterReferencePaths,
       seed: payload.seed,
-    });
+    }, () => this.cancellationRequested(jobId, attempt));
 
     await job.updateProgress(90);
-    await this.prisma.mediaAsset.update({
-      where: { id: payload.assetId },
-      data: {
+    await this.completeAsset(job.id, attempt, payload.assetId, {
         status: 'READY',
         relativePath: result.relativePath,
         mimeType: result.mimeType,
@@ -379,35 +511,22 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
           scriptVersion: payload.scriptVersion ?? null,
           sceneRevision: payload.sceneRevision ?? null,
         } as never,
-      },
-    });
-    await this.prisma.mediaJob.updateMany({
-      where: { queueJobId: job.id },
-      data: { status: 'COMPLETED', progress: 100, completedAt: new Date(), errorMessage: null },
     });
     return result.relativePath;
   }
 
-  private async processVoiceJob(job: Job<VoiceJobPayload>): Promise<string> {
+  private async processVoiceJob(job: Job<VoiceJobPayload>, attempt: number): Promise<string> {
+    if (!job.id) throw new Error('Media job ID is missing');
     const payload = job.data;
-    const started = await this.prisma.mediaJob.updateMany({
-      where: { queueJobId: job.id, status: 'QUEUE_PENDING' },
-      data: { status: 'RUNNING', progress: 5, attempts: { increment: 1 }, startedAt: new Date() },
-    });
-    if (!started.count) throw new Error('Media job is not queued');
-    await this.prisma.mediaAsset.update({
-      where: { id: payload.assetId },
-      data: { status: 'PROCESSING', errorMessage: null },
-    });
+    await this.requireCurrentJobInput(payload, 'VOICE_AUDIO');
+    await this.startAsset(job.id, attempt, payload.assetId);
     await job.updateProgress(20);
 
     const provider = await this.voices.select(payload.language, payload.providerName ?? 'espeak-ng');
     const result = await provider.generate(payload);
 
     await job.updateProgress(90);
-    await this.prisma.mediaAsset.update({
-      where: { id: payload.assetId },
-      data: {
+    await this.completeAsset(job.id, attempt, payload.assetId, {
         status: 'READY',
         relativePath: result.relativePath,
         mimeType: result.mimeType,
@@ -418,21 +537,18 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
           scriptVersion: payload.scriptVersion ?? null,
           sceneRevision: payload.sceneRevision ?? null,
         } as never,
-      },
-    });
-    await this.prisma.mediaJob.updateMany({
-      where: { queueJobId: job.id },
-      data: { status: 'COMPLETED', progress: 100, completedAt: new Date(), errorMessage: null },
     });
     return result.relativePath;
   }
 
-  private async markJobFailed(job: Job<ImageJobPayload | VoiceJobPayload> | undefined, error: Error): Promise<void> {
-    if (!job) return;
-    const retrying = job.attemptsMade + 1 < (job.opts.attempts ?? 1);
-    if (job.id) {
-      const failed = await this.prisma.mediaJob.updateMany({
-        where: { queueJobId: job.id, status: 'RUNNING' },
+  private async markJobFailed(job: Job<ImageJobPayload | VoiceJobPayload> | undefined, attempt: number, error: Error): Promise<boolean> {
+    if (!job?.id) return false;
+    const queueJobId = job.id;
+    const retrying = !(error instanceof GpuExecutionUncertainError) &&
+      job.attemptsMade + 1 < (job.opts.attempts ?? 1);
+    return this.prisma.$transaction(async (transaction) => {
+      const failed = await transaction.mediaJob.updateMany({
+        where: { queueJobId, status: 'RUNNING', attempts: attempt, cancelRequestedAt: null },
         data: {
           status: retrying ? 'QUEUE_PENDING' : 'FAILED',
           progress: 0,
@@ -441,12 +557,25 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
         },
       });
       if (failed.count && job.data.assetId) {
-        await this.prisma.mediaAsset.update({
+        await transaction.mediaAsset.update({
           where: { id: job.data.assetId },
           data: { status: retrying ? 'PENDING' : 'FAILED', errorMessage: error.message },
         });
       }
-    }
+      if (failed.count) return false;
+      const message = `Cancellation could not be confirmed; inspect the provider and GPU reservation: ${error.message}`;
+      const unconfirmed = await transaction.mediaJob.updateMany({
+        where: { queueJobId, status: 'RUNNING', attempts: attempt, cancelRequestedAt: { not: null } },
+        data: { status: 'FAILED', progress: 0, errorMessage: message, completedAt: new Date() },
+      });
+      if (unconfirmed.count && job.data.assetId) {
+        await transaction.mediaAsset.update({
+          where: { id: job.data.assetId },
+          data: { status: 'FAILED', errorMessage: message },
+        });
+      }
+      return unconfirmed.count > 0;
+    });
   }
 
   private async dispatchMediaJob<T extends ImageJobPayload | VoiceJobPayload>(input: {
@@ -458,12 +587,30 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     jobType: string;
     inputKey: string;
     assetData: Prisma.MediaAssetUncheckedCreateInput;
-    addJob: (payload: T, options: JobsOptions) => Promise<unknown>;
     payload: (assetId: string) => T;
     backoff: number;
+    workflowClaim?: WorkflowMediaClaim;
   }) {
     const queueJobId = randomUUID();
     const createRecord = () => this.prisma.$transaction(async (transaction) => {
+      if (input.workflowClaim) {
+        await lockWorkflowClaim(transaction, input.workflowClaim, 'MEDIA');
+        const script = await transaction.script.findFirst({
+          where: { id: input.scriptId, ownerId: input.ownerId, channelId: input.channelId },
+        });
+        const scene = await transaction.scriptScene.findFirst({
+          where: { id: input.sceneId, scriptId: input.scriptId, ownerId: input.ownerId, channelId: input.channelId },
+        });
+        const approval = await transaction.approval.findFirst({
+          where: { ownerId: input.ownerId, entityId: input.scriptId, entityType: 'SCRIPT',
+            version: input.workflowClaim.scriptVersion, status: 'APPROVED' },
+          select: { id: true },
+        });
+        if (!script || script.status !== 'APPROVED' || script.version !== input.workflowClaim.scriptVersion ||
+            !approval || !scene || sceneRevision(scene) !== input.workflowClaim.sceneRevision) {
+          throw new ConflictException('Workflow script or scene revision changed');
+        }
+      }
       const active = await transaction.mediaJob.findFirst({
         where: { ownerId: input.ownerId, channelId: input.channelId, sceneId: input.sceneId,
           jobType: input.jobType, status: { in: ['QUEUE_PENDING', 'RUNNING'] } },
@@ -483,6 +630,17 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
           status: 'QUEUE_PENDING', progress: 0, payload: { assetId: asset.id, inputKey: input.inputKey }, maxAttempts: 3,
         },
       });
+      await transaction.queueDispatch.create({
+        data: {
+          mediaJobId: record.id,
+          queueName: input.queueName,
+          queueJobId,
+          jobName: input.jobType,
+          payload: { ...input.payload(asset.id) },
+          maxAttempts: 3,
+          backoffMs: input.backoff,
+        },
+      });
       return { record, assetId: asset.id };
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
     let result: Awaited<ReturnType<typeof createRecord>>;
@@ -495,26 +653,7 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
         if (attempt >= 2) throw new ConflictException('Concurrent generation request; please retry');
       }
     }
-    if (!result.assetId) return result.record;
-    try {
-      await input.addJob(input.payload(result.assetId), {
-        jobId: queueJobId, attempts: 3, backoff: { type: 'exponential', delay: input.backoff },
-        removeOnComplete: false, removeOnFail: false,
-      });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : 'Queue dispatch failed';
-      await this.prisma.$transaction(async (transaction) => {
-        const failed = await transaction.mediaJob.updateMany({
-          where: { queueJobId, status: 'QUEUE_PENDING' },
-          data: { status: 'FAILED', errorMessage: message, completedAt: new Date() },
-        });
-        if (failed.count) await transaction.mediaAsset.update({
-          where: { id: result.assetId! },
-          data: { status: 'FAILED', errorMessage: message },
-        });
-      });
-      throw error;
-    }
+    this.dispatcher.wake();
     return result.record;
   }
 
@@ -530,5 +669,19 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     });
     if (!scene) throw new NotFoundException('Scene not found');
     return { scene, script };
+  }
+
+  private async requireCurrentJobInput(
+    payload: ImageJobPayload | VoiceJobPayload,
+    kind: 'SCENE_IMAGE' | 'VOICE_AUDIO',
+  ): Promise<void> {
+    const asset = await this.prisma.mediaAsset.findUnique({ where: { id: payload.assetId } });
+    if (!asset?.scriptId || !asset.sceneId || asset.kind !== kind) {
+      throw new BadRequestException('Queued asset is missing its original script or scene; create a new generation');
+    }
+    const { script, scene } = await this.ensureScene(asset.ownerId, asset.channelId, asset.scriptId, asset.sceneId);
+    if (payload.scriptVersion !== script.version || payload.sceneRevision !== sceneRevision(scene)) {
+      throw new BadRequestException('Queued asset inputs are stale; approve the current script and generate again');
+    }
   }
 }

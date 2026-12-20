@@ -102,13 +102,48 @@ Media generation APIs use BullMQ and Redis:
 - `GET /api/v1/channels/:channelId/media/jobs`
 - `GET /api/v1/channels/:channelId/media/assets`
 
-App-controlled Ollama and ComfyUI inference share a Redis GPU lock. The lock
-has no automatic expiry: after a crash, timeout, or inference error it is
-deliberately retained because the external inference may still be running.
-Check both providers and all jobs before an operator clears the
-`ai-creator:gpu:inference` Redis key. External tools and direct ComfyUI/Ollama
-requests do not participate in this lock. Ollama requests use `keep_alive: 0`
-to request model unloading after generation.
+App-controlled Ollama and ComfyUI inference share a renewable 45-second Redis
+GPU lease and an owner-matched PostgreSQL reservation. The worker renews the
+lease every 15 seconds. The PostgreSQL reservation does not expire: losing or
+expiring the Redis lease alone cannot permit competing app-controlled inference.
+Confirmed request rejections release both; uncertain provider outcomes retain
+the database reservation. ComfyUI execution errors release the reservation only
+after the prompt is absent from both its running and pending queues.
+`GPU_WAIT_TIMEOUT_MS` controls how long a request waits for the GPU, from 0 to
+3,600,000 milliseconds; the default is 120,000. Startup reports an existing
+or stale reservation without releasing it.
+
+The Models & Providers page can request recovery for a tracked ComfyUI prompt
+only when the recorded endpoint matches, the worker heartbeat is at least one
+minute old, the provider has terminal prompt history, its queue is empty, and
+the reservation has not changed during verification. The endpoint must still
+refer to the original provider instance; a URL alone cannot prove this after
+network reconfiguration. A stale heartbeat alone is not proof of completion.
+The image provider records a client-generated prompt ID before submission;
+servers that return a different ID are tracked under their returned ID. A lost
+response from a server that ignores client IDs can still leave execution
+uncertain, so absent history is never treated as proof that no work started.
+
+For an unknown Ollama or ComfyUI reservation, **Recover after verified
+shutdown** is an operator-assisted last resort. Independently stop the original
+backend worker and provider instance, verify that their GPU work and any
+external GPU work have ended, then restart services. The control requires an
+exact typed confirmation, an empty configured ComfyUI queue and no models loaded
+in Ollama. Database reservations also require a heartbeat at least five minutes
+old. Redis-only legacy locks have no heartbeat or provider identity; proceed
+only after independently identifying and stopping the original workers and
+providers. These checks do not
+prove that a stopped or rerouted process is gone; incorrect confirmation can
+allow overlapping GPU work. Recovery is audited, refuses ownership or heartbeat
+changes, and retains the database fence if verification or audit fails.
+Legacy recovery first creates a temporary database fence and checks Redis
+ownership; an interrupted recovery may leave this fence for further inspection.
+Untracked prompts, old reservations without endpoint information, Ollama
+timeouts and other uncertain states require manual investigation. External
+tools and direct ComfyUI/Ollama requests do not participate in this scheduler.
+Ollama requests use `keep_alive: 0` to request model unloading.
+Do not run older backend workers alongside this version: all workers must use
+the database fence for the lease-expiry safeguard to work.
 
 ComfyUI:
 
@@ -155,8 +190,9 @@ before generating production assets, then review and approve each image and
 voice asset in the Media Library. Each scene needs approved assets for its
 current script and scene revision; legacy assets without revision metadata
 remain accessible but must be regenerated for production. Editing a scene
-creates a new draft script revision and requires reapproval. Voice audio must fit within the scene's
-duration; otherwise rendering fails instead of truncating it. Rendering uses
+creates a new draft script revision and requires reapproval. If voice audio is
+longer than its scene, the rendered scene extends to the next whole second to
+preserve the audio; the saved storyboard duration is unchanged. Rendering uses
 local Remotion, Chromium and FFmpeg from the backend image, not paid APIs.
 
 The project page reports queue state and errors and links to the MP4, thumbnail
@@ -172,14 +208,106 @@ Files are stored in the media volume under
 the project's output references; older files remain on disk. A render uses one
 worker, and failed jobs can be started again from the dashboard.
 
-Media requests persist jobs before dispatch and retry provider failures, but a
-process crash between database commit and queue dispatch can leave a pending
-record that requires operator investigation. Worker crashes may also leave
-job state requiring reconciliation. The scheduler does not manage GPU usage
-by programs outside this application and cannot guarantee exclusion across
-Redis data loss. Script generation currently requests an outline in one model
+New media and render requests persist a dispatch record in the same database
+transaction as the job. A background dispatcher retries Redis failures with
+backoff and uses the same BullMQ job ID on replay. A queued response means the
+request is saved, not necessarily that Redis has accepted it yet; dispatch
+errors appear on the job. Apply Prisma migrations before deploying this change.
+Queued media rechecks script approval and scene revision before inference; new
+queued renders reject a changed script version.
+Never-started media and render jobs can be cancelled from their respective
+pages. Cancellation atomically marks the job and its pending asset or render
+project; previously approved assets and outputs are not deleted. A cancelled
+render project can be queued again. A running ComfyUI image job can also receive
+a cancellation request. The worker targets only that prompt and marks the job
+cancelled after ComfyUI accepts cancellation and the prompt leaves its queue.
+Cancellation is best-effort: a job already finishing may complete normally. If
+the provider response or queue state cannot be verified, the job is marked
+failed without retry and its GPU reservation is retained when execution is
+uncertain. Inspect the provider and reservation before recovery. Running voice
+and render jobs cannot be cancelled this way. This requires a ComfyUI version
+supporting `POST /api/jobs/{job_id}/cancel` and the media cancellation
+migration; unsupported providers fail safely rather than using global interrupt.
+Image inference with an uncertain provider outcome is not automatically
+retried, even when cancellation was not requested.
+A queue entry already dispatched or racing with cancellation may remain in
+BullMQ and be retried before it fails; current workers refuse to claim its
+cancelled database job. Deploy matching backend workers before relying on this
+safeguard.
+If a previously dispatched queue entry is missing, never-started eSpeak preview
+jobs can be restored. Legacy or already-started jobs with missing, terminal or
+inconsistent queue entries are reported for operator review, not restarted
+automatically. Existing provider errors are preserved. Outbox and BullMQ job
+records are retained indefinitely until a safe archival policy is implemented;
+monitor database and Redis disk usage. The scheduler does not manage GPU usage
+by external programs.
+
+For an already-started job, use **Recover stopped job** or **Recover stopped
+render** only after independently verifying that its worker and all associated
+provider or render processes have stopped. The control requires confirmation
+and refuses queue entries that are still active, waiting or delayed, or whose
+state cannot be checked. It marks the job failed; it does not stop processes,
+retry work or release a GPU reservation. Worker database updates are fenced by
+attempt, and ready assets and existing render outputs are retained. The
+operator must separately investigate any uncertain GPU reservation before
+starting more inference; a queue state or stale heartbeat alone is not proof
+that external work has stopped.
+
+The authenticated `GET /api/v1/media/providers/health` endpoint and Models &
+Providers page separately report ComfyUI connectivity and configuration checks.
+They inspect the configured workflow's required nodes and placeholders and
+compare its checkpoint and sampler with ComfyUI's installed choices. Use
+**Refresh checks** after changing the configuration or installing a checkpoint.
+These checks do not submit a workflow or guarantee successful inference,
+available GPU memory, or image quality.
+The same page reports media-storage write checks and available filesystem
+capacity when the operating system can provide it.
+The authenticated `GET /api/v1/media/providers/gpu` endpoint and Models &
+Providers page show a scheduler snapshot, provider, ComfyUI prompt ID when
+available, and last worker heartbeat. A heartbeat does not confirm that an
+external provider has stopped or is healthy. Ollama does not expose a tracked
+job ID here, and a crash before a ComfyUI prompt ID is saved leaves its state
+unknown. Never clear a reservation based only on an old heartbeat.
+Script generation currently requests an outline in one model
 call; it does not yet generate each scene in a separate call. Near-duplicate
 warnings are heuristic and require manual review.
+
+## Video projects
+
+The Video Projects workspace creates a channel-owned project before a script
+exists. An existing idea, calendar entry and script can be linked; a calendar
+entry supplies its idea automatically. A script or calendar entry can belong to
+only one video project, and an attached script cannot be replaced. Existing
+scripts, renders and media are not moved or deleted.
+
+Edit a project's title, idea or calendar link from its workspace. The idea is
+locked once a script or workflow exists, and a linked calendar entry must match
+the selected idea. The storyboard tab can edit scenes and assign channel
+characters; saving creates a draft script version requiring approval again.
+Existing media may need regeneration. Concurrent scene edits are rejected when
+the script version changes.
+
+The workspace derives the next stage from the current script approval, scenes
+and approved image/voice revisions. It can create scenes and request media
+through the existing APIs, and links to script review, script-scoped media and
+Render Studio. Asset approval metadata is checked, but file existence, audio
+validity and render freshness are still checked separately during production.
+Generate a script from the project workspace to prefill the topic, use the
+linked idea as context and attach the resulting draft automatically. If the
+project changes during generation, the transaction is rejected and the draft
+is not saved. Recent media jobs and the latest job for each render project show
+their progress and errors in the workspace.
+
+The production workflow can coordinate script, storyboard, media, preview and
+final-render stages. Script and media approval and explicit preview review are
+still required. Publishing, timeline editing and analytics are not implemented.
+
+Back up the database and wait for active jobs to finish before upgrading the
+shared stack. Apply Prisma migrations, including
+`20261220220000_video_project_context_version`, before starting this version;
+the Compose backend entrypoint runs `prisma migrate deploy` at startup. Existing
+render projects are not automatically converted to video projects; attach their
+script to a new video project to view associated renders.
 
 ## Where generated data is stored
 

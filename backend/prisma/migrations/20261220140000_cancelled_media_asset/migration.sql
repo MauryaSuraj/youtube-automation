@@ -1,0 +1,1 @@
+ALTER TYPE "MediaAssetStatus" ADD VALUE 'CANCELLED';

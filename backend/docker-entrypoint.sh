@@ -1,4 +1,5 @@
 #!/bin/sh
+set -eu
 export DATABASE_URL="postgresql://$(node -e 'process.stdout.write(encodeURIComponent(process.env.POSTGRES_USER))'):$(node -e 'process.stdout.write(encodeURIComponent(process.env.POSTGRES_PASSWORD))')@${POSTGRES_HOST}:${POSTGRES_PORT}/${POSTGRES_DB}?schema=public"
 
 case "${1:-start}" in

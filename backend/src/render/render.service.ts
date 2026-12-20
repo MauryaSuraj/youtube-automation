@@ -5,20 +5,24 @@ import {
   OnModuleDestroy,
   OnModuleInit,
 } from '@nestjs/common';
-import { Queue, Worker, Job } from 'bullmq';
+import { Worker, Job } from 'bullmq';
 import Redis from 'ioredis';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
+import { resolveStorageFile } from '../common/storage-path';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { isApprovedAsset, requireApprovedScript, sceneRevision } from '../common/production-prerequisites';
+import { QueueDispatchService } from '../queue/queue-dispatch.service';
+import { completeWorkflowStage, lockWorkflowClaim, WorkflowClaim } from '../video-projects/workflow-fence';
 
 interface RenderJobPayload {
   projectId: string;
   ownerId: string;
   channelId: string;
+  scriptVersion?: number;
 }
 
 type TimelineScene = {
@@ -35,19 +39,18 @@ type TimelineScene = {
 
 @Injectable()
 export class RenderService implements OnModuleInit, OnModuleDestroy {
-  readonly queue: Queue<RenderJobPayload>;
   private readonly connection: Redis;
   private worker?: Worker<RenderJobPayload>;
 
-  constructor(private readonly prisma: PrismaService) {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly dispatcher: QueueDispatchService,
+  ) {
     this.connection = new Redis({
       host: process.env.REDIS_HOST ?? '127.0.0.1',
       port: Number(process.env.REDIS_PORT ?? 6379),
       maxRetriesPerRequest: null,
       enableReadyCheck: true,
-    });
-    this.queue = new Queue<RenderJobPayload>('video-render', {
-      connection: this.connection,
     });
   }
 
@@ -60,11 +63,8 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
   }
 
   async onModuleDestroy(): Promise<void> {
-    await Promise.all([
-      this.worker?.close(),
-      this.queue.close(),
-      this.connection.quit(),
-    ]);
+    await this.worker?.close();
+    await this.connection.quit();
   }
 
   async projects(ownerId: string, channelId: string) {
@@ -119,7 +119,7 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
       where: { id: projectId, ownerId, channelId },
     });
     if (!project) throw new NotFoundException('Render project not found');
-    await requireApprovedScript(this.prisma, ownerId, channelId, project.scriptId);
+    const script = await requireApprovedScript(this.prisma, ownerId, channelId, project.scriptId);
 
     const correlationId = randomUUID();
     const queueJobId = randomUUID();
@@ -129,7 +129,7 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
         data: { status: 'QUEUE_PENDING', errorMessage: null },
       });
       if (!claimed.count) throw new ConflictException('Render is already queued or running');
-      return transaction.renderJob.create({
+      const job = await transaction.renderJob.create({
         data: {
           projectId,
           queueJobId,
@@ -139,31 +139,150 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
           maxAttempts: 1,
         },
       });
+      await transaction.queueDispatch.create({
+        data: {
+          renderJobId: job.id,
+          queueName: 'video-render',
+          queueJobId,
+          jobName: 'render-project',
+          payload: { projectId, ownerId, channelId, scriptVersion: script.version },
+          maxAttempts: 1,
+        },
+      });
+      return job;
     });
-    try {
-      await this.queue.add('render-project', { projectId, ownerId, channelId }, {
-        jobId: queueJobId,
-        attempts: 1,
-        removeOnComplete: false,
-        removeOnFail: false,
-      });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : 'Failed to enqueue render';
-      await this.prisma.$transaction(async (transaction) => {
-        const failed = await transaction.renderJob.updateMany({
-          where: { queueJobId, status: 'QUEUE_PENDING' },
-          data: { status: 'FAILED', errorMessage: message, completedAt: new Date() },
-        });
-        if (failed.count) {
-          await transaction.renderProject.updateMany({
-            where: { id: projectId, status: 'QUEUE_PENDING' },
-            data: { status: 'FAILED', errorMessage: message },
-          });
-        }
-      });
-      throw error;
-    }
+    this.dispatcher.wake();
     return record;
+  }
+
+  async enqueueWorkflowRender(
+    ownerId: string, channelId: string, claim: WorkflowClaim,
+    input: { scriptId: string; scriptVersion: number; scenes: Array<{ id: string; revision: string }> },
+    final: boolean,
+  ) {
+    const queueJobId = randomUUID();
+    const stage = final ? 'FINAL_RENDER' : 'RENDER';
+    const result = await this.prisma.$transaction(async (transaction) => {
+      await lockWorkflowClaim(transaction, claim, stage);
+      const script = await requireApprovedScript(transaction, ownerId, channelId, input.scriptId);
+      if (script.version !== input.scriptVersion) throw new ConflictException('Script changed before preview rendering');
+      const scenes = await transaction.scriptScene.findMany({
+        where: { ownerId, channelId, scriptId: script.id }, orderBy: { sceneNumber: 'asc' },
+      });
+      if (!scenes.length || JSON.stringify(scenes.map(scene => ({ id: scene.id, revision: sceneRevision(scene) }))) !==
+          JSON.stringify(input.scenes)) {
+        throw new ConflictException('Scenes changed before preview rendering');
+      }
+      const assets = await transaction.mediaAsset.findMany({
+        where: { ownerId, channelId, scriptId: script.id, status: 'READY', kind: { in: ['SCENE_IMAGE', 'VOICE_AUDIO'] } },
+        select: { sceneId: true, kind: true, relativePath: true, metadata: true },
+      });
+      if (!input.scenes.every(scene => ['SCENE_IMAGE', 'VOICE_AUDIO'].every(kind => assets.some(
+        asset => asset.sceneId === scene.id && asset.kind === kind && Boolean(asset.relativePath) &&
+          isApprovedAsset(asset.metadata, script.version, scene.revision),
+      )))) throw new ConflictException('Approve the current image and voice for every scene before rendering');
+      const channel = await transaction.channel.findFirst({
+        where: { id: channelId, ownerId }, select: { preferredAspectRatio: true },
+      });
+      if (!channel) throw new NotFoundException('Channel not found');
+      const project = await transaction.renderProject.create({
+        data: {
+          ownerId, channelId, scriptId: script.id, title: script.title,
+          format: final ? (channel.preferredAspectRatio === '9:16' ? 'portrait' : 'landscape') : 'preview',
+          width: channel.preferredAspectRatio === '9:16' ? (final ? 1080 : 720) : (final ? 1920 : 1280),
+          height: channel.preferredAspectRatio === '9:16' ? (final ? 1920 : 1280) : (final ? 1080 : 720),
+          fps: 30, status: 'QUEUE_PENDING', timeline: {},
+        },
+      });
+      const job = await transaction.renderJob.create({
+        data: {
+          projectId: project.id, queueJobId, correlationId: randomUUID(), status: 'QUEUE_PENDING',
+          progress: 0, maxAttempts: 1,
+        },
+      });
+      await transaction.queueDispatch.create({
+        data: {
+          renderJobId: job.id, queueName: 'video-render', queueJobId, jobName: 'render-project',
+          payload: { projectId: project.id, ownerId, channelId, scriptVersion: script.version }, maxAttempts: 1,
+        },
+      });
+      await completeWorkflowStage(transaction, claim, stage, { renderProjectId: project.id, renderJobId: job.id }, {
+        status: 'WAITING_RENDER', stage: final ? 'FINAL_RENDERING' : 'PREVIEW_RENDER',
+        message: `${final ? 'Final' : 'Preview'} render queued; Render Studio verifies its files and quality.`,
+      });
+      return { project, job };
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    this.dispatcher.wake();
+    return result;
+  }
+
+  async cancelJob(ownerId: string, channelId: string, projectId: string, jobId: string) {
+    const job = await this.prisma.renderJob.findFirst({
+      where: { id: jobId, projectId, project: { ownerId, channelId } },
+    });
+    if (!job) throw new NotFoundException('Render job not found');
+    if (job.status === 'CANCELLED') return { id: job.id, status: 'CANCELLED' as const };
+    if (job.status !== 'QUEUE_PENDING' || job.attempts !== 0) {
+      throw new ConflictException('Only jobs that have not started can be cancelled');
+    }
+    await this.prisma.$transaction(async (transaction) => {
+      const cancelled = await transaction.renderJob.updateMany({
+        where: {
+          id: job.id, projectId, status: 'QUEUE_PENDING', attempts: 0,
+          project: { ownerId, channelId },
+        },
+        data: { status: 'CANCELLED', errorMessage: null, completedAt: new Date() },
+      });
+      if (!cancelled.count) {
+        const current = await transaction.renderJob.findFirst({
+          where: { id: job.id, projectId, project: { ownerId, channelId } },
+        });
+        if (current?.status === 'CANCELLED') return;
+        throw new ConflictException('Job already started or changed; refresh and try again');
+      }
+      const project = await transaction.renderProject.updateMany({
+        where: {
+          id: projectId, ownerId, channelId, status: 'QUEUE_PENDING',
+          renderJobs: { none: { id: { not: job.id }, status: { in: ['QUEUE_PENDING', 'RUNNING'] } } },
+        },
+        data: { status: 'CANCELLED', errorMessage: null },
+      });
+      if (!project.count) throw new ConflictException('Render project changed; refresh and try again');
+    });
+    return { id: job.id, status: 'CANCELLED' as const };
+  }
+
+  async recoverStoppedJob(
+    ownerId: string, channelId: string, projectId: string, jobId: string, confirmedStopped: unknown,
+  ) {
+    if (confirmedStopped !== true) {
+      throw new ConflictException('Confirm that the worker and render processes have stopped before recovery');
+    }
+    const job = await this.prisma.renderJob.findFirst({
+      where: { id: jobId, projectId, project: { ownerId, channelId } },
+    });
+    if (!job) throw new NotFoundException('Render job not found');
+    if (!['RUNNING', 'QUEUE_PENDING'].includes(job.status) || job.attempts < 1) {
+      throw new ConflictException('Only a previously started, unfinished job can be recovered');
+    }
+    await this.dispatcher.requireInactiveEntry('video-render', job.queueJobId);
+    const message = 'Marked failed by operator after confirming the worker and render processes stopped';
+    await this.prisma.$transaction(async (transaction) => {
+      const failed = await transaction.renderJob.updateMany({
+        where: { id: job.id, projectId, project: { ownerId, channelId }, status: job.status, attempts: job.attempts },
+        data: { status: 'FAILED', errorMessage: message, completedAt: new Date() },
+      });
+      if (!failed.count) throw new ConflictException('Job changed during recovery; refresh and investigate');
+      const project = await transaction.renderProject.updateMany({
+        where: {
+          id: projectId, ownerId, channelId, status: { in: ['QUEUE_PENDING', 'RENDERING'] },
+          renderJobs: { none: { id: { not: job.id }, status: { in: ['QUEUE_PENDING', 'RUNNING'] } } },
+        },
+        data: { status: 'FAILED', errorMessage: message },
+      });
+      if (!project.count) throw new ConflictException('Render project changed during recovery; investigate');
+    });
+    return { id: job.id, status: 'FAILED' as const };
   }
 
   async getProject(ownerId: string, channelId: string, projectId: string) {
@@ -201,22 +320,22 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async resolveStorageFile(storageRoot: string, relativePath: string): Promise<string> {
-    const root = await fs.realpath(storageRoot);
-    const candidate = path.resolve(root, relativePath);
-    if (!candidate.startsWith(`${root}${path.sep}`)) {
-      throw new Error('Invalid storage path');
-    }
-    const resolved = await fs.realpath(candidate);
-    if (!resolved.startsWith(`${root}${path.sep}`)) {
-      throw new Error('Storage path resolves outside storage root');
-    }
-    return resolved;
+    return resolveStorageFile(storageRoot, relativePath);
   }
 
-  private async updateProgress(job: Job<RenderJobPayload>, progress: number): Promise<void> {
-    await this.prisma.renderJob.updateMany({
-      where: { queueJobId: job.id },
-      data: { progress },
+  private async updateProgress(job: Job<RenderJobPayload>, attempt: number, progress: number, timeline?: TimelineScene[]): Promise<void> {
+    await this.prisma.$transaction(async (transaction) => {
+      const current = await transaction.renderJob.updateMany({
+        where: { queueJobId: job.id, status: 'RUNNING', attempts: attempt },
+        data: { progress },
+      });
+      if (!current.count) throw new Error('Render job attempt is no longer active');
+      if (timeline) {
+        await transaction.renderProject.update({
+          where: { id: job.data.projectId },
+          data: { timeline, status: 'RENDERING' },
+        });
+      }
     });
     await job.updateProgress(progress);
   }
@@ -388,27 +507,34 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
 
   private async processRender(job: Job<RenderJobPayload>): Promise<string> {
     const payload = job.data;
-    let claimed = false;
+    let attempt: number | undefined;
     try {
-      const started = await this.prisma.renderJob.updateMany({
-        where: { queueJobId: job.id, projectId: payload.projectId, status: 'QUEUE_PENDING' },
-        data: { status: 'RUNNING', progress: 5, attempts: { increment: 1 }, startedAt: new Date() },
-      });
-      if (!started.count) throw new Error('Render job is not queued');
-      claimed = true;
-      await this.prisma.renderProject.update({
-        where: { id: payload.projectId },
-        data: { status: 'RENDERING', errorMessage: null },
+      if (!job.id) throw new Error('Render job ID is missing');
+      const queueJobId = job.id;
+      attempt = await this.prisma.$transaction(async (transaction) => {
+        const started = await transaction.renderJob.updateMany({
+          where: { queueJobId, projectId: payload.projectId, status: 'QUEUE_PENDING' },
+          data: { status: 'RUNNING', progress: 5, attempts: { increment: 1 }, startedAt: new Date(), errorMessage: null },
+        });
+        if (!started.count) throw new Error('Render job is not queued');
+        const current = await transaction.renderJob.findUniqueOrThrow({ where: { queueJobId }, select: { attempts: true } });
+        await transaction.renderProject.update({
+          where: { id: payload.projectId },
+          data: { status: 'RENDERING', errorMessage: null },
+        });
+        return current.attempts;
       });
       const project = await this.prisma.renderProject.findUnique({
         where: { id: payload.projectId },
       });
       if (!project) throw new NotFoundException('Render project not found');
       const script = await requireApprovedScript(this.prisma, payload.ownerId, payload.channelId, project.scriptId);
+      if (payload.scriptVersion !== undefined && payload.scriptVersion !== script.version) {
+        throw new Error('Script changed while render was queued; approve the current version and render again');
+      }
 
       const storageRoot =
         process.env.MEDIA_STORAGE_PATH ?? path.resolve(process.cwd(), '../storage');
-      if (!job.id) throw new Error('Render job ID is missing');
       const projectDir = path.join(storageRoot, 'projects', project.id, 'renders', job.id);
       const publicDir = path.join(projectDir, 'public');
       const outputDir = path.join(projectDir, 'output');
@@ -466,9 +592,6 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
             !Number.isFinite(audioDuration) || audioDuration <= 0) {
           throw new Error(`Scene ${scene.sceneNumber} has invalid voice audio`);
         }
-        if (audioDuration > scene.durationSeconds + 0.05) {
-          throw new Error(`Scene ${scene.sceneNumber} voice audio exceeds its duration`);
-        }
         const imageName = `scene-${scene.sceneNumber}${path.extname(imageSource)}`;
         const audioName = `scene-${scene.sceneNumber}${path.extname(audioSource)}`;
         await fs.copyFile(imageSource, path.join(publicDir, 'images', imageName));
@@ -479,7 +602,7 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
           sceneId: scene.id,
           revision,
           sceneTitle: scene.sceneTitle,
-          durationSeconds: scene.durationSeconds,
+          durationSeconds: Math.max(scene.durationSeconds, Math.ceil(audioDuration)),
           narration: scene.narration,
           subtitleText: scene.subtitleText ?? scene.narration,
           imagePath: `images/${imageName}`,
@@ -487,11 +610,7 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
         });
       }
 
-      await this.prisma.renderProject.update({
-        where: { id: project.id },
-        data: { timeline, status: 'RENDERING' },
-      });
-      await this.updateProgress(job, 20);
+      await this.updateProgress(job, attempt, 20, timeline);
 
       const srtPath = path.join(outputDir, 'subtitles.srt');
       await fs.writeFile(srtPath, this.buildSrt(timeline), 'utf8');
@@ -499,7 +618,7 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
       const remotionTempPath = path.join(outputDir, '.remotion-output.mp4');
       const mp4Path = path.join(outputDir, 'output.mp4');
       await this.renderWithRemotion(project, timeline, publicDir, remotionTempPath);
-      await this.updateProgress(job, 85);
+      await this.updateProgress(job, attempt, 85);
 
       await this.runFfmpeg([
         '-y',
@@ -541,6 +660,11 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
       const relativeBase = `projects/${project.id}/renders/${job.id}/output`;
       await job.updateProgress(100);
       await this.prisma.$transaction(async (transaction) => {
+        const completed = await transaction.renderJob.updateMany({
+          where: { queueJobId: job.id, status: 'RUNNING', attempts: attempt },
+          data: { status: 'COMPLETED', progress: 100, completedAt: new Date(), errorMessage: null },
+        });
+        if (!completed.count) throw new Error('Render job attempt is no longer active');
         const currentScript = await requireApprovedScript(transaction, payload.ownerId, payload.channelId, project.scriptId);
         const currentScenes = await transaction.scriptScene.findMany({
           where: { scriptId: project.scriptId, ownerId: payload.ownerId, channelId: payload.channelId },
@@ -599,30 +723,23 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
           where: { id: project.id },
           data: { status: quality.passed ? 'READY' : 'FAILED', errorMessage: quality.passed ? null : 'Quality check failed' },
         });
-        await transaction.renderJob.updateMany({
-          where: { queueJobId: job.id },
-          data: {
-            status: 'COMPLETED',
-            progress: 100,
-            completedAt: new Date(),
-            errorMessage: null,
-          },
-        });
       }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
 
       return mp4Path;
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Render failed';
-      if (claimed) {
+      if (attempt !== undefined) {
         await this.prisma.$transaction(async (transaction) => {
-          await transaction.renderProject.update({
-            where: { id: payload.projectId },
-            data: { status: 'FAILED', errorMessage: message },
-          });
-          await transaction.renderJob.updateMany({
-            where: { queueJobId: job.id },
+          const failed = await transaction.renderJob.updateMany({
+            where: { queueJobId: job.id, status: 'RUNNING', attempts: attempt },
             data: { status: 'FAILED', errorMessage: message, completedAt: new Date() },
           });
+          if (failed.count) {
+            await transaction.renderProject.update({
+              where: { id: payload.projectId },
+              data: { status: 'FAILED', errorMessage: message },
+            });
+          }
         });
       }
       throw error;

@@ -4,6 +4,7 @@ export const routes: Routes = [
   { path: '', pathMatch: 'full', redirectTo: 'dashboard' },
   { path: 'dashboard', loadComponent: () => import('./pages/dashboard-page.component').then(m => m.DashboardPageComponent) },
   { path: 'channels', loadComponent: () => import('./pages/channels-page.component').then(m => m.ChannelsPageComponent) },
+  { path: 'video-projects', loadComponent: () => import('./pages/video-projects-page.component').then(m => m.VideoProjectsPageComponent) },
   { path: 'research', loadComponent: () => import('./pages/research-page.component').then(m => m.ResearchPageComponent) },
   { path: 'calendar', loadComponent: () => import('./pages/calendar-page.component').then(m => m.CalendarPageComponent) },
   { path: 'studio', loadComponent: () => import('./pages/studio-page.component').then(m => m.StudioPageComponent) },

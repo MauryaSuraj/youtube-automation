@@ -3,6 +3,7 @@ import { HttpClient, HttpHeaders } from '@angular/common/http';
 import { FormBuilder, ReactiveFormsModule, Validators } from '@angular/forms';
 import { RouterLink, RouterLinkActive, RouterOutlet } from '@angular/router';
 import { ChannelContextService } from './channel-context.service';
+import { VideoProjectContextService } from './video-project-context.service';
 
 interface AuthStatus {
   ownerConfigured: boolean;
@@ -36,6 +37,7 @@ interface Channel {
           <nav>
             <a routerLink="/dashboard" routerLinkActive="active"><span>⌂</span>Dashboard</a>
             <a routerLink="/channels" routerLinkActive="active"><span>▦</span>My Channels</a>
+            <a routerLink="/video-projects" routerLinkActive="active"><span>▤</span>Video Projects</a>
             <a routerLink="/research" routerLinkActive="active"><span>◎</span>Research & Ideas</a>
             <a routerLink="/calendar" routerLinkActive="active"><span>▣</span>Content Calendar</a>
             <a routerLink="/studio" routerLinkActive="active"><span>✦</span>AI Studio</a>
@@ -64,6 +66,13 @@ interface Channel {
                 }
               </select>
             </label>
+            @if (projectContext.selection(); as project) {
+              @if (project.channelId === context.selectedChannelId()) {
+                <a class="project-return" routerLink="/video-projects" [queryParams]="{ projectId: project.projectId }">
+                  Back to {{ project.title }}
+                </a>
+              }
+            }
             <button class="owner-button" type="button"><span>OM</span><div><strong>Owner</strong><small>Administrator</small></div></button>
           </header>
           <router-outlet />
@@ -116,6 +125,7 @@ interface Channel {
       display:flex;justify-content:flex-end;align-items:center;gap:12px }
     .channel-select { display:grid;gap:3px;color:var(--muted);font-size:10px;margin-right:auto }
     .channel-select select { min-width:220px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;color:var(--ink) }
+    .project-return { color:#6258c9;font-size:12px;margin-right:16px }
     .owner-button { border:1px solid var(--line);background:#fff;border-radius:10px;padding:6px 10px 6px 6px;
       display:flex;align-items:center;gap:8px }.owner-button>span{width:34px;height:34px;border-radius:8px;background:#eef0ff;display:grid;place-items:center}
     .owner-button strong,.owner-button small{display:block;text-align:left}.owner-button small{color:var(--muted)}
@@ -136,6 +146,7 @@ export class AppComponent implements OnInit {
   private readonly http = inject(HttpClient);
   private readonly formBuilder = inject(FormBuilder);
   readonly context = inject(ChannelContextService);
+  readonly projectContext = inject(VideoProjectContextService);
   readonly authenticated = signal(false);
   readonly ownerConfigured = signal(false);
   readonly authError = signal('');

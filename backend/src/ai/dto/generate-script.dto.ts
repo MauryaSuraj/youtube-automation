@@ -1,4 +1,4 @@
-import { IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
+import { IsOptional, IsString, IsUUID, MaxLength, MinLength } from 'class-validator';
 
 export class GenerateScriptDto {
   @IsString()
@@ -15,4 +15,8 @@ export class GenerateScriptDto {
   @IsOptional()
   @MaxLength(3000)
   instructions?: string;
+
+  @IsOptional()
+  @IsUUID()
+  projectId?: string;
 }

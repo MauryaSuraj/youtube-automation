@@ -1,0 +1,1 @@
+ALTER TYPE "WorkflowStageName" ADD VALUE 'FINAL_RENDER';

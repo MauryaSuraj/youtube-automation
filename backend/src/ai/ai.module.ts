@@ -8,6 +8,6 @@ import { ModelRegistryService } from './model-registry.service';
 @Module({
   controllers: [AiController],
   providers: [AiService, OllamaTextProvider, ModelRegistryService, SessionGuard],
-  exports: [OllamaTextProvider, ModelRegistryService],
+  exports: [AiService, OllamaTextProvider, ModelRegistryService],
 })
 export class AiModule {}

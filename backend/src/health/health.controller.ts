@@ -8,6 +8,10 @@ interface HealthControllerResponse {
   services: Record<string, {
     status: HealthStatus;
     detail?: string;
+    capacityStatus?: 'available' | 'unknown';
+    availableBytes?: number;
+    totalBytes?: number;
+    capacityDetail?: string;
   }>;
 }
 

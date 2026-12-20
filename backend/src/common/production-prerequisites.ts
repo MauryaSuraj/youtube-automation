@@ -18,10 +18,15 @@ export async function requireApprovedScript(
 }
 
 export function isApprovedAsset(metadata: Prisma.JsonValue, scriptVersion: number, revision: string): boolean {
+  if (!isCurrentAsset(metadata, scriptVersion, revision)) return false;
   if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) return false;
   const review = metadata.review;
-  return metadata.scriptVersion === scriptVersion && metadata.sceneRevision === revision &&
-    Boolean(review && typeof review === 'object' && !Array.isArray(review) && review.status === 'APPROVED');
+  return Boolean(review && typeof review === 'object' && !Array.isArray(review) && review.status === 'APPROVED');
+}
+
+export function isCurrentAsset(metadata: Prisma.JsonValue, scriptVersion: number, revision: string): boolean {
+  return Boolean(metadata && typeof metadata === 'object' && !Array.isArray(metadata) &&
+    metadata.scriptVersion === scriptVersion && metadata.sceneRevision === revision);
 }
 
 export function sceneRevision(scene: ScriptScene): string {

@@ -1,0 +1,752 @@
+import { Component, effect, inject, signal } from '@angular/core';
+import { HttpClient, HttpHeaders } from '@angular/common/http';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
+import { FormBuilder, ReactiveFormsModule, Validators } from '@angular/forms';
+import { ActivatedRoute, RouterLink } from '@angular/router';
+import { forkJoin, finalize, interval } from 'rxjs';
+import { ChannelContextService } from '../channel-context.service';
+import { VideoProjectContextService } from '../video-project-context.service';
+
+interface Idea { id: string; title: string }
+interface CalendarEntry { id: string; title: string; ideaId: string | null; plannedDate: string }
+interface Script { id: string; title: string; version: number; status: string; language?: string; content?: { summary?: string } }
+interface Character { id: string; name: string; status: string }
+interface Scene { id: string; sceneNumber: number; title: string; narration: string; visualDescription: string; durationSeconds: number; characterIds: string[]; imageApproved: boolean; voiceApproved: boolean }
+type JobStatus = 'QUEUE_PENDING' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'CANCELLED';
+interface Job { id: string; status: JobStatus; progress: number; attempts: number; errorMessage: string | null }
+type WorkflowMode = 'MANUAL' | 'HYBRID' | 'AUTOMATIC';
+interface Workflow {
+  id: string;
+  mode: WorkflowMode;
+  status: 'ACTIVE' | 'WAITING_APPROVAL' | 'WAITING_MANUAL' | 'WAITING_RENDER' | 'FAILED' | 'CANCELLED';
+  currentStage: string;
+  message: string | null;
+  stages: Array<{ id: string; name: 'SCRIPT' | 'STORYBOARD' | 'MEDIA' | 'RENDER' | 'FINAL_RENDER'; status: JobStatus; progress: number; attempts: number; errorMessage: string | null }>;
+}
+interface Project {
+  id: string;
+  title: string;
+  ideaId: string | null;
+  calendarId: string | null;
+  scriptId: string | null;
+  idea: Idea | null;
+  script: Script | null;
+}
+interface ProjectDetail extends Project {
+  stage: 'SCRIPT' | 'SCRIPT_REVIEW' | 'STORYBOARD' | 'MEDIA_REVIEW' | 'RENDER';
+  blocker: string | null;
+  channel: { name: string; contentFormat: string | null };
+  idea: (Idea & { description: string; rationale: string; keywords: Array<{ id: string; term: string }> }) | null;
+  research: { sources: Array<{ id: string; title: string | null; snippet: string | null; verified: boolean }> } | null;
+  calendar: { id: string; plannedDate: string; timezone: string } | null;
+  scenes: Scene[];
+  characters: Character[];
+  missingCharacterReferences: number;
+  mediaJobs: Array<Job & { sceneId: string | null; jobType: string }>;
+  renders: Array<{ id: string; title: string; status: string; format: string; errorMessage: string | null; renderJobs: Job[] }>;
+}
+type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storyboard' | 'media' | 'timeline' | 'preview' | 'seo' | 'publishing';
+
+@Component({
+  standalone: true,
+  imports: [ReactiveFormsModule, RouterLink],
+  template: `
+    <div class="page">
+      <header><p>CHANNEL WORKSPACE</p><h1>Video Projects</h1></header>
+      @if (error()) { <p class="error" role="alert">{{ error() }}</p> }
+      @if (!context.selectedChannel()) {
+        <div class="empty">Select a channel first.</div>
+      } @else {
+        <form [formGroup]="form" (ngSubmit)="create()">
+          <label>Project title<input formControlName="title" maxlength="200"></label>
+          <label>Idea (optional)<select formControlName="ideaId">
+            <option value="">No idea selected</option>
+            @for (idea of ideas(); track idea.id) { <option [value]="idea.id">{{ idea.title }}</option> }
+          </select></label>
+          <label>Calendar entry (optional)<select formControlName="calendarId">
+            <option value="">No calendar entry</option>
+            @for (entry of calendar(); track entry.id) { <option [value]="entry.id">{{ entry.title }} · {{ entry.plannedDate.slice(0, 10) }}</option> }
+          </select></label>
+          <label>Existing script (optional)<select formControlName="scriptId">
+            <option value="">Attach later</option>
+            @for (script of scripts(); track script.id) { <option [value]="script.id">{{ script.title }} · v{{ script.version }}</option> }
+          </select></label>
+          <button [disabled]="form.invalid || busy()">Create video project</button>
+        </form>
+
+        <div class="layout">
+          <section>
+            <h2>Projects</h2>
+            @for (project of projects(); track project.id) {
+              <button class="project" type="button" (click)="select(project.id)">
+                <strong>{{ project.title }}</strong>
+                <small>{{ project.script?.title || 'No script attached' }}</small>
+              </button>
+            } @empty { <p>No video projects for this channel.</p> }
+          </section>
+          <section>
+            @if (detail(); as project) {
+              <div class="heading"><div><h2>{{ project.title }}</h2><small>{{ context.selectedChannel()?.name }} · {{ stageLabel(project.stage) }}</small></div>
+                <div><button type="button" (click)="beginEdit(project)" [disabled]="busy()">Edit project</button>
+                <button type="button" (click)="refresh()" [disabled]="busy()">Refresh</button></div></div>
+              @if (editing()) {
+                <form [formGroup]="editForm" (ngSubmit)="saveEdit()">
+                  <label>Project title<input formControlName="title" maxlength="200"></label>
+                  <label>Idea<select formControlName="ideaId">
+                    <option value="">No idea selected</option>
+                    @for (idea of ideas(); track idea.id) { <option [value]="idea.id">{{ idea.title }}</option> }
+                  </select></label>
+                  <label>Calendar entry<select formControlName="calendarId">
+                    <option value="">No calendar entry</option>
+                    @for (entry of calendar(); track entry.id) { <option [value]="entry.id">{{ entry.title }} · {{ entry.plannedDate.slice(0, 10) }}</option> }
+                  </select></label>
+                  <button [disabled]="editForm.invalid || busy()">Save project</button>
+                  <button type="button" [disabled]="busy()" (click)="editing.set(false)">Cancel</button>
+                </form>
+                <p>The idea cannot be changed after a script or workflow has been created. A calendar entry must match the selected idea.</p>
+              }
+              <p class="breadcrumbs"><a routerLink="/channels">Channels</a> › {{ project.channel.name }} › {{ project.title }} › {{ tabLabel() }}</p>
+              <nav class="tabs" aria-label="Project workspace">
+                @for (item of tabs; track item.id) {
+                  <button type="button" [class.active]="tab() === item.id" [attr.aria-current]="tab() === item.id ? 'page' : null" (click)="tab.set(item.id)">{{ item.label }}</button>
+                }
+              </nav>
+              @if (tab() === 'overview') {
+              <p>Format: {{ project.channel.contentFormat || 'Not specified' }}</p>
+              @if (project.idea) { <p>Idea: {{ project.idea.title }}</p> }
+              @if (project.calendar) { <p>Planned: {{ project.calendar.plannedDate.slice(0, 10) }} ({{ project.calendar.timezone }})</p> }
+              @if (project.blocker) { <p class="notice">{{ project.blocker }}</p> }
+              <h3>Production workflow</h3>
+              <p class="notice">The workflow can generate a script, storyboard, images, voice and renders. All modes require script and media approval and explicit preview review; publishing is not yet available.</p>
+              @if (workflowError()) { <p class="error" role="alert">{{ workflowError() }}</p> }
+              @if (!workflowLoaded() && !workflowError()) { <p>Loading workflow...</p> }
+              @if (workflow(); as run) {
+                <p>{{ workflowStatus(run.status) }} · {{ workflowStage(run.currentStage) }}</p>
+                <p>{{ completedStages(run) }} of {{ run.stages.length }} started stages completed</p>
+                @if (run.message) { <p>{{ run.message }}</p> }
+                @for (step of run.stages; track step.id) {
+                  <article><strong>{{ workflowStage(step.name) }}</strong>
+                    <small>{{ jobLabel(step.status) }} · {{ step.progress }}% · Attempts: {{ step.attempts }}</small>
+                    @if (step.errorMessage) { <p class="error">{{ step.errorMessage }}</p> }
+                  </article>
+                }
+                @if (run.status === 'WAITING_MANUAL' && run.currentStage === 'FINAL_REVIEW') {
+                  <a routerLink="/production" [queryParams]="{ projectId: project.id }">Review preview in Render Studio</a>
+                  <button type="button" [disabled]="busy()" (click)="workflowAction('continue')">Approve preview and render final video</button>
+                }
+                @if (run.status === 'WAITING_MANUAL' && run.currentStage !== 'FINAL_REVIEW' && run.currentStage !== 'INPUT_CHANGED' && run.currentStage !== 'PUBLISHING_UNAVAILABLE') {
+                  <button type="button" [disabled]="busy()" (click)="workflowAction('continue')">Start next stage</button>
+                }
+                @if (run.status === 'WAITING_APPROVAL') {
+                  @if (run.currentStage === 'MEDIA_REVIEW') {
+                    <a routerLink="/media" [queryParams]="{ projectId: project.id }">Review media</a>
+                  } @else {
+                    <a routerLink="/approvals" [queryParams]="{ projectId: project.id }">Review script</a>
+                  }
+                }
+                @if (run.status === 'ACTIVE' || run.status === 'WAITING_APPROVAL' || run.status === 'WAITING_MANUAL') {
+                  <button type="button" [disabled]="busy() || workflowRunning(run)" (click)="workflowAction('cancel')">Cancel workflow</button>
+                  <small>Cancellation does not cancel media jobs already queued.</small>
+                  @if (workflowRunning(run)) {
+                    <p>Running stages cannot be cancelled here. Recovery requires independently stopping the original worker and provider.</p>
+                    <label>After independently stopping the original worker and provider, type <strong>{{ recoveryConfirmation }}</strong>
+                      <input [formControl]="recoveryText">
+                    </label>
+                    <button type="button" [disabled]="busy() || recoveryText.value !== recoveryConfirmation" (click)="workflowAction('recover-stopped')">Mark stopped stage failed</button>
+                  }
+                }
+              }
+              @if (workflowLoaded() && (!workflow() || workflow()?.status === 'FAILED' || workflow()?.status === 'CANCELLED')) {
+                <label>Workflow mode<select [formControl]="workflowMode">
+                  <option value="MANUAL">Manual</option><option value="HYBRID">Hybrid</option><option value="AUTOMATIC">Automatic</option>
+                </select></label>
+                <button type="button" [disabled]="busy()" (click)="startWorkflow()">Start workflow</button>
+              }
+              @if (project.stage === 'RENDER') {
+                <p class="notice">Current assets are approved. Render Studio will check their files and audio before rendering.</p>
+              }
+              @if (!project.script) {
+                <label>Attach an existing script<select [formControl]="attachScript">
+                  <option value="">Select a script</option>
+                  @for (script of scripts(); track script.id) { <option [value]="script.id">{{ script.title }} · v{{ script.version }}</option> }
+                </select></label>
+                <button type="button" [disabled]="!attachScript.value || busy()" (click)="attach()">Attach script</button>
+                <a routerLink="/studio" [queryParams]="{ projectId: project.id }">Generate a script</a>
+              } @else {
+                <p>Script: {{ project.script.title }} · v{{ project.script.version }} · {{ contentStatus(project.script.status) }}</p>
+                <div class="actions">
+                  <a routerLink="/studio" [queryParams]="{ projectId: project.id, scriptId: project.script.id }">View script</a>
+                  <a routerLink="/approvals" [queryParams]="{ projectId: project.id }">Review script</a>
+                  <a routerLink="/media" [queryParams]="{ projectId: project.id }">Review media</a>
+                  <a routerLink="/production" [queryParams]="{ projectId: project.id }">Render studio</a>
+                </div>
+                @if (project.stage === 'STORYBOARD') {
+                  <button type="button" [disabled]="busy()" (click)="breakdown(project.script.id)">Create scenes</button>
+                }
+                @for (scene of project.scenes; track scene.id) {
+                  <article>
+                    <strong>{{ scene.sceneNumber }}. {{ scene.title }}</strong>
+                    <small>Image: {{ scene.imageApproved ? 'Approved' : 'Needs review' }} · Voice: {{ scene.voiceApproved ? 'Approved' : 'Needs review' }}</small>
+                    @if (project.stage === 'MEDIA_REVIEW') {
+                      @if (!scene.imageApproved) { <button type="button" [disabled]="busy()" (click)="generate(project.script.id, scene.id, 'image')">Generate image</button> }
+                      @if (!scene.voiceApproved) { <button type="button" [disabled]="busy()" (click)="generate(project.script.id, scene.id, 'voice')">Generate voice</button> }
+                    }
+                  </article>
+                }
+                @if (project.mediaJobs.length) {
+                  <h3>Recent generation jobs</h3>
+                  @for (job of project.mediaJobs; track job.id) {
+                    <article><strong>{{ job.jobType === 'scene-image' ? 'Scene image' : job.jobType === 'scene-voice' ? 'Scene voice' : 'Media generation' }}</strong>
+                      <small>{{ jobLabel(job.status) }} · {{ job.progress }}% · Attempts: {{ job.attempts }}</small>
+                      @if (job.errorMessage) { <p class="error">{{ job.errorMessage }}</p> }
+                    </article>
+                  }
+                }
+                @if (project.renders.length) {
+                  <h3>Render projects</h3>
+                  @for (render of project.renders; track render.id) {
+                    <article><strong>{{ render.title }}</strong><small>{{ render.format }} · {{ renderLabel(render.status) }}</small>
+                      @if (render.errorMessage) { <p class="error">{{ render.errorMessage }}</p> }
+                      @if (render.renderJobs[0]; as job) {
+                        <small>Latest render: {{ jobLabel(job.status) }} · {{ job.progress }}% · Attempts: {{ job.attempts }}</small>
+                        @if (job.errorMessage && job.errorMessage !== render.errorMessage) { <p class="error">{{ job.errorMessage }}</p> }
+                      }
+                    </article>
+                  }
+                  <small>Check render freshness and quality in Render Studio.</small>
+                }
+              }
+              }
+              @if (tab() === 'research') {
+                <h3>Project research</h3>
+                @if (project.idea; as idea) {
+                  <p><strong>{{ idea.title }}</strong></p><p>{{ idea.description }}</p><p>{{ idea.rationale }}</p>
+                  @if (idea.keywords.length) { <p>Keywords: @for (keyword of idea.keywords; track keyword.id; let last = $last) { {{ keyword.term }}{{ last ? '' : ', ' }} }</p> }
+                } @else { <p>No idea is linked to this project.</p> }
+                @if (project.research; as research) {
+                  @for (source of research.sources; track source.id) {
+                    <article><strong>{{ source.title || 'Untitled source' }}</strong><p>{{ source.snippet }}</p><small>{{ source.verified ? 'Verified' : 'Not verified' }}</small></article>
+                  } @empty { <p>No sources were recorded for the linked research.</p> }
+                } @else { <p>No channel-owned research is linked to this idea.</p> }
+                <a routerLink="/research">Open channel research</a>
+              }
+              @if (tab() === 'script') {
+                <h3>Project script</h3>
+                @if (project.script; as script) {
+                  <p>{{ script.title }} · v{{ script.version }} · {{ contentStatus(script.status) }}</p>
+                  @if (script.content?.summary) { <p>{{ script.content?.summary }}</p> }
+                  <a routerLink="/studio" [queryParams]="{ projectId: project.id, scriptId: script.id }">Open project script</a>
+                  <a routerLink="/approvals" [queryParams]="{ projectId: project.id }">Review script</a>
+                } @else {
+                  <p>No script is linked.</p><a routerLink="/studio" [queryParams]="{ projectId: project.id }">Generate a project script</a>
+                }
+              }
+              @if (tab() === 'characters') {
+                <h3>Characters referenced by this project's scenes</h3>
+                @for (character of project.characters; track character.id) {
+                  <article><strong>{{ character.name }}</strong><small>{{ contentStatus(character.status) }}</small></article>
+                } @empty { <p>No characters are linked to these scenes.</p> }
+                @if (project.missingCharacterReferences) { <p class="error">{{ project.missingCharacterReferences }} character reference(s) are invalid or unavailable in this channel.</p> }
+                <a routerLink="/characters">Open channel character library</a>
+              }
+              @if (tab() === 'storyboard') {
+                <h3>Project scenes</h3>
+                @for (scene of project.scenes; track scene.id) {
+                  <article>
+                    <strong>{{ scene.sceneNumber }}. {{ scene.title }}</strong><small>{{ scene.durationSeconds }} seconds</small>
+                    <p>{{ scene.narration }}</p><p>{{ scene.visualDescription }}</p>
+                    <button type="button" [disabled]="busy()" (click)="beginSceneEdit(scene)">Edit scene</button>
+                    @if (editingSceneId() === scene.id) {
+                      <form [formGroup]="sceneForm" (ngSubmit)="saveScene()">
+                        <label>Scene title<input formControlName="sceneTitle" maxlength="200"></label>
+                        <label>Duration (seconds)<input type="number" formControlName="durationSeconds" min="1"></label>
+                        <label>Narration<textarea formControlName="narration"></textarea></label>
+                        <label>Visual description<textarea formControlName="visualDescription"></textarea></label>
+                        <fieldset><legend>Characters in this scene</legend>
+                          @if (charactersError()) { <p role="alert">{{ charactersError() }}</p> }
+                          @else if (!charactersLoaded()) { <p>Loading characters...</p> }
+                          @else {
+                            @for (character of channelCharacters(); track character.id) {
+                              <label><input type="checkbox" [checked]="sceneForm.controls.characterIds.value.includes(character.id)"
+                                (change)="toggleSceneCharacter(character.id, $event)">{{ character.name }}</label>
+                            } @empty { <p>No channel characters available. Create one in Character Studio.</p> }
+                            @if (unavailableSceneCharacters()) {
+                              <p>{{ unavailableSceneCharacters() }} unavailable character reference(s).</p>
+                              <button type="button" (click)="removeUnavailableSceneCharacters()">Remove unavailable references</button>
+                            }
+                          }
+                        </fieldset>
+                        <p>Saving changes creates a new script version and requires approval again. Existing media may need regeneration.</p>
+                        <button [disabled]="sceneForm.invalid || busy()">Save scene</button>
+                        <button type="button" [disabled]="busy()" (click)="editingSceneId.set('')">Cancel</button>
+                      </form>
+                    }
+                  </article>
+                } @empty { <p>No scenes have been created for this script.</p> }
+                @if (project.stage === 'STORYBOARD' && project.script) { <button type="button" [disabled]="busy()" (click)="breakdown(project.script.id)">Create scenes</button> }
+                @if (project.blocker && project.stage !== 'STORYBOARD') { <p>{{ project.blocker }}</p> }
+              }
+              @if (tab() === 'media') {
+                <h3>Scene media</h3>
+                @for (scene of project.scenes; track scene.id) {
+                  <article><strong>{{ scene.sceneNumber }}. {{ scene.title }}</strong><small>Image: {{ scene.imageApproved ? 'Approved' : 'Needs review' }} · Voice: {{ scene.voiceApproved ? 'Approved' : 'Needs review' }}</small></article>
+                } @empty { <p>Create scenes before generating media.</p> }
+                @if (project.scriptId) { <a routerLink="/media" [queryParams]="{ projectId: project.id }">Open project media</a> }
+              }
+              @if (tab() === 'preview') {
+                <h3>Project renders</h3>
+                @for (render of project.renders; track render.id) {
+                  <article><strong>{{ render.title }}</strong><small>{{ render.format }} · {{ renderLabel(render.status) }}</small>@if (render.errorMessage) { <p class="error">{{ render.errorMessage }}</p> }</article>
+                } @empty { <p>No renders have been created for this project.</p> }
+                @if (project.scriptId) { <a routerLink="/production" [queryParams]="{ projectId: project.id }">Open project renders</a> }
+              }
+              @if (tab() === 'timeline') { <h3>Timeline</h3><p>Timeline editing is not yet available. Render Studio assembles the current approved scene assets.</p> }
+              @if (tab() === 'seo') { <h3>SEO &amp; Thumbnail</h3><p>Project SEO and thumbnail selection are not yet available.</p> }
+              @if (tab() === 'publishing') { <h3>Publishing</h3><p>Publishing and scheduling are not yet available.</p> }
+            } @else { <p>Select a video project.</p> }
+          </section>
+        </div>
+      }
+    </div>
+  `,
+  styles: [`
+    .page{padding:28px 32px}.page header p{color:#929bab;font-size:10px;letter-spacing:1.4px;font-weight:800;margin:0 0 5px}
+    h1{margin:0 0 20px}h2{margin:0 0 10px}form{display:grid;grid-template-columns:repeat(4,minmax(0,1fr)) auto;gap:8px;margin-bottom:14px}
+    label{display:grid;gap:5px;font-size:11px;color:#738096}input,select,textarea,button{padding:9px;border:1px solid #e7ebf2;border-radius:8px}
+    button{background:#6558dc;color:white;cursor:pointer}button:disabled{opacity:.55;cursor:not-allowed}
+    .layout{display:grid;grid-template-columns:260px 1fr;gap:12px}.layout section,.empty{background:white;border:1px solid #e7ebf2;border-radius:10px;padding:14px}
+    .project{display:grid;width:100%;text-align:left;background:#f7f8fb;color:#172033;margin:6px 0}.project small,article small{display:block;color:#738096;margin-top:4px}
+    .heading{display:flex;justify-content:space-between}.heading small{color:#738096}.notice{background:#fff7e8;padding:10px;border-radius:8px}
+    .actions{display:flex;flex-wrap:wrap;gap:10px;margin:12px 0}a{color:#6258c9}article{border:1px solid #e7ebf2;border-radius:8px;padding:10px;margin:8px 0}
+    .breadcrumbs{font-size:12px;color:#738096}.tabs{display:flex;flex-wrap:wrap;gap:5px;margin:12px 0}.tabs button{background:#f7f8fb;color:#536076}.tabs button.active{background:#6558dc;color:white}
+    article button{margin:8px 6px 0 0}.error{color:#b42318}@media(max-width:900px){form{grid-template-columns:1fr 1fr}.layout{grid-template-columns:1fr}}
+  `],
+})
+export class VideoProjectsPageComponent {
+  private readonly http = inject(HttpClient);
+  private readonly fb = inject(FormBuilder);
+  private readonly route = inject(ActivatedRoute);
+  readonly context = inject(ChannelContextService);
+  private readonly projectContext = inject(VideoProjectContextService);
+  readonly projects = signal<Project[]>([]);
+  readonly ideas = signal<Idea[]>([]);
+  readonly calendar = signal<CalendarEntry[]>([]);
+  readonly scripts = signal<Script[]>([]);
+  readonly channelCharacters = signal<Character[]>([]);
+  readonly charactersLoaded = signal(false);
+  readonly charactersError = signal('');
+  readonly detail = signal<ProjectDetail | null>(null);
+  readonly workflow = signal<Workflow | null>(null);
+  readonly workflowLoaded = signal(false);
+  readonly workflowError = signal('');
+  readonly tab = signal<WorkspaceTab>('overview');
+  readonly tabs: Array<{ id: WorkspaceTab; label: string }> = [
+    { id: 'overview', label: 'Overview' }, { id: 'research', label: 'Research' },
+    { id: 'script', label: 'Script' }, { id: 'characters', label: 'Characters' },
+    { id: 'storyboard', label: 'Storyboard' }, { id: 'media', label: 'Media' },
+    { id: 'timeline', label: 'Timeline' }, { id: 'preview', label: 'Preview' },
+    { id: 'seo', label: 'SEO & Thumbnail' }, { id: 'publishing', label: 'Publishing' },
+  ];
+  readonly selectedId = signal('');
+  readonly error = signal('');
+  readonly busy = signal(false);
+  readonly editing = signal(false);
+  readonly editingSceneId = signal('');
+  readonly attachScript = this.fb.nonNullable.control('');
+  readonly workflowMode = this.fb.nonNullable.control<WorkflowMode>('HYBRID');
+  readonly recoveryConfirmation = 'I CONFIRM THE ORIGINAL WORK HAS STOPPED';
+  readonly recoveryText = this.fb.nonNullable.control('');
+  private workflowRequest = 0;
+  private sceneScriptVersion = 0;
+  private editOriginal: { title: string; ideaId: string; calendarId: string } | null = null;
+  private sceneOriginal: { sceneTitle: string; durationSeconds: number; narration: string; visualDescription: string; characterIds: string[] } | null = null;
+  readonly form = this.fb.nonNullable.group({
+    title: ['', [Validators.required, Validators.maxLength(200)]],
+    ideaId: [''], calendarId: [''], scriptId: [''],
+  });
+  readonly editForm = this.fb.nonNullable.group({
+    title: ['', [Validators.required, Validators.maxLength(200)]],
+    ideaId: [''], calendarId: [''],
+  });
+  readonly sceneForm = this.fb.nonNullable.group({
+    sceneTitle: ['', [Validators.required, Validators.maxLength(200)]],
+    durationSeconds: [1, [Validators.required, Validators.min(1), Validators.pattern(/^\d+$/)]],
+    narration: [''], visualDescription: [''], characterIds: this.fb.nonNullable.control<string[]>([]),
+  });
+
+  constructor() {
+    effect(onCleanup => {
+      this.context.channelVersion();
+      const channelId = this.context.selectedChannelId();
+      this.projects.set([]);
+      this.ideas.set([]);
+      this.calendar.set([]);
+      this.scripts.set([]);
+      this.channelCharacters.set([]);
+      this.charactersLoaded.set(false);
+      this.charactersError.set('');
+      this.detail.set(null);
+      this.workflow.set(null);
+      this.workflowLoaded.set(false);
+      this.workflowError.set('');
+      this.workflowRequest++;
+      this.selectedId.set('');
+      this.error.set('');
+      this.form.reset();
+      this.editing.set(false);
+      this.editingSceneId.set('');
+      if (channelId) {
+        this.load(channelId, true);
+        const subscription = this.http.get<Character[]>(`${this.base(channelId)}/characters`, { withCredentials: true })
+          .subscribe({
+            next: characters => {
+              if (this.context.selectedChannelId() === channelId) {
+                this.channelCharacters.set(characters);
+                this.charactersLoaded.set(true);
+              }
+            },
+            error: () => {
+              if (this.context.selectedChannelId() === channelId) this.charactersError.set('Could not load channel characters.');
+            },
+          });
+        onCleanup(() => subscription.unsubscribe());
+      } else this.projectContext.clear();
+    });
+    interval(5_000).pipe(takeUntilDestroyed()).subscribe(() => {
+      const current = this.workflow();
+      if (current && (current.status === 'ACTIVE' || current.status === 'WAITING_APPROVAL' || current.status === 'WAITING_RENDER')) this.refresh();
+    });
+  }
+
+  private base(channelId: string): string {
+    return `http://localhost:3000/api/v1/channels/${channelId}`;
+  }
+
+  private load(channelId: string, initial = false, preferredId?: string): void {
+    const base = this.base(channelId);
+    forkJoin({
+      projects: this.http.get<Project[]>(`${base}/video-projects`, { withCredentials: true }),
+      ideas: this.http.get<Idea[]>(`${base}/ideas`, { withCredentials: true }),
+      calendar: this.http.get<CalendarEntry[]>(`${base}/calendar`, { withCredentials: true }),
+      scripts: this.http.get<Script[]>(`${base}/scripts`, { withCredentials: true }),
+    }).subscribe({
+      next: (data) => {
+        if (this.context.selectedChannelId() !== channelId) return;
+        this.projects.set(data.projects);
+        this.ideas.set(data.ideas);
+        this.calendar.set(data.calendar);
+        this.scripts.set(data.scripts);
+        if (initial) {
+          const idea = data.ideas.find((item) => item.id === this.route.snapshot.queryParamMap.get('ideaId'));
+          const entry = data.calendar.find((item) => item.id === this.route.snapshot.queryParamMap.get('calendarId'));
+          if (entry) this.form.patchValue({ title: entry.title, calendarId: entry.id, ideaId: entry.ideaId ?? '' });
+          else if (idea) this.form.patchValue({ title: idea.title, ideaId: idea.id });
+        }
+        const saved = this.projectContext.selection();
+        const requested = preferredId ?? this.route.snapshot.queryParamMap.get('projectId') ??
+          (saved?.channelId === channelId ? saved.projectId : this.selectedId());
+        const selected = data.projects.find((item) => item.id === requested) ?? data.projects[0];
+        if (selected) this.select(selected.id);
+        else { this.projectContext.clear(); this.selectedId.set(''); this.detail.set(null); }
+      },
+      error: () => { if (this.context.selectedChannelId() === channelId) this.error.set('Could not load projects and channel resources.'); },
+    });
+  }
+
+  select(projectId: string): void {
+    const channelId = this.context.selectedChannelId();
+    const project = this.projects().find(item => item.id === projectId);
+    if (!channelId || !project) return;
+    if (this.selectedId() !== projectId) {
+      this.editing.set(false);
+      this.editingSceneId.set('');
+      this.tab.set('overview');
+      this.detail.set(null);
+      this.workflow.set(null);
+      this.workflowLoaded.set(false);
+      this.workflowError.set('');
+      this.workflowRequest++;
+      this.recoveryText.reset();
+    }
+    this.error.set('');
+    this.selectedId.set(projectId);
+    this.projectContext.select(channelId, projectId, project.title);
+    this.attachScript.setValue('');
+    this.refresh();
+  }
+
+  refresh(): void {
+    const channelId = this.context.selectedChannelId();
+    const projectId = this.selectedId();
+    if (!channelId || !projectId) return;
+    this.http.get<ProjectDetail>(`${this.base(channelId)}/video-projects/${projectId}`, { withCredentials: true })
+      .subscribe({
+        next: (detail) => {
+          if (this.context.selectedChannelId() === channelId && this.selectedId() === projectId) this.detail.set(detail);
+        },
+        error: (error) => {
+          if (this.context.selectedChannelId() === channelId && this.selectedId() === projectId) {
+            this.detail.set(null);
+            this.error.set(error.error?.message ?? 'Could not load the video project.');
+          }
+        },
+      });
+    this.refreshWorkflow(channelId, projectId);
+  }
+
+  private refreshWorkflow(channelId: string, projectId: string): void {
+    const request = ++this.workflowRequest;
+    this.http.get<Workflow | null>(`${this.base(channelId)}/video-projects/${projectId}/workflows/latest`, { withCredentials: true })
+      .subscribe({
+        next: workflow => {
+          if (request !== this.workflowRequest || this.context.selectedChannelId() !== channelId || this.selectedId() !== projectId) return;
+          const previous = this.workflow();
+          this.workflow.set(workflow);
+          this.workflowLoaded.set(true);
+          this.workflowError.set('');
+          if (previous?.status === 'ACTIVE' && workflow?.status !== 'ACTIVE') this.load(channelId, false, projectId);
+        },
+        error: () => {
+          if (request === this.workflowRequest && this.context.selectedChannelId() === channelId && this.selectedId() === projectId) {
+            this.workflowLoaded.set(false);
+            this.workflowError.set('Could not load the production workflow. Refresh to try again.');
+          }
+        },
+      });
+  }
+
+  startWorkflow(): void {
+    const channelId = this.context.selectedChannelId();
+    const projectId = this.selectedId();
+    if (!channelId || !projectId || this.busy()) return;
+    this.perform(`${this.base(channelId)}/video-projects/${projectId}/workflows`, { mode: this.workflowMode.value }, () => {
+      if (this.selectedId() === projectId) this.refresh();
+    });
+  }
+
+  workflowAction(action: 'continue' | 'cancel' | 'recover-stopped'): void {
+    const channelId = this.context.selectedChannelId();
+    const projectId = this.selectedId();
+    const workflow = this.workflow();
+    if (!channelId || !projectId || !workflow || this.busy()) return;
+    if (action === 'recover-stopped' && this.recoveryText.value !== this.recoveryConfirmation) return;
+    this.perform(`${this.base(channelId)}/video-projects/${projectId}/workflows/${workflow.id}/${action}`,
+      action === 'recover-stopped' ? { confirmedStopped: true } : {}, () => {
+        if (this.selectedId() === projectId) { this.recoveryText.reset(); this.refresh(); }
+      });
+  }
+
+  create(): void {
+    const channelId = this.context.selectedChannelId();
+    if (!channelId || this.form.invalid || this.busy()) return;
+    const value = this.form.getRawValue();
+    this.perform(`${this.base(channelId)}/video-projects`, {
+      title: value.title,
+      ...(value.ideaId ? { ideaId: value.ideaId } : {}),
+      ...(value.calendarId ? { calendarId: value.calendarId } : {}),
+      ...(value.scriptId ? { scriptId: value.scriptId } : {}),
+    }, (project: { id: string }) => {
+      this.form.reset();
+      this.load(channelId, false, project.id);
+    });
+  }
+
+  beginEdit(project: ProjectDetail): void {
+    this.error.set('');
+    this.editOriginal = {
+      title: project.title, ideaId: project.ideaId ?? '', calendarId: project.calendarId ?? '',
+    };
+    this.editForm.setValue(this.editOriginal);
+    this.editing.set(true);
+  }
+
+  saveEdit(): void {
+    const channelId = this.context.selectedChannelId();
+    const projectId = this.selectedId();
+    if (!channelId || !projectId || !this.editOriginal || this.editForm.invalid || this.busy()) return;
+    const value = this.editForm.getRawValue();
+    const body = {
+      ...(value.title !== this.editOriginal.title ? { title: value.title } : {}),
+      ...(value.ideaId !== this.editOriginal.ideaId ? { ideaId: value.ideaId || null } : {}),
+      ...(value.calendarId !== this.editOriginal.calendarId ? { calendarId: value.calendarId || null } : {}),
+    };
+    if (!Object.keys(body).length) { this.editing.set(false); return; }
+    this.error.set('');
+    this.busy.set(true);
+    this.http.patch(
+      `${this.base(channelId)}/video-projects/${projectId}`,
+      body,
+      { withCredentials: true, headers: new HttpHeaders({ 'X-CSRF-Token': this.context.csrfToken() }) },
+    ).pipe(finalize(() => this.busy.set(false))).subscribe({
+      next: () => {
+        if (this.context.selectedChannelId() !== channelId || this.selectedId() !== projectId) return;
+        this.editing.set(false);
+        this.load(channelId, false, projectId);
+      },
+      error: (error) => {
+        if (this.context.selectedChannelId() === channelId && this.selectedId() === projectId) {
+          this.error.set(error.error?.message ?? 'Could not update the video project.');
+        }
+      },
+    });
+  }
+
+  beginSceneEdit(scene: Scene): void {
+    const script = this.detail()?.script;
+    if (!script) return;
+    this.error.set('');
+    this.sceneScriptVersion = script.version;
+    this.sceneOriginal = {
+      sceneTitle: scene.title, durationSeconds: scene.durationSeconds, narration: scene.narration,
+      visualDescription: scene.visualDescription, characterIds: [...scene.characterIds],
+    };
+    this.sceneForm.setValue(this.sceneOriginal);
+    this.editingSceneId.set(scene.id);
+  }
+
+  toggleSceneCharacter(id: string, event: Event): void {
+    const input = event.target;
+    if (!(input instanceof HTMLInputElement)) return;
+    const current = this.sceneForm.controls.characterIds.value;
+    this.sceneForm.controls.characterIds.setValue(
+      input.checked ? [...new Set([...current, id])] : current.filter(characterId => characterId !== id),
+    );
+  }
+
+  unavailableSceneCharacters(): number {
+    const available = new Set(this.channelCharacters().map(character => character.id));
+    return this.sceneForm.controls.characterIds.value.filter(id => !available.has(id)).length;
+  }
+
+  removeUnavailableSceneCharacters(): void {
+    const available = new Set(this.channelCharacters().map(character => character.id));
+    this.sceneForm.controls.characterIds.setValue(this.sceneForm.controls.characterIds.value.filter(id => available.has(id)));
+  }
+
+  saveScene(): void {
+    const channelId = this.context.selectedChannelId();
+    const projectId = this.selectedId();
+    const scriptId = this.detail()?.scriptId;
+    const sceneId = this.editingSceneId();
+    const original = this.sceneOriginal;
+    if (!channelId || !projectId || !scriptId || !sceneId || !original || !this.sceneScriptVersion || this.sceneForm.invalid || this.busy()) return;
+    const value = this.sceneForm.getRawValue();
+    const body = {
+      ...(value.sceneTitle !== original.sceneTitle ? { sceneTitle: value.sceneTitle } : {}),
+      ...(value.durationSeconds !== original.durationSeconds ? { durationSeconds: value.durationSeconds } : {}),
+      ...(value.narration !== original.narration ? { narration: value.narration } : {}),
+      ...(value.visualDescription !== original.visualDescription ? { visualDescription: value.visualDescription } : {}),
+      ...(JSON.stringify(value.characterIds) !== JSON.stringify(original.characterIds) ? { characterIds: value.characterIds } : {}),
+    };
+    if (!Object.keys(body).length) { this.editingSceneId.set(''); return; }
+    this.error.set('');
+    this.busy.set(true);
+    this.http.patch(
+      `${this.base(channelId)}/scripts/${scriptId}/scenes/${sceneId}`, { ...body, expectedScriptVersion: this.sceneScriptVersion },
+      { withCredentials: true, headers: new HttpHeaders({ 'X-CSRF-Token': this.context.csrfToken() }) },
+    ).pipe(finalize(() => this.busy.set(false))).subscribe({
+      next: () => {
+        if (this.context.selectedChannelId() !== channelId || this.selectedId() !== projectId) return;
+        this.editingSceneId.set('');
+        this.load(channelId, false, projectId);
+      },
+      error: error => {
+        if (this.context.selectedChannelId() === channelId && this.selectedId() === projectId) {
+          this.error.set(error.error?.message ?? 'Could not update the scene.');
+        }
+      },
+    });
+  }
+
+  attach(): void {
+    const channelId = this.context.selectedChannelId();
+    const projectId = this.selectedId();
+    if (!channelId || !projectId || !this.attachScript.value || this.busy()) return;
+    this.perform(`${this.base(channelId)}/video-projects/${projectId}/script`,
+      { scriptId: this.attachScript.value }, () => this.load(channelId, false, projectId));
+  }
+
+  breakdown(scriptId: string): void {
+    const channelId = this.context.selectedChannelId();
+    if (!channelId || this.busy()) return;
+    this.perform(`${this.base(channelId)}/scripts/${scriptId}/scenes/breakdown`, {}, () => this.refresh());
+  }
+
+  generate(scriptId: string, sceneId: string, kind: 'image' | 'voice'): void {
+    const channelId = this.context.selectedChannelId();
+    if (!channelId || this.busy()) return;
+    this.perform(`${this.base(channelId)}/scripts/${scriptId}/scenes/${sceneId}/generate-${kind}`, {}, () => this.refresh());
+  }
+
+  private perform<T>(url: string, body: object, next: (result: T) => void): void {
+    const channelId = this.context.selectedChannelId();
+    this.error.set('');
+    this.busy.set(true);
+    this.http.post<T>(url, body, {
+      withCredentials: true,
+      headers: new HttpHeaders({ 'X-CSRF-Token': this.context.csrfToken() }),
+    }).pipe(finalize(() => this.busy.set(false))).subscribe({
+      next: (result) => { if (this.context.selectedChannelId() === channelId) next(result); },
+      error: (error) => {
+        if (this.context.selectedChannelId() === channelId) this.error.set(error.error?.message ?? 'The project action failed.');
+      },
+    });
+  }
+
+  stageLabel(stage: ProjectDetail['stage']): string {
+    return {
+      SCRIPT: 'Script needed', SCRIPT_REVIEW: 'Script review', STORYBOARD: 'Scenes needed',
+      MEDIA_REVIEW: 'Media review', RENDER: 'Media approved',
+    }[stage];
+  }
+
+  jobLabel(status: JobStatus): string {
+    return {
+      QUEUE_PENDING: 'Queued', RUNNING: 'In progress', COMPLETED: 'Completed',
+      FAILED: 'Action required', CANCELLED: 'Cancelled',
+    }[status];
+  }
+
+  renderLabel(status: string): string {
+    const labels: Record<string, string> = {
+      DRAFT: 'Draft', QUEUE_PENDING: 'Queued', RENDERING: 'Rendering video',
+      READY: 'Ready', FAILED: 'Action required', CANCELLED: 'Cancelled',
+    };
+    return labels[status] ?? status;
+  }
+
+  workflowRunning(workflow: Workflow): boolean {
+    return workflow.stages.some(stage => stage.status === 'RUNNING');
+  }
+
+  completedStages(workflow: Workflow): number {
+    return workflow.stages.filter(stage => stage.status === 'COMPLETED').length;
+  }
+
+  contentStatus(status: string): string {
+    const labels: Record<string, string> = { DRAFT: 'Draft', APPROVED: 'Approved', ACTIVE: 'Active', ARCHIVED: 'Archived' };
+    return labels[status] ?? 'Unknown';
+  }
+
+  tabLabel(): string {
+    return this.tabs.find(item => item.id === this.tab())?.label ?? 'Overview';
+  }
+
+  workflowStatus(status: Workflow['status']): string {
+    return {
+      ACTIVE: 'In progress', WAITING_APPROVAL: 'Waiting for approval',
+      WAITING_MANUAL: 'Waiting for action', WAITING_RENDER: 'Rendering video', FAILED: 'Action required', CANCELLED: 'Cancelled',
+    }[status];
+  }
+
+  workflowStage(stage: string): string {
+    const labels: Record<string, string> = {
+      SCRIPT: 'Script generation', SCRIPT_REVIEW: 'Script review',
+      STORYBOARD: 'Storyboard creation', MEDIA: 'Media generation',
+      MEDIA_REVIEW: 'Media review', RENDER: 'Preview render', PREVIEW_RENDER: 'Preview render',
+      FINAL_REVIEW: 'Preview review', FINAL_RENDER: 'Final render', FINAL_RENDERING: 'Final render',
+      PUBLISHING_UNAVAILABLE: 'Publishing unavailable', INPUT_CHANGED: 'Input changed',
+    };
+    return labels[stage] ?? stage;
+  }
+}

@@ -189,7 +189,15 @@ export class ResearchService {
     await this.ensureChannel(ownerId, channelId);
     return this.prisma.contentIdea.findMany({
       where: { ownerId, channelId },
-      include: { scores: true, keywords: true },
+      include: {
+        scores: true,
+        keywords: true,
+        videoProjects: {
+          where: { ownerId, channelId },
+          select: { id: true, title: true },
+          orderBy: { createdAt: 'desc' },
+        },
+      },
       orderBy: [{ estimatedScore: 'desc' }, { createdAt: 'desc' }],
     });
   }
@@ -208,11 +216,15 @@ export class ResearchService {
 
   async calendar(ownerId: string, channelId: string) {
     await this.ensureChannel(ownerId, channelId);
-    return this.prisma.contentCalendar.findMany({
+    const entries = await this.prisma.contentCalendar.findMany({
       where: { ownerId, channelId },
-      include: { idea: true },
+      include: { idea: true, videoProject: { select: { id: true, ownerId: true, channelId: true } } },
       orderBy: { plannedDate: 'asc' },
     });
+    return entries.map(({ videoProject, ...entry }) => ({
+      ...entry,
+      videoProjectId: videoProject?.ownerId === ownerId && videoProject.channelId === channelId ? videoProject.id : null,
+    }));
   }
 
   async createCalendar(ownerId: string, channelId: string, dto: CreateCalendarDto) {

@@ -10,6 +10,10 @@ export type HealthStatus = 'healthy' | 'unhealthy' | 'disabled';
 export interface ServiceHealth {
   status: HealthStatus;
   detail?: string;
+  capacityStatus?: 'available' | 'unknown';
+  availableBytes?: number;
+  totalBytes?: number;
+  capacityDetail?: string;
 }
 
 @Injectable()
@@ -115,15 +119,33 @@ export class HealthService {
     });
   }
 
-  private async checkMediaStorage(): Promise<ServiceHealth> {
+  async checkMediaStorage(): Promise<ServiceHealth> {
     const storageRoot =
       process.env.MEDIA_STORAGE_PATH ?? path.resolve(process.cwd(), '../storage');
     try {
       await fs.mkdir(storageRoot, { recursive: true });
-      const probe = path.join(storageRoot, '.healthcheck');
-      await fs.writeFile(probe, String(Date.now()), { flag: 'w' });
-      await fs.unlink(probe);
-      return { status: 'healthy' };
+      const directory = await fs.mkdtemp(path.join(storageRoot, '.healthcheck-'));
+      const probe = path.join(directory, 'probe');
+      try {
+        await fs.writeFile(probe, String(Date.now()), { flag: 'wx' });
+      } finally {
+        await fs.rm(probe, { force: true });
+        await fs.rmdir(directory);
+      }
+      try {
+        const stats = await fs.statfs(storageRoot, { bigint: true });
+        const available = stats.bavail * stats.bsize;
+        const total = stats.blocks * stats.bsize;
+        if (available > BigInt(Number.MAX_SAFE_INTEGER) || total > BigInt(Number.MAX_SAFE_INTEGER)) {
+          return { status: 'healthy', capacityStatus: 'unknown', capacityDetail: 'Filesystem capacity exceeds the supported range' };
+        }
+        return {
+          status: 'healthy', capacityStatus: 'available',
+          availableBytes: Number(available), totalBytes: Number(total),
+        };
+      } catch (error) {
+        return { status: 'healthy', capacityStatus: 'unknown', capacityDetail: this.errorDetail(error) };
+      }
     } catch (error) {
       return { status: 'unhealthy', detail: this.errorDetail(error) };
     }

@@ -6,5 +6,6 @@ import { SessionGuard } from '../common/auth/session.guard';
 @Module({
   controllers: [CreativeController],
   providers: [CreativeService, SessionGuard],
+  exports: [CreativeService],
 })
 export class CreativeModule {}

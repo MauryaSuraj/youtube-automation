@@ -1,8 +1,11 @@
 import { Component, effect, inject, signal } from '@angular/core';
 import { HttpClient, HttpHeaders } from '@angular/common/http';
+import { toSignal } from '@angular/core/rxjs-interop';
 import { FormBuilder, ReactiveFormsModule, Validators } from '@angular/forms';
-import { EMPTY, catchError, switchMap, timer } from 'rxjs';
+import { EMPTY, Subscription, catchError, finalize, switchMap, timer } from 'rxjs';
 import { ChannelContextService } from '../channel-context.service';
+import { ActivatedRoute, RouterLink } from '@angular/router';
+import { ProjectScopeService } from '../project-scope.service';
 
 interface Script {
   id: string;
@@ -21,21 +24,26 @@ interface RenderOutput {
 
 interface RenderProject {
   id: string;
+  scriptId: string;
   title: string;
   format: string;
   status: 'DRAFT' | 'QUEUE_PENDING' | 'RENDERING' | 'READY' | 'FAILED' | 'CANCELLED';
   errorMessage: string | null;
   outputs: RenderOutput[];
-  renderJobs: Array<{ status: string; progress: number }>;
+  renderJobs: Array<{ id: string; status: string; attempts: number; progress: number; errorMessage: string | null }>;
   qualityChecks: Array<{ passed: boolean; durationSeconds: number | null; hasVideo: boolean; hasAudio: boolean }>;
 }
 
 @Component({
   standalone: true,
-  imports: [ReactiveFormsModule],
+  imports: [ReactiveFormsModule, RouterLink],
   template: `
     <div class="page">
       <header><p>VIDEO PRODUCTION</p><h1>Render Studio</h1></header>
+      @if (selectedProject(); as selected) {
+        <p>Project: <a routerLink="/video-projects" [queryParams]="{ projectId: selected.id }">{{ selected.title }}</a></p>
+        @if (!selected.scriptId) { <p>This project has no script to render.</p> }
+      }
       @if (error()) { <p class="error">{{ error() }}</p> }
 
       @if (!context.selectedChannel()) {
@@ -69,7 +77,7 @@ interface RenderProject {
                   <strong>{{ project.title }}</strong>
                   <small>{{ project.format }} · {{ project.status }}</small>
                 </div>
-                @if (project.status === 'DRAFT' || project.status === 'FAILED') {
+                @if (project.status === 'DRAFT' || project.status === 'FAILED' || project.status === 'CANCELLED') {
                   <button type="button" (click)="enqueue(project.id)">Render</button>
                 }
               </div>
@@ -79,6 +87,17 @@ interface RenderProject {
               }
               @if ((project.status === 'QUEUE_PENDING' || project.status === 'RENDERING') && project.renderJobs[0]; as job) {
                 <p>Progress: {{ job.progress }}%</p>
+                @if (job.errorMessage) { <p class="error">{{ job.errorMessage }}</p> }
+                @if (job.status === 'QUEUE_PENDING' && job.attempts === 0) {
+                  <button type="button" [disabled]="cancelling().has(job.id)" (click)="cancelJob(project.id, job.id)">
+                    Cancel queued render
+                  </button>
+                }
+                @if ((job.status === 'RUNNING' || job.status === 'QUEUE_PENDING') && job.attempts > 0) {
+                  <button type="button" [disabled]="cancelling().has(job.id)" (click)="recoverStoppedJob(project.id, job.id)">
+                    Recover stopped render
+                  </button>
+                }
               }
 
               @if (project.status === 'READY') {
@@ -122,10 +141,15 @@ interface RenderProject {
 export class ProductionPageComponent {
   private readonly http = inject(HttpClient);
   private readonly fb = inject(FormBuilder);
+  private readonly route = inject(ActivatedRoute);
+  private readonly params = toSignal(this.route.queryParamMap, { initialValue: this.route.snapshot.queryParamMap });
+  private readonly scope = inject(ProjectScopeService);
   readonly context = inject(ChannelContextService);
   readonly scripts = signal<Script[]>([]);
   readonly projects = signal<RenderProject[]>([]);
   readonly error = signal('');
+  readonly cancelling = signal<Set<string>>(new Set());
+  readonly selectedProject = signal<{ id: string; title: string; scriptId: string | null } | null>(null);
 
   readonly form = this.fb.nonNullable.group({
     scriptId: ['', [Validators.required]],
@@ -136,34 +160,47 @@ export class ProductionPageComponent {
     effect((onCleanup) => {
       this.context.channelVersion();
       const channelId = this.context.selectedChannelId();
+      const params = this.params();
       this.scripts.set([]);
       this.projects.set([]);
+      this.selectedProject.set(null);
       this.error.set('');
       this.form.controls.scriptId.setValue('');
       if (!channelId) return;
-      const scriptsSubscription = this.http.get<Script[]>(
-        `http://localhost:3000/api/v1/channels/${channelId}/scripts`,
-        { withCredentials: true },
-      ).subscribe({
-        next: (scripts) => {
-          this.scripts.set(scripts);
-          if (scripts[0]) this.form.controls.scriptId.setValue(scripts[0].id);
+      const subscriptions = new Subscription();
+      const projectId = params.get('projectId');
+      subscriptions.add(this.scope.resolve(channelId, projectId).subscribe({
+        next: project => {
+          this.selectedProject.set(project);
+          const scriptId = projectId ? project?.scriptId ?? null : params.get('scriptId');
+          if (projectId && !scriptId) return;
+          subscriptions.add(this.http.get<Script[]>(
+            `http://localhost:3000/api/v1/channels/${channelId}/scripts`,
+            { withCredentials: true },
+          ).subscribe({
+            next: scripts => {
+              const visible = scriptId ? scripts.filter(script => script.id === scriptId) : scripts;
+              this.scripts.set(visible);
+              if (scriptId && !visible.length) this.error.set('The project script is not available in this channel.');
+              if (visible[0]) this.form.controls.scriptId.setValue(visible[0].id);
+            },
+            error: () => this.error.set('Could not load scripts.'),
+          }));
+          subscriptions.add(timer(0, 3000).pipe(
+            switchMap(() => this.http.get<RenderProject[]>(
+              `http://localhost:3000/api/v1/channels/${channelId}/render-projects`,
+              { withCredentials: true },
+            ).pipe(catchError(() => {
+              this.error.set('Could not load render projects. Retrying.');
+              return EMPTY;
+            }))),
+          ).subscribe(projects => {
+            this.projects.set(scriptId ? projects.filter(render => render.scriptId === scriptId) : projects);
+          }));
         },
-        error: () => this.error.set('Could not load scripts.'),
-      });
-      const projectsSubscription = timer(0, 3000).pipe(
-        switchMap(() => this.http.get<RenderProject[]>(
-          `http://localhost:3000/api/v1/channels/${channelId}/render-projects`,
-          { withCredentials: true },
-        ).pipe(catchError(() => {
-          this.error.set('Could not load render projects. Retrying.');
-          return EMPTY;
-        }))),
-      ).subscribe((projects) => this.projects.set(projects));
-      onCleanup(() => {
-        scriptsSubscription.unsubscribe();
-        projectsSubscription.unsubscribe();
-      });
+        error: () => this.error.set('The video project is not available in this channel.'),
+      }));
+      onCleanup(() => subscriptions.unsubscribe());
     });
   }
 
@@ -195,6 +232,54 @@ export class ProductionPageComponent {
       error: (error) => {
         if (this.context.selectedChannelId() === channelId) {
           this.error.set(error.error?.message ?? 'Could not queue render.');
+        }
+      },
+    });
+  }
+
+  cancelJob(projectId: string, jobId: string): void {
+    const channelId = this.context.selectedChannelId();
+    if (!channelId || this.cancelling().has(jobId)) return;
+    this.error.set('');
+    this.cancelling.update((jobs) => new Set(jobs).add(jobId));
+    this.http.post(
+      `http://localhost:3000/api/v1/channels/${channelId}/render-projects/${projectId}/jobs/${jobId}/cancel`,
+      {},
+      { withCredentials: true, headers: this.headers() },
+    ).pipe(finalize(() => this.cancelling.update((jobs) => {
+      const next = new Set(jobs);
+      next.delete(jobId);
+      return next;
+    }))).subscribe({
+      error: (error) => {
+        if (this.context.selectedChannelId() === channelId) {
+          this.error.set(error.error?.message ?? 'Could not cancel the queued render.');
+        }
+      },
+    });
+  }
+
+  recoverStoppedJob(projectId: string, jobId: string): void {
+    const channelId = this.context.selectedChannelId();
+    if (!channelId || this.cancelling().has(jobId)) return;
+    if (!window.confirm(
+      'Only continue after independently verifying that the worker and all render subprocesses for this job have stopped. ' +
+      'This marks the job failed; it does not stop any process. Continue?',
+    )) return;
+    this.error.set('');
+    this.cancelling.update((jobs) => new Set(jobs).add(jobId));
+    this.http.post(
+      `http://localhost:3000/api/v1/channels/${channelId}/render-projects/${projectId}/jobs/${jobId}/recover-stopped`,
+      { confirmedStopped: true },
+      { withCredentials: true, headers: this.headers() },
+    ).pipe(finalize(() => this.cancelling.update((jobs) => {
+      const next = new Set(jobs);
+      next.delete(jobId);
+      return next;
+    }))).subscribe({
+      error: (error) => {
+        if (this.context.selectedChannelId() === channelId) {
+          this.error.set(error.error?.message ?? 'Could not recover the stopped render.');
         }
       },
     });

@@ -1,10 +1,10 @@
-import { Injectable, ServiceUnavailableException } from '@nestjs/common';
+import { ConflictException, Injectable, ServiceUnavailableException } from '@nestjs/common';
 import {
   TextGenerationProvider,
   TextGenerationRequest,
   TextGenerationResult,
 } from './text-generation-provider.interface';
-import { GpuSchedulerService } from '../redis/gpu-scheduler.service';
+import { GpuExecutionFinishedError, GpuSchedulerService } from '../redis/gpu-scheduler.service';
 
 interface OllamaTagsResponse {
   models?: Array<{ name?: string }>;
@@ -55,6 +55,27 @@ export class OllamaTextProvider implements TextGenerationProvider {
     return (data.models ?? [])
       .map((model) => model.name)
       .filter((name): name is string => Boolean(name));
+  }
+
+  async verifyNoLoadedModels(): Promise<void> {
+    let response: Response;
+    let data: unknown;
+    try {
+      response = await fetch(`${this.baseUrl}/api/ps`, { signal: AbortSignal.timeout(10_000) });
+      if (!response.ok) throw new Error(`Ollama returned ${response.status}`);
+      data = await response.json();
+    } catch (error) {
+      throw new ServiceUnavailableException(
+        `Cannot check Ollama; reservation retained: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    if (!data || typeof data !== 'object' || Array.isArray(data) ||
+        !Array.isArray((data as { models?: unknown }).models)) {
+      throw new ConflictException('Ollama model state is invalid; reservation retained');
+    }
+    if ((data as { models: unknown[] }).models.length) {
+      throw new ConflictException('Ollama has loaded models; verify all work stopped before recovery');
+    }
   }
 
   async generate(request: TextGenerationRequest): Promise<TextGenerationResult> {
@@ -113,6 +134,9 @@ export class OllamaTextProvider implements TextGenerationProvider {
 
       if (!response.ok) {
         const detail = await response.text();
+        if ([400, 404, 422].includes(response.status)) {
+          throw new GpuExecutionFinishedError(`Ollama rejected generation (${response.status}): ${detail}`);
+        }
         throw new ServiceUnavailableException(
           `Ollama generation failed (${response.status}): ${detail}`,
         );
@@ -126,6 +150,6 @@ export class OllamaTextProvider implements TextGenerationProvider {
         completionTokens: data.eval_count ?? 0,
         durationMs: Date.now() - startedAt,
       };
-    });
+    }, 'ollama');
   }
 }
