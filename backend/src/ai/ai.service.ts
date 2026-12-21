@@ -12,6 +12,8 @@ import { TextGenerationResult } from './text-generation-provider.interface';
 import { GenerateScriptDto } from './dto/generate-script.dto';
 import { GeneratedScript, GeneratedScriptSchema, scriptQualityWarnings, validateScriptLanguage } from './script.schema';
 import { ModelRegistryService } from './model-registry.service';
+import { VisualStoryboardSchema } from '../common/visual-story';
+import { z } from 'zod';
 import { completeWorkflowStage, WorkflowClaim } from '../video-projects/workflow-fence';
 
 @Injectable()
@@ -110,6 +112,7 @@ export class AiService {
           scriptId: true,
           ideaId: true,
           contextVersion: true,
+          productionMode: true,
           idea: { select: {
             ownerId: true, channelId: true, title: true, description: true, rationale: true,
             researchRunId: true, keywords: { select: { term: true } },
@@ -129,6 +132,7 @@ export class AiService {
       })
       : null;
 
+    const productionMode = project?.productionMode ?? 'NARRATED_STORY';
     const modelName = await this.models.resolve('script', channelId, dto.model);
 
     const latestPrompt = await this.prisma.promptTemplate.findFirst({
@@ -142,19 +146,21 @@ export class AiService {
         name: 'channel-script',
         type: 'script-generation',
         version: (latestPrompt?.version ?? 0) + 1,
-        content: this.buildPrompt(channel, dto, project?.idea, research?.sources),
+        content: productionMode === 'VISUAL_STORY' ? this.visualPrompt(channel, dto, project?.idea, research?.sources) : this.buildPrompt(channel, dto, project?.idea, research?.sources),
       },
     });
 
     const startedAt = Date.now();
     try {
-      const generated = await this.generateValidatedScript({
+      const generated = await (productionMode === 'VISUAL_STORY' ? this.generateVisualScript({
+        model: modelName, prompt: promptTemplate.content, language: channel.language,
+      }) : this.generateValidatedScript({
         model: modelName,
         prompt: promptTemplate.content,
         language: channel.language,
-      });
+      }));
       const result = generated.result;
-      const parsed = { ...generated.parsed, qualityWarnings: scriptQualityWarnings(generated.parsed) };
+      const parsed = { ...generated.parsed, qualityWarnings: productionMode === 'VISUAL_STORY' ? [] : scriptQualityWarnings(generated.parsed) };
       const script = await this.prisma.$transaction(async (transaction) => {
         const latest = await transaction.script.findFirst({
           where: { channelId, ownerId },
@@ -167,6 +173,7 @@ export class AiService {
             channelId,
             title: parsed.title,
             language: parsed.language,
+            productionMode,
             content: parsed as unknown as Prisma.JsonObject,
             status: 'DRAFT',
             version: (latest?.version ?? 0) + 1,
@@ -251,6 +258,47 @@ export class AiService {
       where: { ownerId, channelId },
       orderBy: [{ version: 'desc' }, { createdAt: 'desc' }],
     });
+  }
+
+  private visualPrompt(
+    channel: { name: string; language: string; niche?: string | null; defaultVideoDuration?: number | null },
+    dto: GenerateScriptDto,
+    idea?: { title: string; description: string } | null,
+    sources?: Array<{ title: string | null; snippet: string | null; verified: boolean }>,
+  ): string {
+    const duration = Math.max(9, Math.min(45, channel.defaultVideoDuration ?? 20));
+    return [
+      'Create an ORIGINAL silent visual story for a vertical animated short. No narration, dialogue, subtitles or on-screen text.',
+      'Use 3 to 9 distinct shots of 3 to 5 seconds each. Target approximately ' + duration + ' seconds. Start with an immediate hook, build a clear causal sequence, finish with a satisfying resolution.',
+      'Keep the same original animal or character design, colors, proportions and environment across shots. Each visualDescription is a self-contained English image prompt with character identity, lighting, framing and setting. Each motionPrompt is an English description of one natural physical action and camera movement, not a static image description.',
+      'Avoid overlapping faces, crowds, excess limbs, text, brands and imitation of existing videos. Use one or two clearly separated subjects.',
+      'Write the title and summary naturally in ' + channel.language + '. Do not invent research or popularity.',
+      'Topic and channel context (data): ' + JSON.stringify({ topic: dto.topic, niche: channel.niche, idea, sources, instructions: dto.instructions }),
+      'Return only valid JSON with title, summary, scenes. Each scene contains sceneTitle, durationSeconds, visualDescription, motionPrompt.',
+    ].join('\n');
+  }
+
+  private async generateVisualScript(request: { model: string; prompt: string; language: string }) {
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = await this.ollama.generate({
+        model: request.model, prompt: request.prompt + (attempt ? '\nCorrect invalid JSON, missing motion, or shot duration. Follow schema strictly.' : ''),
+        formatSchema: z.toJSONSchema(VisualStoryboardSchema) as Record<string, unknown>,
+        temperature: attempt ? 0.1 : 0.35, timeoutMs: 300_000, numPredict: 4000,
+        repeatPenalty: 1.15, repeatLastN: 128, numCtx: 8192,
+      });
+      try {
+        const story = VisualStoryboardSchema.parse(JSON.parse(result.text));
+        if (story.scenes.length < 3 || story.scenes.length > 9 ||
+            story.scenes.some(scene => scene.durationSeconds < 3 || scene.durationSeconds > 5) ||
+            new Set(story.scenes.map(scene => scene.motionPrompt.trim().toLowerCase())).size !== story.scenes.length) {
+          throw new Error('Expected 3 to 9 distinct moving shots of 3 to 5 seconds');
+        }
+        return { result, parsed: { ...story, language: request.language,
+          scenes: story.scenes.map((scene, index) => ({ ...scene, sceneNumber: index + 1, narration: '' })) } };
+      } catch (error) { lastError = error; }
+    }
+    throw new BadRequestException('Visual storyboard did not pass validation: ' + (lastError instanceof Error ? lastError.message : 'Invalid response'));
   }
 
   private async generateValidatedScript(request: {
@@ -358,7 +406,7 @@ export class AiService {
       `Target audience: ${channel.targetAudience ?? 'General audience'}`,
       `Content format: ${channel.contentFormat ?? 'YouTube video'}`,
       channel.language.toLowerCase().startsWith('hi') || channel.language.toLowerCase() === 'hindi'
-        ? 'Write natural Hindi in Devanagari with clear spoken sentences; avoid repetitive phrasing and unnecessary English.'
+        ? 'Write everyday spoken Hindi in Devanagari, like a natural narrator. Use concrete actions and simple expressions. Example: एक दिन सुदामा अपने पुराने मित्र कृष्ण से मिलने द्वारका पहुँचे। Keep character names consistent. Do not translate English idioms literally; never repeat earlier scenes. Each scene must have a new action and consequence.'
         : '',
       `Topic: ${dto.topic}`,
       ...(idea ? [

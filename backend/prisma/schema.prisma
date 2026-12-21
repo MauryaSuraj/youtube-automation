@@ -403,6 +403,7 @@ model VideoProject {
   calendar   ContentCalendar? @relation(fields: [calendarId], references: [id], onDelete: SetNull)
   scriptId   String?          @unique @map("script_id") @db.Uuid
   script     Script?          @relation(fields: [scriptId], references: [id], onDelete: SetNull)
+  productionMode ProductionMode @default(NARRATED_STORY) @map("production_mode")
   contextVersion Int          @default(0) @map("context_version")
   workflows  ProductionWorkflow[]
   createdAt  DateTime         @default(now()) @map("created_at")

@@ -225,10 +225,32 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
       }
       throw new ConflictException('Project script is unavailable in this channel');
     }
-    const approval = await transaction.approval.findFirst({
+    let approval = await transaction.approval.findFirst({
       where: { ownerId, entityId: script.id, entityType: 'SCRIPT', version: script.version, status: 'APPROVED' },
       select: { id: true },
     });
+    if (!approval && workflow.mode === 'AUTOMATIC' && workflow.currentStage === 'SCRIPT_REVIEW' && script.status === 'DRAFT') {
+      const generatedStage = await transaction.productionWorkflowStage.findUnique({
+        where: { workflowId_name: { workflowId, name: 'SCRIPT' } },
+      });
+      const generated = storyboardInput.safeParse(generatedStage?.output);
+      const content = script.content as { qualityWarnings?: unknown[] };
+      if (generated.success && generated.data.scriptId === script.id && generated.data.scriptVersion === script.version &&
+          !content?.qualityWarnings?.length) {
+        const changed = await transaction.approval.updateMany({
+          where: { ownerId, entityId: script.id, entityType: 'SCRIPT', version: script.version, status: 'PENDING' },
+          data: { status: 'APPROVED', comments: 'Automatic technical validation; human review skipped', reviewedAt: new Date() },
+        });
+        if (changed.count) {
+          await transaction.script.update({ where: { id: script.id }, data: { status: 'APPROVED' } });
+          script.status = 'APPROVED';
+          approval = await transaction.approval.findFirst({
+            where: { ownerId, entityId: script.id, entityType: 'SCRIPT', version: script.version, status: 'APPROVED' },
+            select: { id: true },
+          });
+        }
+      }
+    }
     if (script.status !== 'APPROVED' || !approval) {
       if (['PREVIEW_RENDER', 'FINAL_RENDERING'].includes(workflow.currentStage)) {
         return this.handleInvalidRenderInput(transaction, workflowId, ownerId, channelId, workflow.currentStage === 'FINAL_RENDERING');
@@ -296,7 +318,7 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
             data: { status: 'FAILED', message: 'Render did not pass its quality checks; inspect Render Studio.' },
           });
         }
-        if (workflow.currentStage === 'FINAL_REVIEW' && startStage) {
+        if (!final && (workflow.currentStage === 'FINAL_REVIEW' && startStage || workflow.mode === 'AUTOMATIC')) {
           const assets = await transaction.mediaAsset.findMany({
             where: { ownerId, channelId, scriptId: script.id, status: 'READY', kind: { in: requiredMediaKinds(script.productionMode) } },
             select: { id: true, sceneId: true, kind: true, relativePath: true, metadata: true },
@@ -334,8 +356,22 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
         }
         const assets = await transaction.mediaAsset.findMany({
           where: { ownerId, channelId, scriptId: script.id, status: 'READY', kind: { in: requiredMediaKinds(script.productionMode) } },
-          select: { sceneId: true, kind: true, relativePath: true, metadata: true },
+          select: { id: true, sceneId: true, kind: true, relativePath: true, metadata: true },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
         });
+        if (workflow.mode === 'AUTOMATIC') {
+          for (const scene of current) for (const kind of requiredMediaKinds(script.productionMode)) {
+            const asset = assets.find(item => item.sceneId === scene.id && item.kind === kind && item.relativePath &&
+              isCurrentAsset(item.metadata, script.version, scene.revision));
+            if (!asset || isApprovedAsset(asset.metadata, script.version, scene.revision)) continue;
+            const metadata = asset.metadata as Prisma.JsonObject;
+            if (metadata.review && typeof metadata.review === 'object' && !Array.isArray(metadata.review) &&
+                metadata.review.status && metadata.review.status !== 'PENDING') continue;
+            const approved = { ...metadata, review: { status: 'APPROVED', method: 'automatic-technical-validation', reviewedAt: new Date().toISOString() } };
+            await transaction.mediaAsset.update({ where: { id: asset.id }, data: { metadata: approved } });
+            asset.metadata = approved;
+          }
+        }
         const allApproved = current.every(scene => requiredMediaKinds(script.productionMode).every(kind =>
           assets.some(asset => asset.sceneId === scene.id && asset.kind === kind && Boolean(asset.relativePath) &&
             isApprovedAsset(asset.metadata, script.version, scene.revision)),
@@ -343,7 +379,16 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
         if (!allApproved) {
           let message = 'Review and approve the current ' + mediaRequirement(script.productionMode) + ' for every scene.';
           if (script.productionMode === 'VISUAL_STORY') {
-            message = 'Import one original or authorized MP4 clip per scene and approve it in Media Library. No voice or image job is required.';
+            const jobs = await transaction.mediaJob.findMany({
+              where: { ownerId, channelId, scriptId: script.id, jobType: 'scene-video' },
+              orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+            });
+            const latest = jobs.filter((job, index) => jobs.findIndex(other => other.sceneId === job.sceneId) === index);
+            message = latest.some(job => ['QUEUE_PENDING', 'RUNNING'].includes(job.status))
+              ? 'Local video clips are generating. Wait for the jobs to finish.'
+              : latest.some(job => ['FAILED','CANCELLED'].includes(job.status))
+                ? 'Video generation failed or was cancelled. Retry a scene or import an MP4.'
+                : 'Review generated clips or import one original or authorized MP4 per scene.';
           } else {
             const jobs = await transaction.mediaJob.findMany({
               where: { ownerId, channelId, scriptId: script.id, sceneId: { in: current.map(scene => scene.id) } },
@@ -558,7 +603,7 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
     if (!initial || initial.version !== input.scriptVersion || initial.status !== 'APPROVED') {
       throw new ConflictException('Approved script changed before media preparation');
     }
-    for (let index = 0; initial.productionMode !== 'VISUAL_STORY' && index < input.scenes.length; index++) {
+    for (let index = 0; index < input.scenes.length; index++) {
       const scene = input.scenes[index];
       await this.prisma.$transaction(transaction => lockWorkflowClaim(transaction, claim, 'MEDIA'));
       const current = await this.prisma.scriptScene.findFirst({
@@ -571,11 +616,18 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
         where: { ownerId, channelId, scriptId: input.scriptId, sceneId: scene.id, status: 'READY' },
         select: { kind: true, metadata: true, relativePath: true },
       });
-      const hasCurrent = (kind: 'SCENE_IMAGE' | 'VOICE_AUDIO') => assets.some(
+      const hasCurrent = (kind: 'SCENE_IMAGE' | 'VOICE_AUDIO' | 'SCENE_VIDEO') => assets.some(
         asset => asset.kind === kind && Boolean(asset.relativePath) &&
           isCurrentAsset(asset.metadata, input.scriptVersion, scene.revision),
       );
       const mediaClaim = { ...claim, scriptVersion: input.scriptVersion, sceneRevision: scene.revision };
+      if (initial.productionMode === 'VISUAL_STORY') {
+        if (!hasCurrent('SCENE_VIDEO') && this.media.videoConfigured()) {
+          const job = await this.media.requestSceneVideo(ownerId, channelId, input.scriptId, scene.id, mediaClaim);
+          jobs.push(job.id);
+        }
+        continue;
+      }
       if (!hasCurrent('VOICE_AUDIO')) {
         const job = await this.media.requestSceneVoice(ownerId, channelId, input.scriptId, scene.id, mediaClaim);
         jobs.push(job.id);
@@ -607,7 +659,7 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
       await completeWorkflowStage(transaction, claim, 'MEDIA', { jobIds: jobs }, {
         status: 'WAITING_APPROVAL', stage: 'MEDIA_REVIEW',
         message: script.productionMode === 'VISUAL_STORY'
-          ? 'Import and approve one MP4 clip per scene. No voice or image job is required.'
+          ? 'Local video requests submitted where configured. Review or import scene clips.'
           : 'Media requests submitted. Review and approve the results when ready.',
       });
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });

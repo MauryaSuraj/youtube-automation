@@ -72,12 +72,12 @@ interface Asset {
                     Cancel queued job
                   </button>
                 }
-                @if (job.status === 'RUNNING' && job.queueName === 'image-generation') {
+                @if (job.status === 'RUNNING' && (job.queueName === 'image-generation' || job.queueName === 'video-generation')) {
                   @if (job.cancelRequestedAt) {
                     <p>Cancellation requested; waiting for ComfyUI to stop this job.</p>
                   } @else {
                     <button type="button" [disabled]="cancelling().has(job.id)" (click)="cancelJob(job)">
-                      Request image cancellation
+                      Request generation cancellation
                     </button>
                   }
                 }

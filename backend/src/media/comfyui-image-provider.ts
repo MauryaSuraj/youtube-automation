@@ -7,6 +7,9 @@ import {
   ImageGenerationRequest,
   ImageGenerationResult,
 } from './providers';
+import { prepareVideoWorkflow, VideoWorkflowRequest } from './video-workflow';
+import { MAX_SCENE_VIDEO_BYTES, validateSceneVideo } from './scene-video';
+import { createHash } from 'node:crypto';
 import { GpuExecutionFinishedError, GpuSchedulerService } from '../redis/gpu-scheduler.service';
 
 export interface ComfyUiConfigurationCheck {
@@ -233,7 +236,91 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
       );
     }
 
-    const { submitted, output } = await this.gpu.runExclusive(async (reservation) => {
+    const { submitted, output } = await this.submitWorkflow(workflow, isCancellationRequested);
+    const storageRoot =
+      process.env.MEDIA_STORAGE_PATH ?? path.resolve(process.cwd(), '../storage');
+    const relativePath = `channels/shared/images/${randomUUID()}.png`;
+    const destination = path.resolve(storageRoot, relativePath);
+    await fs.mkdir(path.dirname(destination), { recursive: true });
+    await fs.writeFile(destination, output.bytes);
+
+    return {
+      providerName: this.name,
+      providerModel: String(settings.checkpoint),
+      relativePath,
+      mimeType: 'image/png',
+      metadata: {
+        promptId: submitted.prompt_id,
+        ...settings,
+        referenceConditioning: false,
+      },
+    };
+  }
+
+  videoConfigured(): boolean {
+    return process.env.COMFYUI_ENABLED === 'true' && Boolean(process.env.COMFYUI_VIDEO_WORKFLOW_PATH);
+  }
+
+  async videoConfigurationCheck() {
+    if (!this.videoConfigured()) return { state: 'blocked', detail: 'Configure an API-format local video workflow in COMFYUI_VIDEO_WORKFLOW_PATH' };
+    try {
+      const raw = JSON.parse(await fs.readFile(process.env.COMFYUI_VIDEO_WORKFLOW_PATH!, 'utf8'));
+      const prepared = prepareVideoWorkflow(raw, { prompt: 'Configuration check', durationSeconds: 3, imageFilename: 'reference.png' });
+      const check = await fetch(this.baseUrl + '/object_info', { signal: AbortSignal.timeout(5000) });
+      if (!check.ok) throw new Error('ComfyUI unavailable');
+      const nodes = await check.json() as Record<string, unknown>;
+      const missing = prepared.nodeTypes.filter(name => !nodes[name]);
+      if (missing.length) throw new Error('Missing nodes: ' + missing.join(', '));
+      return { state: 'checks_passed', detail: 'Workflow structure and node types checked; model execution not verified', ...prepared.settings };
+    } catch (error) { return { state: 'blocked', detail: error instanceof Error ? error.message : String(error) }; }
+  }
+
+  async generateVideo(request: VideoWorkflowRequest & { initialImagePrompt: string }, cancelled: () => Promise<boolean>) {
+    if (!this.videoConfigured()) throw new ServiceUnavailableException('Local video workflow is not configured; import a clip instead');
+    const rawText = await fs.readFile(process.env.COMFYUI_VIDEO_WORKFLOW_PATH!, 'utf8');
+    const raw = JSON.parse(rawText);
+    const check = prepareVideoWorkflow(raw, { ...request, imageFilename: 'reference.png' });
+    const storageRoot = process.env.MEDIA_STORAGE_PATH ?? path.resolve(process.cwd(), '../storage');
+    let initialImagePath: string | undefined;
+    let imageFilename: string | undefined;
+    if (check.settings.referenceConditioning) {
+      const image = await this.generate({ prompt: request.initialImagePrompt, negativePrompt: request.negativePrompt,
+        width: check.settings.width, height: check.settings.height, seed: request.seed }, cancelled);
+      initialImagePath = path.join(storageRoot, image.relativePath);
+    }
+    try {
+      if (initialImagePath) {
+        const form = new FormData();
+        form.append('image', new Blob([new Uint8Array(await fs.readFile(initialImagePath))], { type: 'image/png' }), randomUUID() + '.png');
+        form.append('type', 'input');
+        const upload = await fetch(this.baseUrl + '/upload/image', { method: 'POST', body: form, signal: AbortSignal.timeout(30_000) });
+        if (!upload.ok) throw new ServiceUnavailableException('ComfyUI reference image upload failed');
+        const result = await upload.json() as { name?: string; subfolder?: string };
+        if (!result.name || /[\\/]/.test(result.name) || result.subfolder) throw new Error('Invalid ComfyUI reference image response');
+        imageFilename = result.name;
+      }
+      const prepared = prepareVideoWorkflow(raw, { ...request, imageFilename });
+      const { submitted, output } = await this.submitWorkflow(prepared.graph, cancelled, true);
+      const relativePath = 'generated/videos/' + randomUUID() + '.mp4';
+      const destination = path.join(storageRoot, relativePath);
+      await fs.mkdir(path.dirname(destination), { recursive: true });
+      await fs.writeFile(destination, output.bytes, { flag: 'wx' });
+      try {
+        const info = await validateSceneVideo(destination, request.durationSeconds);
+        return { relativePath, metadata: { ...prepared.settings, ...info, promptId: submitted.prompt_id!,
+          workflowHash: createHash('sha256').update(rawText).digest('hex'),
+          sha256: createHash('sha256').update(output.bytes).digest('hex') } };
+      } catch (error) {
+        await fs.rm(destination, { force: true });
+        throw error;
+      }
+    } finally {
+      if (initialImagePath) await fs.rm(initialImagePath, { force: true });
+    }
+  }
+
+  private async submitWorkflow(workflow: Record<string, unknown>, isCancellationRequested: () => Promise<boolean>, video = false) {
+    return this.gpu.runExclusive(async (reservation) => {
       if (await isCancellationRequested()) throw new ImageGenerationCancelled();
       const requestedPromptId = randomUUID();
       await reservation.recordProviderJob(requestedPromptId);
@@ -261,27 +348,9 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
         await reservation.recordProviderJob(submitted.prompt_id);
       }
 
-      const output = await this.waitForOutput(submitted.prompt_id, isCancellationRequested);
+      const output = await this.waitForOutput(submitted.prompt_id, isCancellationRequested, video);
       return { submitted, output };
     }, 'comfyui', this.baseUrl);
-    const storageRoot =
-      process.env.MEDIA_STORAGE_PATH ?? path.resolve(process.cwd(), '../storage');
-    const relativePath = `channels/shared/images/${randomUUID()}.png`;
-    const destination = path.resolve(storageRoot, relativePath);
-    await fs.mkdir(path.dirname(destination), { recursive: true });
-    await fs.writeFile(destination, output.bytes);
-
-    return {
-      providerName: this.name,
-      providerModel: String(settings.checkpoint),
-      relativePath,
-      mimeType: 'image/png',
-      metadata: {
-        promptId: submitted.prompt_id,
-        ...settings,
-        referenceConditioning: false,
-      },
-    };
   }
 
   private prepareWorkflow(raw: unknown, request: ImageGenerationRequest): {
@@ -339,9 +408,10 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
   private async waitForOutput(
     promptId: string,
     isCancellationRequested: () => Promise<boolean> = async () => false,
+    video = false,
   ): Promise<{ bytes: Buffer }> {
     let cancellationAccepted = false;
-    for (let attempt = 0; attempt < 120; attempt += 1) {
+    for (let attempt = 0; attempt < (video ? 600 : 120); attempt += 1) {
       if (cancellationAccepted) {
         if (!(await this.isPromptQueued(promptId))) throw new ImageGenerationCancelled();
       } else if (await isCancellationRequested()) {
@@ -372,7 +442,7 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
       }
       if (response.ok) {
         const history = await response.json() as Record<string, {
-          outputs?: Record<string, { images?: Array<{ filename: string; subfolder?: string; type?: string }> }>;
+          outputs?: Record<string, Record<string, Array<{ filename: string; subfolder?: string; type?: string }>>>;
           status?: { status_str?: string; completed?: boolean; messages?: unknown };
         }>;
         const promptHistory = history[promptId];
@@ -382,8 +452,8 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
           throw new ServiceUnavailableException(`${message}; prompt is still queued`);
         }
         const image = Object.values(promptHistory?.outputs ?? {})
-          .flatMap((output) => output.images ?? [])
-          .find((item) => item.filename);
+          .flatMap((output) => video ? [...(output.videos ?? []), ...(output.gifs ?? []), ...(output.images ?? [])] : output.images ?? [])
+          .find((item) => item.filename && (!video || item.filename.toLowerCase().endsWith('.mp4')));
         if (image && promptHistory?.status?.status_str === 'success' &&
             promptHistory.status.completed === true && !(await this.isPromptQueued(promptId))) {
           const params = new URLSearchParams({
@@ -399,12 +469,31 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
               `ComfyUI image download failed (${download.status})`,
             );
           }
-          return { bytes: Buffer.from(await download.arrayBuffer()) };
+          if (!video) return { bytes: Buffer.from(await download.arrayBuffer()) };
+          const reader = download.body?.getReader();
+          if (!reader) throw new GpuExecutionFinishedError('Video output has no body');
+          const chunks: Buffer[] = [];
+          let size = 0;
+          while (true) {
+            const chunk = await reader.read();
+            if (chunk.done) break;
+            size += chunk.value.byteLength;
+            if (size > MAX_SCENE_VIDEO_BYTES) {
+              await reader.cancel();
+              throw new GpuExecutionFinishedError('Generated clip exceeds 50 MB');
+            }
+            chunks.push(Buffer.from(chunk.value));
+          }
+          return { bytes: Buffer.concat(chunks) };
+        }
+        if (video && promptHistory?.status?.status_str === 'success' && promptHistory.status.completed &&
+            !image && !(await this.isPromptQueued(promptId))) {
+          throw new GpuExecutionFinishedError('Local video workflow completed without an MP4 output');
         }
       }
       await new Promise((resolve) => setTimeout(resolve, 3000));
     }
-    throw new ServiceUnavailableException('ComfyUI image generation timed out');
+    throw new ServiceUnavailableException('ComfyUI generation timed out; verify provider state');
   }
 
   private async isPromptQueued(promptId: string): Promise<boolean> {

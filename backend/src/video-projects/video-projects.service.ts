@@ -50,12 +50,14 @@ export class VideoProjectsService {
           const idea = await transaction.contentIdea.findFirst({ where: { id: ideaId, ownerId, channelId }, select: { id: true } });
           if (!idea) throw new NotFoundException('Content idea not found');
         }
+        let productionMode = dto.productionMode ?? 'NARRATED_STORY';
         if (dto.scriptId) {
-          const script = await transaction.script.findFirst({ where: { id: dto.scriptId, ownerId, channelId }, select: { id: true } });
+          const script = await transaction.script.findFirst({ where: { id: dto.scriptId, ownerId, channelId }, select: { id: true, productionMode: true } });
           if (!script) throw new NotFoundException('Script not found');
+          productionMode = script.productionMode;
         }
         return transaction.videoProject.create({
-          data: { ownerId, channelId, title, ideaId, calendarId: dto.calendarId, scriptId: dto.scriptId },
+          data: { ownerId, channelId, title, ideaId, calendarId: dto.calendarId, scriptId: dto.scriptId, productionMode },
         });
       });
     } catch (error) {
@@ -98,7 +100,7 @@ export class VideoProjectsService {
       await transaction.approval.create({ data: {
         ownerId, entityId: script.id, entityType: 'SCRIPT', status: 'PENDING', version: 1,
       } });
-      await transaction.videoProject.update({ where: { id: projectId }, data: { scriptId: script.id } });
+      await transaction.videoProject.update({ where: { id: projectId }, data: { scriptId: script.id, productionMode: 'VISUAL_STORY' } });
       return script;
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   }
@@ -110,11 +112,11 @@ export class VideoProjectsService {
         if (!project) throw new NotFoundException('Video project not found');
         if (project.scriptId === scriptId) return project;
         if (project.scriptId) throw new ConflictException('This project already has a script');
-        const script = await transaction.script.findFirst({ where: { id: scriptId, ownerId, channelId }, select: { id: true } });
+        const script = await transaction.script.findFirst({ where: { id: scriptId, ownerId, channelId }, select: { id: true, productionMode: true } });
         if (!script) throw new NotFoundException('Script not found');
         const updated = await transaction.videoProject.updateMany({
           where: { id: projectId, ownerId, channelId, scriptId: null },
-          data: { scriptId },
+          data: { scriptId, productionMode: script.productionMode },
         });
         if (!updated.count) {
           const current = await transaction.videoProject.findFirst({ where: { id: projectId, ownerId, channelId } });

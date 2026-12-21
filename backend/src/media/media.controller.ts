@@ -51,6 +51,7 @@ export class MediaController {
     return {
       image,
       imageConfiguration: await this.comfyui.configurationCheck(image),
+      videoConfiguration: await this.comfyui.videoConfigurationCheck(),
       voice,
       storage,
     };
@@ -72,6 +73,13 @@ export class MediaController {
       await this.comfyui.verifyEmptyQueue();
       await this.ollama.verifyNoLoadedModels();
     });
+  }
+
+  @Post('channels/:channelId/scripts/:scriptId/scenes/:sceneId/generate-video')
+  generateVideo(@CurrentUser() user: AuthenticatedUser,
+    @Param('channelId', ParseUUIDPipe) channelId: string, @Param('scriptId', ParseUUIDPipe) scriptId: string,
+    @Param('sceneId', ParseUUIDPipe) sceneId: string) {
+    return this.media.requestSceneVideo(user.id, channelId, scriptId, sceneId);
   }
 
   @Post('channels/:channelId/scripts/:scriptId/scenes/:sceneId/import-video')

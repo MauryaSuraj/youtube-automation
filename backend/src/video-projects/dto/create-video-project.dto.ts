@@ -1,6 +1,10 @@
-import { IsObject, IsOptional, IsString, IsUUID, MaxLength, MinLength, ValidateIf } from 'class-validator';
+import { IsIn, IsObject, IsOptional, IsString, IsUUID, MaxLength, MinLength, ValidateIf } from 'class-validator';
 
 export class CreateVideoProjectDto {
+  @IsOptional()
+  @IsIn(['NARRATED_STORY', 'VISUAL_STORY'])
+  productionMode?: 'NARRATED_STORY' | 'VISUAL_STORY';
+
   @IsString()
   @MinLength(1)
   @MaxLength(200)

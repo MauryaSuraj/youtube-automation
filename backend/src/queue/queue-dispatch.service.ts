@@ -31,7 +31,7 @@ export class QueueDispatchService implements OnModuleInit, OnModuleDestroy {
     });
     this.connection.on('error', (error) => this.logger.error(`Dispatch Redis connection: ${error.message}`));
     this.queues = new Map(
-      ['image-generation', 'voice-generation', 'video-render'].map((name) => {
+      ['image-generation', 'voice-generation', 'video-generation', 'video-render'].map((name) => {
         const queue = new Queue(name, { connection: this.connection });
         queue.on('error', (error) => this.logger.error(`Dispatch queue ${name}: ${error.message}`));
         return [name, queue];

@@ -29,6 +29,7 @@ interface Project {
   ideaId: string | null;
   calendarId: string | null;
   scriptId: string | null;
+  productionMode?: 'NARRATED_STORY' | 'VISUAL_STORY';
   idea: Idea | null;
   script: Script | null;
 }
@@ -59,6 +60,9 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
       } @else {
         <form [formGroup]="form" (ngSubmit)="create()">
           <label>Project title<input formControlName="title" maxlength="200"></label>
+          <label>Production style<select formControlName="productionMode">
+            <option value="VISUAL_STORY">Visual short (no narration)</option><option value="NARRATED_STORY">Narrated animation</option>
+          </select></label>
           <label>Idea (optional)<select formControlName="ideaId">
             <option value="">No idea selected</option>
             @for (idea of ideas(); track idea.id) { <option [value]="idea.id">{{ idea.title }}</option> }
@@ -117,7 +121,7 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
               @if (project.calendar) { <p>Planned: {{ project.calendar.plannedDate.slice(0, 10) }} ({{ project.calendar.timezone }})</p> }
               @if (project.blocker) { <p class="notice">{{ project.blocker }}</p> }
               <h3>Production workflow</h3>
-              <p class="notice">Narrated stories use AI-generated scripts, images and voice. Visual stories use imported clips and need no narration. Both require approval before rendering; publishing is not available.</p>
+              <p class="notice">Visual shorts generate a moving storyboard and use the configured local video workflow or imported clips. Hybrid requires review; Automatic accepts technical validation and skips review gates.</p>
               @if (workflowError()) { <p class="error" role="alert">{{ workflowError() }}</p> }
               @if (!workflowLoaded() && !workflowError()) { <p>Loading workflow...</p> }
               @if (workflow(); as run) {
@@ -167,7 +171,7 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
               }
               @if (workflowLoaded() && (!workflow() || workflow()?.status === 'FAILED' || workflow()?.status === 'CANCELLED' || workflow()?.status === 'COMPLETED')) {
                 <label>Workflow mode<select [formControl]="workflowMode">
-                  <option value="MANUAL">Manual</option><option value="HYBRID">Hybrid</option><option value="AUTOMATIC">Automatic</option>
+                  <option value="MANUAL">Manual</option><option value="HYBRID">Hybrid</option><option value="AUTOMATIC">Automatic (skip quality review)</option>
                 </select></label>
                 <button type="button" [disabled]="busy()" (click)="startWorkflow()">Start workflow</button>
               }
@@ -175,7 +179,7 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
                 <p class="notice">Current assets are approved. Render Studio will verify the selected files and technical quality.</p>
               }
               @if (!project.script) {
-                <h3>Create a visual story without AI credits</h3>
+                <h3>Optional: import your own visual storyboard</h3>
                 <p>Paste an original storyboard as JSON. Each shot needs a title, duration, visual description and motion direction. Then approve it and import clips.</p>
                 <label>Visual storyboard JSON<textarea class="storyboard-json" rows="12" [formControl]="visualStoryboard"></textarea></label>
                 <button type="button" [disabled]="busy() || !workflowLoaded() || (workflow() && workflow()?.status !== 'FAILED' && workflow()?.status !== 'CANCELLED')" (click)="importStoryboard()">Create visual story</button>
@@ -202,6 +206,7 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
                     @if (project.script.productionMode === 'VISUAL_STORY') {
                       <small>Clip: {{ scene.videoApproved ? 'Approved' : 'Import / review required' }} · {{ scene.durationSeconds }}s</small>
                       <a routerLink="/media" [queryParams]="{ projectId: project.id }">Import or review clip</a>
+                      @if (project.scriptId && project.stage === 'MEDIA_REVIEW' && !scene.videoApproved) { <button type="button" [disabled]="busy()" (click)="generate(project.scriptId, scene.id, 'video')">Generate local video</button> }
                     } @else { <small>Image: {{ scene.imageApproved ? 'Approved' : 'Needs review' }} · Voice: {{ scene.voiceApproved ? 'Approved' : 'Needs review' }}</small> }
                     @if (project.stage === 'MEDIA_REVIEW' && project.script.productionMode !== 'VISUAL_STORY') {
                       @if (!scene.imageApproved) { <button type="button" [disabled]="busy()" (click)="generate(project.script.id, scene.id, 'image')">Generate image</button> }
@@ -309,6 +314,7 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
                   <article><strong>{{ scene.sceneNumber }}. {{ scene.title }}</strong>@if (project.script?.productionMode === 'VISUAL_STORY') {
                       <small>Clip: {{ scene.videoApproved ? 'Approved' : 'Import / review required' }} · {{ scene.durationSeconds }}s</small>
                       <a routerLink="/media" [queryParams]="{ projectId: project.id }">Import or review clip</a>
+                      @if (project.scriptId && project.stage === 'MEDIA_REVIEW' && !scene.videoApproved) { <button type="button" [disabled]="busy()" (click)="generate(project.scriptId, scene.id, 'video')">Generate local video</button> }
                     } @else { <small>Image: {{ scene.imageApproved ? 'Approved' : 'Needs review' }} · Voice: {{ scene.voiceApproved ? 'Approved' : 'Needs review' }}</small> }</article>
                 } @empty { <p>Create scenes before generating media.</p> }
                 @if (project.scriptId) { <a routerLink="/media" [queryParams]="{ projectId: project.id }">Open project media</a> }
@@ -400,7 +406,7 @@ export class VideoProjectsPageComponent {
   private sceneOriginal: { sceneTitle: string; durationSeconds: number; narration: string; visualDescription: string; animationDirection: string; characterIds: string[] } | null = null;
   readonly form = this.fb.nonNullable.group({
     title: ['', [Validators.required, Validators.maxLength(200)]],
-    ideaId: [''], calendarId: [''], scriptId: [''],
+    ideaId: [''], calendarId: [''], scriptId: [''], productionMode: this.fb.nonNullable.control<'VISUAL_STORY' | 'NARRATED_STORY'>('VISUAL_STORY'),
   });
   readonly editForm = this.fb.nonNullable.group({
     title: ['', [Validators.required, Validators.maxLength(200)]],
@@ -600,7 +606,7 @@ export class VideoProjectsPageComponent {
     if (!channelId || this.form.invalid || this.busy()) return;
     const value = this.form.getRawValue();
     this.perform(`${this.base(channelId)}/video-projects`, {
-      title: value.title,
+      title: value.title, productionMode: value.productionMode,
       ...(value.ideaId ? { ideaId: value.ideaId } : {}),
       ...(value.calendarId ? { calendarId: value.calendarId } : {}),
       ...(value.scriptId ? { scriptId: value.scriptId } : {}),
@@ -732,7 +738,7 @@ export class VideoProjectsPageComponent {
     this.perform(`${this.base(channelId)}/scripts/${scriptId}/scenes/breakdown`, {}, () => this.refresh());
   }
 
-  generate(scriptId: string, sceneId: string, kind: 'image' | 'voice'): void {
+  generate(scriptId: string, sceneId: string, kind: 'image' | 'voice' | 'video'): void {
     const channelId = this.context.selectedChannelId();
     if (!channelId || this.busy()) return;
     this.perform(`${this.base(channelId)}/scripts/${scriptId}/scenes/${sceneId}/generate-${kind}`, {}, () => this.refresh());
