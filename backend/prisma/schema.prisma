@@ -887,10 +887,23 @@ model ProjectPublication {
   thumbnailStatus String? @map("thumbnail_status")
   statistics Json @default("{}")
   lastSyncedAt DateTime? @map("last_synced_at")
+  lastSyncAttemptAt DateTime? @map("last_sync_attempt_at")
+  remotePublishedAt DateTime? @map("remote_published_at")
+  metricSnapshots PublicationMetricSnapshot[]
   createdAt DateTime @default(now()) @map("created_at")
   updatedAt DateTime @updatedAt @map("updated_at")
   @@index([status, updatedAt])
   @@map("project_publications")
+}
+
+model PublicationMetricSnapshot {
+  id String @id @default(uuid()) @db.Uuid
+  projectId String @map("project_id") @db.Uuid
+  publication ProjectPublication @relation(fields: [projectId], references: [projectId], onDelete: Cascade)
+  observedAt DateTime @map("observed_at")
+  statistics Json
+  @@index([projectId, observedAt])
+  @@map("publication_metric_snapshots")
 }
 
 enum AutomationRunStatus {
@@ -926,6 +939,9 @@ model AutomationRun {
   projectId String? @unique @map("project_id") @db.Uuid
   project VideoProject? @relation(fields: [projectId], references: [id], onDelete: SetNull)
   researchRunId String? @map("research_run_id") @db.Uuid
+  preparationToken String? @map("preparation_token")
+  preparationLeaseUntil DateTime? @map("preparation_lease_until")
+  preparationAttempts Int @default(0) @map("preparation_attempts")
   message String?
   createdAt DateTime @default(now()) @map("created_at")
   updatedAt DateTime @updatedAt @map("updated_at")

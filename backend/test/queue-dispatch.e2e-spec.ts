@@ -1044,9 +1044,15 @@ integration('queue outbox with isolated PostgreSQL and Redis', () => {
     await queued!.remove();
     await prisma.queueDispatch.update({ where: { queueJobId: job.queueJobId }, data: { nextAttemptAt: new Date(0) } });
     await dispatcher['reconcileDispatched']();
+    const recovered = await dispatcher['queues'].get('video-render')!.getJob(job.queueJobId);
+    expect(recovered).toBeDefined();
+    expect((await prisma.renderJob.findUniqueOrThrow({ where: { queueJobId: job.queueJobId } })).attempts).toBe(0);
+    await recovered!.remove();
+    await prisma.renderJob.update({ where: { queueJobId: job.queueJobId }, data: { attempts: 1 } });
+    await prisma.queueDispatch.update({ where: { queueJobId: job.queueJobId }, data: { nextAttemptAt: new Date(0) } });
+    await dispatcher['reconcileDispatched']();
     expect(await dispatcher['queues'].get('video-render')!.getJob(job.queueJobId)).toBeUndefined();
-    expect((await prisma.renderJob.findUniqueOrThrow({ where: { queueJobId: job.queueJobId } })).errorMessage)
-      .toContain('Queue entry is missing');
+    expect((await prisma.renderJob.findUniqueOrThrow({ where: { queueJobId: job.queueJobId } })).errorMessage).toContain('Queue entry is missing');
   });
 
   it('cancels only never-started media while preserving previously approved assets', async () => {

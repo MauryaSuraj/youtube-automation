@@ -2,5 +2,5 @@
   "moduleFileExtensions": ["js", "json", "ts", "tsx"],
   "rootDir": ".",
   "testRegex": ".e2e-spec.ts$",
-  "transform": { "^.+\\.(t|j)s$": "ts-jest" }
+  "transform": { "^.+\\.[tj]sx?$": "ts-jest" }
 }

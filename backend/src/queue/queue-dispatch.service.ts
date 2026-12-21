@@ -8,7 +8,7 @@ import { PrismaService } from '../prisma/prisma.service';
 export class QueueDispatchService implements OnModuleInit, OnModuleDestroy {
   private readonly reconcileDelayMs = 60_000;
   private readonly missingMessage = 'Queue entry is missing; check active provider or render work before recovery';
-  private readonly retryMessage = 'Queue entry is missing; preview voice recovery will retry';
+  private readonly retryMessage = 'Queue entry is missing; never-started job recovery will retry';
   private readonly terminalMessage = 'Queue entry ended but the database job is still active; inspect it before recovery';
   private readonly waitingMessage = 'Queue entry is not active but the database job is running; inspect it before recovery';
   private readonly logger = new Logger(QueueDispatchService.name);
@@ -174,7 +174,7 @@ export class QueueDispatchService implements OnModuleInit, OnModuleDestroy {
       },
       include: {
         mediaJob: { select: { status: true, attempts: true } },
-        renderJob: { select: { status: true } },
+        renderJob: { select: { status: true, attempts: true } },
       },
       orderBy: { nextAttemptAt: 'asc' },
       take: 25,
@@ -187,21 +187,21 @@ export class QueueDispatchService implements OnModuleInit, OnModuleDestroy {
         const job = await queue.getJob(record.queueJobId);
         let message: string | null = null;
         if (!job) {
-          const payload = record.payload;
-          if (record.queueName === 'voice-generation' && record.mediaJobId &&
-              record.mediaJob?.status === 'QUEUE_PENDING' && record.mediaJob.attempts === 0 &&
-              payload && typeof payload === 'object' && !Array.isArray(payload) &&
-              payload.providerName === 'espeak-ng') {
-            const pending = await this.prisma.mediaJob.findFirst({
-              where: { id: record.mediaJobId, status: 'QUEUE_PENDING', attempts: 0 },
-              select: { id: true },
-            });
+          const target = record.mediaJob ?? record.renderJob;
+          if (target?.status === 'QUEUE_PENDING' && target.attempts === 0) {
+            // Durable outbox payload + stable queue ID + worker DB claim means this is safe
+            // only before a worker has ever begun the job. Never replay uncertain GPU/upload work.
+            const pending = record.mediaJobId
+              ? await this.prisma.mediaJob.findFirst({ where: { id: record.mediaJobId, status: 'QUEUE_PENDING', attempts: 0 }, select: { id: true } })
+              : record.renderJobId
+                ? await this.prisma.renderJob.findFirst({ where: { id: record.renderJobId, status: 'QUEUE_PENDING', attempts: 0 }, select: { id: true } })
+                : null;
             if (!pending) continue;
             try {
-              await queue.add(record.jobName, payload, this.jobOptions(record));
-              this.logger.warn(`Restored missing preview voice queue entry ${record.queueJobId}`);
+              await queue.add(record.jobName, record.payload, this.jobOptions(record));
+              this.logger.warn(`Restored never-started queue entry ${record.queueJobId}`);
             } catch (error) {
-              this.logger.warn(`Preview voice recovery failed: ${error instanceof Error ? error.message : String(error)}`);
+              this.logger.warn(`Queue recovery failed: ${error instanceof Error ? error.message : String(error)}`);
               message = this.retryMessage;
             }
           } else {

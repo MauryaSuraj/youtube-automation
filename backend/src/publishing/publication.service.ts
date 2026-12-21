@@ -10,6 +10,7 @@ import { completeWorkflowStage, lockWorkflowClaim, WorkflowClaim } from '../vide
 import { decryptSecret, encryptSecret } from './secret-box';
 import { fallbackSeo, PublishRequestSchema, SeoSchema } from './publication.schema';
 import { uploadVideo } from './resumable-upload';
+import { normalizeCounters } from './performance-evidence';
 import { YoutubeService, YoutubeVideo } from './youtube.service';
 import * as path from 'node:path';
 import { promises as fs } from 'node:fs';
@@ -47,7 +48,7 @@ export class PublicationService implements OnModuleInit, OnModuleDestroy {
   }
   async list(ownerId: string, channelId: string) {
     const rows = await this.prisma.projectPublication.findMany({ where: { project: { ownerId, channelId } },
-      include: { project: { select: { title: true } } }, orderBy: { updatedAt: 'desc' } });
+      include: { project: { select: { title: true } }, metricSnapshots: { take: 2, orderBy: { observedAt: 'desc' } } }, orderBy: { updatedAt: 'desc' } });
     return rows.map(row => ({ ...this.publicView(row), projectTitle: row.project.title }));
   }
 
@@ -150,11 +151,24 @@ export class PublicationService implements OnModuleInit, OnModuleDestroy {
     await this.project(ownerId, channelId, projectId);
     const row = await this.prisma.projectPublication.findUnique({ where: { projectId } });
     if (!row?.youtubeVideoId) throw new ConflictException('No YouTube video uploaded');
-    const access = await this.youtube.access(ownerId, channelId);
-    const video = await this.youtube.getVideo(access.token, row.youtubeVideoId);
-    if (!video || video.snippet?.channelId !== access.youtubeChannelId) throw new ConflictException('Video not found on the connected channel');
-    await this.recordRemote(row, video);
-    return this.get(ownerId, channelId, projectId);
+    const attemptedAt = new Date();
+    const claim = await this.prisma.projectPublication.updateMany({
+      where: { projectId, youtubeVideoId: row.youtubeVideoId,
+        OR: [{ lastSyncAttemptAt: null }, { lastSyncAttemptAt: { lt: new Date(Date.now() - 60_000) } }] },
+      data: { lastSyncAttemptAt: attemptedAt },
+    });
+    if (!claim.count) throw new ConflictException('A recent sync attempt exists; wait one minute');
+    try {
+      const access = await this.youtube.access(ownerId, channelId);
+      const video = await this.youtube.getVideo(access.token, row.youtubeVideoId);
+      if (!video || video.snippet?.channelId !== access.youtubeChannelId) throw new ConflictException('Video not found on the connected channel');
+      await this.recordRemote(row, video, attemptedAt);
+      return this.get(ownerId, channelId, projectId);
+    } catch (error) {
+      await this.prisma.projectPublication.updateMany({ where: { projectId, lastSyncAttemptAt: attemptedAt },
+        data: { errorMessage: error instanceof Error ? error.message : 'Status sync failed' } });
+      throw error;
+    }
   }
   /** Both upload and SEO validate the exact workflow-managed final render and current approved revision. */
   private async verifyRender(db: Prisma.TransactionClient | PrismaService, ownerId: string, channelId: string,
@@ -176,16 +190,29 @@ export class PublicationService implements OnModuleInit, OnModuleDestroy {
     }
     return { output, render, project };
   }
-  private async recordRemote(row: ProjectPublication, video: YoutubeVideo) {
+  private async recordRemote(row: ProjectPublication, video: YoutubeVideo, syncClaim?: Date) {
     if (!/^[A-Za-z0-9_-]{11}$/.test(video.id)) throw new Error('YouTube did not confirm a valid video ID');
     const status = video.status?.privacyStatus === 'public' ? 'PUBLISHED' :
       video.status?.publishAt && Date.parse(video.status.publishAt) > Date.now() ? 'SCHEDULED' : 'UPLOADED_PRIVATE';
+    const observedAt = new Date();
+    const counters = normalizeCounters(video.statistics);
+    const publishedAt = video.snippet?.publishedAt && Number.isFinite(Date.parse(video.snippet.publishedAt)) ? new Date(video.snippet.publishedAt) : undefined;
     await this.prisma.$transaction(async tx => {
-      await tx.projectPublication.update({ where: { projectId: row.projectId }, data: {
-        youtubeVideoId: video.id, status, uploadSessionEncrypted: null, statistics: { ...video.statistics,
+      const updated = await tx.projectPublication.updateMany({ where: { projectId: row.projectId,
+        ...(syncClaim ? { lastSyncAttemptAt: syncClaim, youtubeVideoId: video.id } : {}) }, data: {
+        youtubeVideoId: video.id, status, uploadSessionEncrypted: null, statistics: { ...counters,
           privacyStatus: video.status?.privacyStatus ?? 'unknown', uploadStatus: video.status?.uploadStatus ?? 'unknown' },
-        lastSyncedAt: new Date(), errorMessage: row.publishAt && status === 'UPLOADED_PRIVATE' ?
+        lastSyncedAt: observedAt, ...(status === 'PUBLISHED' && publishedAt ? { remotePublishedAt: publishedAt } : {}), errorMessage: row.publishAt && status === 'UPLOADED_PRIVATE' ?
           'YouTube returned a private upload without a confirmed future public time. Check YouTube Studio.' : null } });
+      if (!updated.count) throw new ConflictException('Sync claim changed');
+      if (Object.keys(counters).length) {
+        const latest = await tx.publicationMetricSnapshot.findFirst({ where: { projectId: row.projectId }, orderBy: { observedAt: 'desc' } });
+        if (!latest || observedAt.getTime() - latest.observedAt.getTime() >= 15 * 60_000) {
+          await tx.publicationMetricSnapshot.create({ data: { projectId: row.projectId, observedAt, statistics: counters } });
+          // Retain up to 90 days of samples; no invented historical baseline.
+          await tx.publicationMetricSnapshot.deleteMany({ where: { projectId: row.projectId, observedAt: { lt: new Date(observedAt.getTime() - 90 * 86400_000) } } });
+        }
+      }
       if (status === 'PUBLISHED' || status === 'SCHEDULED') {
         const project = await tx.videoProject.findUnique({ where: { id: row.projectId } });
         if (project?.calendarId) await tx.contentCalendar.updateMany({ where: { id: project.calendarId, ownerId: project.ownerId, channelId: project.channelId, status: { not: 'CANCELLED' } }, data: { status: status === 'PUBLISHED' ? 'PUBLISHED' : 'SCHEDULED' } });
@@ -199,12 +226,21 @@ export class PublicationService implements OnModuleInit, OnModuleDestroy {
       const claimed = await this.prisma.projectPublication.updateMany({ where: { projectId: queued.projectId, status: 'QUEUED', updatedAt: queued.updatedAt }, data: { status: 'UPLOADING' } });
       if (claimed.count) await this.process(queued);
     }
-    const scheduled = await this.prisma.projectPublication.findFirst({ where: { status: 'SCHEDULED', publishAt: { lte: new Date() },
-      OR: [{ lastSyncedAt: null }, { lastSyncedAt: { lt: new Date(Date.now() - 10 * 60_000) } }] }, include: { project: true } });
-    if (scheduled) {
-      await this.prisma.projectPublication.update({ where: { projectId: scheduled.projectId }, data: { lastSyncedAt: new Date() } });
-      try { await this.sync(scheduled.project.ownerId, scheduled.project.channelId, scheduled.projectId); }
-      catch (error) { await this.prisma.projectPublication.update({ where: { projectId: scheduled.projectId }, data: { errorMessage: error instanceof Error ? error.message : 'Status sync failed' } }); }
+    const now = new Date();
+    const stale = (minutes: number) => ({ AND: [
+      { OR: [{ lastSyncedAt: null }, { lastSyncedAt: { lt: new Date(now.getTime() - minutes * 60_000) } }] },
+      { OR: [{ lastSyncAttemptAt: null }, { lastSyncAttemptAt: { lt: new Date(now.getTime() - minutes * 60_000) } }] },
+    ] });
+    const candidate = await this.prisma.projectPublication.findFirst({ where: {
+      youtubeVideoId: { not: null }, project: { channel: { status: 'ACTIVE', youtubeConnection: { isNot: null } } },
+      OR: [
+        { status: 'SCHEDULED', publishAt: { lte: now }, ...stale(10) },
+        { status: { in: ['PUBLISHED', 'UPLOADED_PRIVATE'] }, ...stale(360) },
+      ],
+    }, orderBy: { lastSyncAttemptAt: { sort: 'asc', nulls: 'first' } }, include: { project: true } });
+    if (candidate) {
+      try { await this.sync(candidate.project.ownerId, candidate.project.channelId, candidate.projectId); }
+      catch (error) { this.logger.warn('YouTube status or statistics sync failed: ' + (error instanceof Error ? error.message : String(error))); }
     }
   }
   private async process(row: ProjectPublication & { project: { ownerId: string; channelId: string } }) {

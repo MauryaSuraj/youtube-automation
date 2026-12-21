@@ -12,10 +12,14 @@ creating another video). Do not delete Docker volumes or overwrite your existing
 
 ```powershell
 git fetch origin
-git switch --track origin/integration/ai-creator-os
+git switch integration/ai-creator-os
+git pull --ff-only origin integration/ai-creator-os
 docker compose up -d --build
 docker compose logs -f backend
 ```
+
+For the first checkout only, if the local branch does not yet exist, use
+`git switch --track origin/integration/ai-creator-os` instead of the switch/pull commands.
 
 The backend executes Prisma migrations on startup. Existing channels and projects
 are retained. The UI is at http://localhost:4200. Sign in using your existing owner.
@@ -77,7 +81,7 @@ Select a channel in the global selector and open **Channel Automation**.
 
 1. Choose visual or narrated format, research prompt and evidence mode.
 2. Choose Hybrid (human script, media and preview approval) or Automatic
-   (technical gates; does not guarantee readable Hindi or visual quality).
+   (editorial and decoded-media gates; missing or uncertain reviews stop for approval).
 3. Set next publishing slot, recurrence in hours, and lead time.
 4. Save and click **Start next run now** (consumes the next valid slot).
    The app finds original ideas, selects the highest estimated nonduplicate
@@ -85,7 +89,8 @@ Select a channel in the global selector and open **Channel Automation**.
    and media, renders the MP4, and prepares SEO for the exact final render.
 5. Inspect project status, preview and SEO. The Publishing page can queue
    private upload, or explicit scheduled public publication. The Analytics
-   page refreshes the real per-video statistics returned by YouTube.
+   page refreshes the real per-video statistics returned by YouTube, retains
+   measured snapshots, and shows deltas only for comparable observations.
 6. When a real sample is approved, optionally enable recurrence and automatic
    upload. Automatic upload requires Automatic mode and explicit audience
    and disclosure selections. Start with Private. Only queue scheduled public
@@ -116,3 +121,76 @@ the original worker is actually stopped.
 Tests in this repository exercise workflow validation, upload recovery, schedules,
 and provider contracts. They do not substitute for a live GPU, speech sample,
 Google OAuth login, or private YouTube upload.
+
+## Start with a CPU-only animation baseline
+
+For the Ryzen 7 / 16 GB RAM / RTX 3060 laptop, set these in the existing .env
+without overwriting credentials:
+
+```dotenv
+VISUAL_VIDEO_PROVIDER=cpu-template
+COMFYUI_ENABLED=false
+OLLAMA_TEXT_MODEL=qwen2.5:3b
+OLLAMA_KEEP_ALIVE=0
+```
+
+Run `docker compose up -d --build`. This still uses the configured Ollama
+text model for research and storyboard; it does not require a diffusion
+checkpoint or video-generation GPU. The visual template uses original vector
+art, six 3–5 second animated shots, consistent rabbit/fox designs, and a
+limited set of settings and props. It is a known working baseline for testing
+the pipeline, **not** a general-purpose text-to-video generator. Do not mass
+publish the same plot with minor variations. Use the ComfyUI provider for
+other visual stories, after separately validating its local model and graph.
+The .env default remains ComfyUI to avoid silently changing existing workflows.
+Switch providers only for new scripts, not mid-production.
+
+In **Render Studio → Editing preferences**, choose captions,
+transitions and optional music/cut cues. Put only audio files you own or have
+appropriate rights to use in the local `editing-audio/` directory; this is
+mounted read-only. There is no bundled music. Preview and final render use the
+same saved editing configuration and check file hashes to detect changes.
+Narrated captions are approximately timed over measured speech duration, not
+word-aligned. Silent visual stories remain silent unless music/cues are selected.
+
+## Quality review setup
+
+- Set `OLLAMA_SCRIPT_REVIEW_MODEL` to an installed model suitable for fluent
+  Hindi editing; otherwise the configured editing model is used. A script may
+  undergo one bounded rewrite; unresolved issues require owner approval.
+- Set `OLLAMA_VISION_REVIEW_MODEL` to a compatible installed multimodal model,
+  if your machine can run it. The reviewer examines sampled scene frames and
+  actual reference images when present. For arbitrary model-generated images
+  it is not a guarantee of facial accuracy, scene relevance or identity.
+  A ComfyUI image graph must actually connect the uploaded reference
+  (`{{reference_image}}` in a LoadImage node) to its conditioning pipeline.
+  The repository does not supply those conditioning model weights.
+- For narrated automatic quality checks, set
+  `SPEECH_REVIEW_URL=http://speech-review:5001` and start
+  `docker compose --profile neural-voice --profile speech-review up -d --build`.
+  The CPU faster-whisper service downloads its selected model on first use.
+  Listen to a real Hindi sample: the transcription comparison and waveform
+  tests cannot guarantee natural prosody.
+- Missing reviewers, uncertain quality, malformed files and failed validation
+  do not silently pass. Inspect the quality notes and regenerate or explicitly
+  approve in Hybrid mode rather than enabling unattended publishing early.
+
+## Analytics and restart recovery
+
+While the app is running, active connected channels refresh published/private
+video metrics approximately every six hours, and due scheduled videos every
+ten minutes. Failed attempts are recorded separately from successful syncs.
+A new successful snapshot can be retained at most once per 15 minutes, with
+90-day retention. Views, likes and comments are observed counts (missing
+values are not zero). Recent measured performance from that same channel is
+included in the research prompt; scores remain AI estimates. This is not
+YouTube Analytics retention, watch-time or revenue reporting.
+
+If Redis loses a durable outbox job before its first worker claim, the
+dispatcher restores it with the same stable job ID. Jobs that have started
+are not automatically replayed from a missing queue entry. A new preparation
+lease recovers an interrupted research-only run at most once before requiring
+manual intervention. The lease fences a superseded worker from creating a
+duplicate project; legacy interrupted runs without a lease still require
+manual confirmation. GPU work and uncertain uploads keep explicit recovery
+controls to prevent duplicates.

@@ -72,4 +72,25 @@ describe('QueueDispatchService', () => {
       data: expect.objectContaining({ lastError: 'Dispatch skipped: job is RUNNING' }),
     }));
   });
+  it.each([['image-generation','media'],['video-generation','media'],['voice-generation','media'],['video-render','render']])('restores a missing never-started %s entry using its stable ID', async (queueName,kind) => {
+    const row={...record,queueName,dispatchedAt:new Date(),mediaJobId:kind==='media'?'media':null,renderJobId:kind==='render'?'render':null,
+      mediaJob:kind==='media'?{status:'QUEUE_PENDING',attempts:0}:null,renderJob:kind==='render'?{status:'QUEUE_PENDING',attempts:0}:null};
+    const findFirst=jest.fn().mockResolvedValue({id:kind});
+    Object.assign(service,{reconcileDelayMs:60000,queues:new Map([[queueName,{add,getJob:jest.fn().mockResolvedValue(null)}]]),
+      prisma:{queueDispatch:{findMany:jest.fn().mockResolvedValue([row])},mediaJob:{findFirst},renderJob:{findFirst},
+        $transaction:(cb:(tx:typeof transaction)=>unknown)=>cb(transaction)}});
+    await service['reconcileDispatched']();
+    expect(findFirst).toHaveBeenCalledWith(expect.objectContaining({where:{id:kind,status:'QUEUE_PENDING',attempts:0}}));
+    expect(add).toHaveBeenCalledWith(record.jobName,record.payload,expect.objectContaining({jobId:'stable-id'}));
+  });
+  it('never restores a missing queue entry after a worker started',async()=>{
+    const findFirst=jest.fn();
+    Object.assign(service,{reconcileDelayMs:60000,missingMessage:'missing',queues:new Map([['voice-generation',{add,getJob:jest.fn().mockResolvedValue(null)}]]),
+      prisma:{queueDispatch:{findMany:jest.fn().mockResolvedValue([{...record,dispatchedAt:new Date(),mediaJob:{status:'RUNNING',attempts:1}}])},
+        mediaJob:{findFirst},$transaction:(cb:(tx:typeof transaction)=>unknown)=>cb(transaction)}});
+    await service['reconcileDispatched']();
+    expect(add).not.toHaveBeenCalled();
+    expect(findFirst).not.toHaveBeenCalled();
+  });
+
 });

@@ -39,4 +39,14 @@ describe('automation flow',()=>{
     expect(f.publications.queue).not.toHaveBeenCalled();
     expect(f.prisma.automationRun.update).toHaveBeenCalledWith(expect.objectContaining({data:expect.objectContaining({status:'COMPLETED'})}));
   });
+  it('fences a superseded preparation before creating any project', async()=>{
+    const f=setup();
+    const research={createResearch:jest.fn().mockResolvedValue({id:'research',ideas:[{id:'idea',title:'New story'}]})};
+    const tx={automationRun:{updateMany:jest.fn().mockResolvedValue({count:0})},contentIdea:{update:jest.fn()},videoProject:{create:jest.fn()}};
+    Object.assign(f.service,{research,prisma:{videoProject:{findMany:jest.fn().mockResolvedValue([])},$transaction:(cb:(t:typeof tx)=>unknown)=>cb(tx)}});
+    await expect(f.service['prepare']({...run,projectId:null} as any,'owner','Asia/Kolkata','old-token')).rejects.toThrow('Preparation claim changed');
+    expect(tx.automationRun.updateMany).toHaveBeenCalledWith(expect.objectContaining({where:expect.objectContaining({preparationToken:'old-token',preparationLeaseUntil:{gt:expect.any(Date)}})}));
+    expect(tx.videoProject.create).not.toHaveBeenCalled();
+  });
+
 });

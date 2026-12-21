@@ -1,4 +1,5 @@
 import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
 import { AutomationRun, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { ResearchService } from '../research/research.service';
@@ -6,6 +7,8 @@ import { ProductionWorkflowService } from '../video-projects/production-workflow
 import { PublicationService } from '../publishing/publication.service';
 import { AutomationConfigSchema, AutomationPolicySchema, nextFutureSlot } from './automation.schema';
 
+const PREPARATION_LEASE_MS = 5 * 60_000;
+const MAX_PREPARATION_ATTEMPTS = 2;
 const OPEN = ['QUEUED','PREPARING','PRODUCING','PUBLISHING'] as const;
 @Injectable()
 export class AutomationService implements OnModuleInit, OnModuleDestroy {
@@ -64,7 +67,7 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
   async retry(ownerId:string,channelId:string,runId:string,confirmedStopped:boolean){
     await this.channel(ownerId,channelId);
     const run=await this.prisma.automationRun.findFirst({where:{id:runId,channelId}});
-    if(!run||!(run.status==='FAILED'||run.status==='PREPARING'&&run.updatedAt<new Date(Date.now()-15*60_000)&&confirmedStopped))
+    if(!run||!(run.status==='FAILED'||run.status==='PREPARING'&&(!run.preparationLeaseUntil||run.preparationLeaseUntil<new Date())&&run.updatedAt<new Date(Date.now()-15*60_000)&&confirmedStopped))
       throw new ConflictException('Only failed or confirmed stopped preparation may be retried');
     const projectId=run.projectId;
     if(projectId){
@@ -75,7 +78,7 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
       const open=await tx.automationRun.findFirst({where:{channelId,id:{not:runId},status:{in:[...OPEN]}}});
       if(open)throw new ConflictException('Another automation run is active');
       const claim=await tx.automationRun.updateMany({where:{id:runId,channelId,status:run.status,updatedAt:run.updatedAt},
-        data:{status:projectId?'PREPARING':'QUEUED',message:'Retry requested'}});
+        data:{status:projectId?'PREPARING':'QUEUED',message:'Retry requested',preparationToken:null,preparationLeaseUntil:null,preparationAttempts:0}});
       if(!claim.count)throw new ConflictException('Run changed; refresh first');
     },{isolationLevel:Prisma.TransactionIsolationLevel.Serializable});
     if(projectId){
@@ -96,6 +99,14 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
     await tx.automationRun.create({data:{channelId,plannedDate:date,config:AutomationConfigSchema.parse(config),status:'QUEUED'}});
   }
   private async scan(){
+    // Recover expired research preparation only. A previously started media/upload
+    // job is not safe to replay and remains subject to its own recovery workflow.
+    const expired = { status: 'PREPARING' as const, projectId: null, preparationToken: { not: null },
+      preparationLeaseUntil: { lt: new Date() } };
+    await this.prisma.automationRun.updateMany({ where: { ...expired, preparationAttempts: { lt: MAX_PREPARATION_ATTEMPTS } },
+      data: { status: 'QUEUED', preparationToken: null, preparationLeaseUntil: null, message: 'Interrupted research preparation; retrying safely' } });
+    await this.prisma.automationRun.updateMany({ where: { ...expired, preparationAttempts: { gte: MAX_PREPARATION_ATTEMPTS } },
+      data: { status: 'FAILED', preparationToken: null, preparationLeaseUntil: null, message: 'Research preparation interrupted twice; inspect and retry manually' } });
     // Do not accumulate a backlog of expired slots while the PC is switched off.
     const policies=await this.prisma.channelAutomation.findMany({where:{enabled:true,channel:{status:'ACTIVE'}},orderBy:{nextPublishAt:'asc'},take:100});
     for(const policy of policies){
@@ -129,31 +140,43 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
     // Only one research preparation at once per process. GPU scheduler serializes model inference across workers.
     const queued=await this.prisma.automationRun.findFirst({where:{status:'QUEUED',channel:{status:'ACTIVE'}},orderBy:{createdAt:'asc'},include:{channel:true}});
     if(queued&&!this.stopping){
-      const claim=await this.prisma.automationRun.updateMany({where:{id:queued.id,status:'QUEUED'},data:{status:'PREPARING',message:'Researching original ideas'}});
+      const token = randomUUID();
+      const claim=await this.prisma.automationRun.updateMany({where:{id:queued.id,status:'QUEUED',projectId:null},
+        data:{status:'PREPARING',message:'Researching original ideas',preparationToken:token,
+          preparationLeaseUntil:new Date(Date.now()+PREPARATION_LEASE_MS),preparationAttempts:{increment:1}}});
       if(claim.count){
-        try{await this.prepare(queued,queued.channel.ownerId,queued.channel.timezone);}catch(e){await this.fail(queued.id,e);}
+        const heartbeat = setInterval(() => {
+          void this.prisma.automationRun.updateMany({
+            where:{id:queued.id,status:'PREPARING',preparationToken:token,preparationLeaseUntil:{gt:new Date()}},
+            data:{preparationLeaseUntil:new Date(Date.now()+PREPARATION_LEASE_MS)},
+          }).catch(e=>this.logger.warn('Preparation heartbeat failed: '+String(e)));
+        }, 30_000); heartbeat.unref();
+        try{await this.prepare(queued,queued.channel.ownerId,queued.channel.timezone,token);}
+        catch(e){await this.prisma.automationRun.updateMany({where:{id:queued.id,status:'PREPARING',preparationToken:token},
+          data:{status:'FAILED',message:e instanceof Error?e.message:String(e),preparationToken:null,preparationLeaseUntil:null}});}
+        finally{clearInterval(heartbeat);}
       }
     }
   }
-  private async prepare(run:AutomationRun,ownerId:string,timezone:string){
+  private async prepare(run:AutomationRun,ownerId:string,timezone:string,token:string){
     const config=AutomationConfigSchema.parse(run.config);
     const existing=await this.prisma.videoProject.findMany({where:{channelId:run.channelId,ownerId},select:{title:true},take:100,orderBy:{createdAt:'desc'}});
     const previous=new Set(existing.map(p=>p.title.normalize('NFC').trim().toLowerCase()));
     const result=await this.research.createResearch(ownerId,run.channelId,{
-      prompt:config.researchPrompt+'\nAvoid previously produced topics: '+JSON.stringify([...previous].slice(0,20)).slice(0,400),
+      prompt:config.researchPrompt+(config.productionMode==='VISUAL_STORY'&&process.env.VISUAL_VIDEO_PROVIDER==='cpu-template'?'\nCPU template only supports original rabbit-and-fox friendship stories involving a ledge, a wooden step, sharing an apple, star or gift, and meadow, snow or sunset settings. Suggest compatible titles only; do not imply arbitrary stories.':'')+'\nAvoid previously produced topics: '+JSON.stringify([...previous].slice(0,20)).slice(0,400),
       useYoutubeEvidence:config.useYoutubeEvidence,
     });
     const chosen=result?.ideas.find(idea=>!previous.has(idea.title.normalize('NFC').trim().toLowerCase()));
     if(!chosen)throw new Error('No fresh idea found; revise your research prompt');
     await this.prisma.$transaction(async tx=>{
-      const locked=await tx.automationRun.updateMany({where:{id:run.id,status:'PREPARING',projectId:null},data:{researchRunId:result!.id,updatedAt:new Date()}});
+      const locked=await tx.automationRun.updateMany({where:{id:run.id,status:'PREPARING',projectId:null,preparationToken:token,preparationLeaseUntil:{gt:new Date()}},data:{researchRunId:result!.id,updatedAt:new Date()}});
       if(!locked.count)throw new ConflictException('Preparation claim changed');
       await tx.contentIdea.update({where:{id:chosen.id},data:{status:'APPROVED'}});
       const calendar=await tx.contentCalendar.create({data:{ownerId,channelId:run.channelId,ideaId:chosen.id,title:chosen.title,
         plannedDate:run.plannedDate,timezone,status:'IN_PRODUCTION',notes:'Created by channel automation; research score is an estimate.'}});
       const project=await tx.videoProject.create({data:{ownerId,channelId:run.channelId,title:chosen.title.slice(0,200),ideaId:chosen.id,
         calendarId:calendar.id,productionMode:config.productionMode}});
-      await tx.automationRun.update({where:{id:run.id},data:{projectId:project.id,status:'PRODUCING',message:'Project created; production starting'}});
+      await tx.automationRun.update({where:{id:run.id},data:{projectId:project.id,status:'PRODUCING',preparationToken:null,preparationLeaseUntil:null,message:'Project created; production starting'}});
     },{isolationLevel:Prisma.TransactionIsolationLevel.Serializable});
   }
   private async advance(run:AutomationRun){
