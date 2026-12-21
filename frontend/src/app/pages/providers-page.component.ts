@@ -13,6 +13,7 @@ interface ProviderHealth {
     checkpoint?: string;
     sampler?: string;
   };
+  videoConfiguration?: {state:string;detail:string};
   voice: { status: 'healthy' | 'unhealthy'; provider: string; detail?: string };
   storage?: {
     status: 'healthy' | 'unhealthy' | 'disabled';
@@ -49,7 +50,7 @@ interface GpuStatus {
           @if (modelError()) { <small role="alert">{{ modelError() }}</small> }
         </article>
         <article>
-          <strong>ComfyUI</strong><small>Image provider connectivity</small>
+          <strong>ComfyUI</strong><small>Image and video provider checks</small>
           @if (health(); as status) {
             <small>{{ status.image.status }}</small>
             @if (status.image.detail) { <small>{{ status.image.detail }}</small> }
@@ -65,6 +66,9 @@ interface GpuStatus {
           } @else if (healthError()) {
             <small role="alert">{{ healthError() }}</small>
           } @else { <small>Checking...</small> }
+          @if (health()?.videoConfiguration; as video) {
+            <small>Video: {{ video.state.replaceAll('_',' ') }}</small><small>{{ video.detail }}</small>
+          }
           <button type="button" [disabled]="healthLoading()" (click)="refreshHealth()">Refresh checks</button>
         </article>
         <article>

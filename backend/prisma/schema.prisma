@@ -89,6 +89,8 @@ model Channel {
   preferredPublishingTime String?      @map("preferred_publishing_time")
   timezone             String           @default("UTC")
   status               ChannelStatus    @default(ACTIVE)
+  automation           ChannelAutomation?
+  automationRuns       AutomationRun[]
   youtubeConnection    YoutubeConnection?
   settings             ChannelSettings?
   branding             ChannelBranding?
@@ -265,6 +267,7 @@ enum CalendarStatus {
   IN_PRODUCTION
   PUBLISHED
   CANCELLED
+  SCHEDULED
 }
 
 model ChannelCompetitor {
@@ -406,6 +409,7 @@ model VideoProject {
   script     Script?          @relation(fields: [scriptId], references: [id], onDelete: SetNull)
   productionMode ProductionMode @default(NARRATED_STORY) @map("production_mode")
   contextVersion Int          @default(0) @map("context_version")
+  automationRun AutomationRun?
   publication ProjectPublication?
   workflows  ProductionWorkflow[]
   createdAt  DateTime         @default(now()) @map("created_at")
@@ -887,4 +891,45 @@ model ProjectPublication {
   updatedAt DateTime @updatedAt @map("updated_at")
   @@index([status, updatedAt])
   @@map("project_publications")
+}
+
+enum AutomationRunStatus {
+  QUEUED
+  PREPARING
+  PRODUCING
+  PUBLISHING
+  COMPLETED
+  FAILED
+}
+
+model ChannelAutomation {
+  channelId String @id @map("channel_id") @db.Uuid
+  channel Channel @relation(fields: [channelId], references: [id], onDelete: Cascade)
+  enabled Boolean @default(false)
+  nextPublishAt DateTime @map("next_publish_at")
+  intervalHours Int @map("interval_hours")
+  leadHours Int @map("lead_hours")
+  config Json
+  lastError String? @map("last_error")
+  updatedAt DateTime @updatedAt @map("updated_at")
+  @@index([enabled, nextPublishAt])
+  @@map("channel_automation")
+}
+
+model AutomationRun {
+  id String @id @default(uuid()) @db.Uuid
+  channelId String @map("channel_id") @db.Uuid
+  channel Channel @relation(fields: [channelId], references: [id], onDelete: Cascade)
+  plannedDate DateTime @map("planned_date")
+  status AutomationRunStatus @default(QUEUED)
+  config Json
+  projectId String? @unique @map("project_id") @db.Uuid
+  project VideoProject? @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  researchRunId String? @map("research_run_id") @db.Uuid
+  message String?
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+  @@unique([channelId, plannedDate])
+  @@index([status, updatedAt])
+  @@map("automation_runs")
 }

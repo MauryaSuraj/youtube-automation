@@ -8,5 +8,6 @@ import { SessionGuard } from '../common/auth/session.guard';
   controllers: [ResearchController],
   imports: [AiModule],
   providers: [ResearchService, SessionGuard],
+  exports: [ResearchService],
 })
 export class ResearchModule {}

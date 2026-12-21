@@ -361,14 +361,14 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
         }
         const assets = await transaction.mediaAsset.findMany({
           where: { ownerId, channelId, scriptId: script.id, status: 'READY', kind: { in: requiredMediaKinds(script.productionMode) } },
-          select: { id: true, sceneId: true, kind: true, relativePath: true, metadata: true },
+          select: { id: true, sceneId: true, kind: true, relativePath: true, metadata: true, providerName: true },
           orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
         });
         if (workflow.mode === 'AUTOMATIC') {
           for (const scene of current) for (const kind of requiredMediaKinds(script.productionMode)) {
             const asset = assets.find(item => item.sceneId === scene.id && item.kind === kind && item.relativePath &&
               isCurrentAsset(item.metadata, script.version, scene.revision));
-            if (!asset || isApprovedAsset(asset.metadata, script.version, scene.revision)) continue;
+            if (!asset || asset.providerName === 'espeak-ng' || isApprovedAsset(asset.metadata, script.version, scene.revision)) continue;
             const metadata = asset.metadata as Prisma.JsonObject;
             if (metadata.review && typeof metadata.review === 'object' && !Array.isArray(metadata.review) &&
                 metadata.review.status && metadata.review.status !== 'PENDING') continue;

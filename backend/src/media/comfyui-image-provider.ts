@@ -452,8 +452,8 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
           throw new ServiceUnavailableException(`${message}; prompt is still queued`);
         }
         const image = Object.values(promptHistory?.outputs ?? {})
-          .flatMap((output) => video ? [...(output.videos ?? []), ...(output.gifs ?? []), ...(output.images ?? [])] : output.images ?? [])
-          .find((item) => item.filename && (!video || item.filename.toLowerCase().endsWith('.mp4')));
+          .flatMap((output) => (video ? ['videos','gifs','images'] : ['images']).flatMap(key=>Array.isArray(output[key])?output[key]:[]))
+          .find((item) => item && typeof item.filename === 'string' && item.filename && (!video || item.filename.toLowerCase().endsWith('.mp4')));
         if (image && promptHistory?.status?.status_str === 'success' &&
             promptHistory.status.completed === true && !(await this.isPromptQueued(promptId))) {
           const params = new URLSearchParams({

@@ -15,6 +15,7 @@ export const routes: Routes = [
   { path: 'publishing', loadComponent: () => import('./pages/publishing-page.component').then(m => m.PublishingPageComponent) },
   { path: 'analytics', loadComponent: () => import('./pages/analytics-page.component').then(m => m.AnalyticsPageComponent) },
   { path: 'providers', loadComponent: () => import('./pages/providers-page.component').then(m => m.ProvidersPageComponent) },
-  { path: 'settings', loadComponent: () => import('./pages/placeholders.component').then(m => m.SettingsPageComponent) },
+  { path: 'automation', loadComponent: () => import('./pages/automation-page.component').then(m => m.AutomationPageComponent) },
+  { path: 'settings', redirectTo: 'automation', pathMatch: 'full' },
   { path: '**', redirectTo: 'dashboard' },
 ];

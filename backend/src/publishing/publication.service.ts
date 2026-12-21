@@ -186,9 +186,9 @@ export class PublicationService implements OnModuleInit, OnModuleDestroy {
           privacyStatus: video.status?.privacyStatus ?? 'unknown', uploadStatus: video.status?.uploadStatus ?? 'unknown' },
         lastSyncedAt: new Date(), errorMessage: row.publishAt && status === 'UPLOADED_PRIVATE' ?
           'YouTube returned a private upload without a confirmed future public time. Check YouTube Studio.' : null } });
-      if (status === 'PUBLISHED') {
+      if (status === 'PUBLISHED' || status === 'SCHEDULED') {
         const project = await tx.videoProject.findUnique({ where: { id: row.projectId } });
-        if (project?.calendarId) await tx.contentCalendar.updateMany({ where: { id: project.calendarId, ownerId: project.ownerId, channelId: project.channelId, status: { not: 'CANCELLED' } }, data: { status: 'PUBLISHED' } });
+        if (project?.calendarId) await tx.contentCalendar.updateMany({ where: { id: project.calendarId, ownerId: project.ownerId, channelId: project.channelId, status: { not: 'CANCELLED' } }, data: { status: status === 'PUBLISHED' ? 'PUBLISHED' : 'SCHEDULED' } });
       }
     });
   }

@@ -16,7 +16,7 @@ interface Item {
   imports: [RouterLink],
   template: `
     <div class="page">
-      <header><p>CHANNEL CALENDAR</p><h1>Content Calendar</h1></header>
+      <header><p>CHANNEL CALENDAR</p><h1>Content Calendar</h1><a routerLink="/automation">Manage automatic schedule</a></header>
       @if (error()) { <p role="alert">{{ error() }}</p> }
       <div class="list">
         @for (item of items(); track item.id) {
@@ -58,7 +58,7 @@ export class CalendarPageComponent {
   }
 
   statusLabel(status: string): string {
-    const labels: Record<string, string> = { PLANNED: 'Planned', APPROVED: 'Approved', IN_PRODUCTION: 'In production', PUBLISHED: 'Published', CANCELLED: 'Cancelled' };
+    const labels: Record<string, string> = { PLANNED: 'Planned', APPROVED: 'Approved', IN_PRODUCTION: 'In production', SCHEDULED: 'Scheduled on YouTube', PUBLISHED: 'Published', CANCELLED: 'Cancelled' };
     return labels[status] ?? 'Unknown';
   }
 }
