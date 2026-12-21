@@ -14,6 +14,11 @@ import { CreateRenderProjectDto } from './dto/create-render-project.dto';
 export class RenderController {
   constructor(private readonly render: RenderService) {}
 
+  @Get('channels/:channelId/render-settings')
+  settings(@CurrentUser() user:AuthenticatedUser,@Param('channelId') channelId:string){return this.render.editingSettings(user.id,channelId);}
+  @Post('channels/:channelId/render-settings')
+  saveSettings(@CurrentUser() user:AuthenticatedUser,@Param('channelId') channelId:string,@Body() body:unknown){return this.render.saveEditing(user.id,channelId,body);}
+
   @Get('channels/:channelId/render-projects')
   projects(
     @CurrentUser() user: AuthenticatedUser,

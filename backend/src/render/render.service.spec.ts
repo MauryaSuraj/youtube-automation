@@ -46,6 +46,7 @@ describe('RenderService', () => {
       queueDispatch: { create: jest.fn() },
     };
     const prisma = {
+      channelSettings:{findUnique:jest.fn().mockResolvedValue(null)},
       renderProject: { findFirst: jest.fn().mockResolvedValue({ id: 'project' }) },
       script: { findFirst: jest.fn().mockResolvedValue({ status: 'APPROVED', version: 1 }) },
       approval: { findFirst: jest.fn().mockResolvedValue({ status: 'APPROVED' }) },
@@ -75,6 +76,7 @@ describe('RenderService', () => {
       queueDispatch: { create: jest.fn().mockRejectedValue(new Error('Database unavailable')) },
     };
     const prisma = {
+      channelSettings:{findUnique:jest.fn().mockResolvedValue(null)},
       renderProject: { findFirst: jest.fn().mockResolvedValue({ id: 'project' }) },
       script: { findFirst: jest.fn().mockResolvedValue({ status: 'APPROVED', version: 1 }) },
       approval: { findFirst: jest.fn().mockResolvedValue({ status: 'APPROVED' }) },
@@ -200,7 +202,7 @@ describe('RenderService', () => {
       } as never)).rejects.toThrow('Timeline captured');
       const timeline = capture.mock.calls[0][3];
       expect(timeline.map((scene: { durationSeconds: number }) => scene.durationSeconds)).toEqual([24, 45, 13]);
-      expect(renderer['buildSrt'](timeline)).toContain('00:00:24,000 --> 00:01:09,000');
+      expect(renderer['buildSrt'](timeline)).toContain('00:00:24,000 --> 00:01:06,338'); // caption ends when measured narration ends, not at subsequent scene boundary
       expect(scenes.map((scene) => scene.durationSeconds)).toEqual([12, 45, 12]);
     } finally {
       if (previousRoot === undefined) delete process.env.MEDIA_STORAGE_PATH;

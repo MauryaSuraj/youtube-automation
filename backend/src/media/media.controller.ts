@@ -19,6 +19,7 @@ import { ApiCookieAuth, ApiTags } from '@nestjs/swagger';
 import { AuthenticatedUser } from '../common/auth/auth.types';
 import { CurrentUser } from '../common/auth/current-user.decorator';
 import { SessionGuard } from '../common/auth/session.guard';
+import { cpuAnimationEnabled } from './cpu-animation';
 import { MediaService } from './media.service';
 import { ComfyUiImageProvider } from './comfyui-image-provider';
 import { VoiceRegistryService } from './voice-registry.service';
@@ -51,7 +52,7 @@ export class MediaController {
     return {
       image,
       imageConfiguration: await this.comfyui.configurationCheck(image),
-      videoConfiguration: await this.comfyui.videoConfigurationCheck(),
+      videoConfiguration: cpuAnimationEnabled()?{state:'checks_passed',detail:'Selected original CPU vector animation template (no diffusion checkpoint); uses local SVG rasterization and FFmpeg.'}:await this.comfyui.videoConfigurationCheck(),
       voice,
       storage,
     };

@@ -42,7 +42,7 @@ interface RenderProject {
   imports: [ReactiveFormsModule, RouterLink],
   template: `
     <div class="page">
-      <header><p>VIDEO PRODUCTION</p><h1>Render Studio</h1></header>
+      <header><p>VIDEO PRODUCTION</p><h1>Render Studio</h1><a routerLink="/render-settings">Channel editing preferences</a></header>
       @if (selectedProject(); as selected) {
         <p>Project: <a routerLink="/video-projects" [queryParams]="{ projectId: selected.id }">{{ selected.title }}</a></p>
         @if (!selected.scriptId) { <p>This project has no script to render.</p> }

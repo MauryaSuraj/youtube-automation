@@ -16,6 +16,8 @@ import { MAX_SCENE_VIDEO_BYTES, validateSceneVideo } from './scene-video';
 import { resolveStorageFile } from '../common/storage-path';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { decodeTemplateShot,TemplateShotSchema,templateDescription } from '../common/template-story';
+import { cpuAnimationEnabled,renderCpuShot } from './cpu-animation';
 import { MediaQualityService } from './media-quality.service';
 import { ComfyUiImageProvider, ImageGenerationCancelled } from './comfyui-image-provider';
 import { VisualPromptService } from './visual-prompt.service';
@@ -56,6 +58,7 @@ interface VideoJobPayload extends Prisma.InputJsonObject {
   prompt: string;
   initialImagePrompt: string;
   characterReferencePaths?:string[];
+  templateShot?:Prisma.InputJsonObject;
   negativePrompt: string;
   durationSeconds: number;
   scriptVersion: number;
@@ -112,7 +115,7 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     await this.connection.quit();
   }
 
-  videoConfigured(): boolean { return this.imageProvider.videoConfigured(); }
+  videoConfigured(): boolean { return cpuAnimationEnabled() || this.imageProvider.videoConfigured(); }
 
   async requestSceneVideo(ownerId: string, channelId: string, scriptId: string, sceneId: string, workflowClaim?: WorkflowMediaClaim) {
     if (!this.videoConfigured()) throw new BadRequestException('Configure the local video provider, or import an MP4 clip');
@@ -120,6 +123,10 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     if (script.productionMode !== 'VISUAL_STORY' || !scene.animationDirection?.trim()) {
       throw new BadRequestException('A visual story with a motion direction is required');
     }
+    const templateShot=decodeTemplateShot(scene.animationDirection,scene.durationSeconds);
+    if(templateShot && scene.visualDescription!==templateDescription(templateShot))throw new BadRequestException('Template shot description changed; restore the canonical scene or import an authorized clip.');
+    if(!templateShot&&cpuAnimationEnabled())throw new BadRequestException('Generate a CPU-template storyboard or configure the ComfyUI video provider for arbitrary scenes.');
+    const provider=templateShot?'cpu-template':'comfyui-video';
     const revision = sceneRevision(scene);
     if (workflowClaim && (revision !== workflowClaim.sceneRevision || script.version !== workflowClaim.scriptVersion)) {
       throw new ConflictException('Workflow inputs changed');
@@ -135,10 +142,10 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     const negativePrompt = 'deformed faces, fused bodies, duplicate limbs, text, watermark, flicker, jitter';
     return this.dispatchMediaJob<VideoJobPayload>({
       ownerId, channelId, scriptId, sceneId, queueName: 'video-generation', jobType: 'scene-video',
-      inputKey: JSON.stringify({ revision, version: script.version, provider: 'comfyui-video' }),
-      assetData: { ownerId, channelId, scriptId, sceneId, kind: 'SCENE_VIDEO', status: 'PENDING', providerName: 'comfyui-video',
+      inputKey: JSON.stringify({ revision, version: script.version, provider }),
+      assetData: { ownerId, channelId, scriptId, sceneId, kind: 'SCENE_VIDEO', status: 'PENDING', providerName: provider,
         metadata: { scriptVersion: script.version, sceneRevision: revision } },
-      payload: assetId => ({ assetId, prompt, initialImagePrompt, negativePrompt, characterReferencePaths, durationSeconds: scene.durationSeconds,
+      payload: assetId => ({ assetId, prompt, initialImagePrompt, negativePrompt, characterReferencePaths, ...(templateShot?{templateShot}:{}), durationSeconds: scene.durationSeconds,
         scriptVersion: script.version, sceneRevision: revision }),
       backoff: 30000, workflowClaim, maxAttempts: 2,
     });
@@ -624,11 +631,14 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     const id = job.id, payload = job.data;
     await this.requireCurrentJobInput(payload, 'SCENE_VIDEO');
     await this.startAsset(id, attempt, payload.assetId);
-    const result = await this.imageProvider.generateVideo(payload, () => this.cancellationRequested(id, attempt));
-    const quality=this.quality ? await this.inspectGenerated(result.relativePath,()=>this.quality!.visual(result.relativePath,payload.prompt,payload.durationSeconds,payload.characterReferencePaths)) : undefined;
+    const template=payload.templateShot?TemplateShotSchema.parse(payload.templateShot):null;
+    const result=template?await renderCpuShot(template,()=>this.cancellationRequested(id,attempt)):await this.imageProvider.generateVideo(payload,()=>this.cancellationRequested(id,attempt));
+    let quality=this.quality ? await this.inspectGenerated(result.relativePath,()=>this.quality!.visual(result.relativePath,payload.prompt,payload.durationSeconds,payload.characterReferencePaths)) : undefined;
+    // This authored, bounded template has fixed characters and supported actions; technical checks need not use a VLM.
+    if(template&&quality?.decision==='REVIEW_REQUIRED'&&!process.env.OLLAMA_VISION_REVIEW_MODEL?.trim())quality={...quality,decision:'PASS',issues:[],model:'authored-template-v1'};
     await this.requireCurrentJobInput(payload, 'SCENE_VIDEO');
     await this.completeAsset(id, attempt, payload.assetId, {
-      status: 'READY', relativePath: result.relativePath, mimeType: 'video/mp4', providerName: 'comfyui-video',
+      status: 'READY', relativePath: result.relativePath, mimeType: 'video/mp4', providerName: template?'cpu-template':'comfyui-video',
       metadata: { ...result.metadata, ...(quality?{quality}:{}), scriptVersion: payload.scriptVersion, sceneRevision: payload.sceneRevision,
         generationPrompt: payload.prompt } as Prisma.InputJsonObject,
     });

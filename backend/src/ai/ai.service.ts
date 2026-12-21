@@ -12,6 +12,7 @@ import { TextGenerationResult } from './text-generation-provider.interface';
 import { GenerateScriptDto } from './dto/generate-script.dto';
 import { GeneratedScript, GeneratedScriptSchema, scriptQualityWarnings, validateScriptLanguage } from './script.schema';
 import { ModelRegistryService } from './model-registry.service';
+import { TemplatePlanSchema,encodeTemplateShot,templateDescription } from '../common/template-story';
 import { VisualStoryboardSchema } from '../common/visual-story';
 import { z } from 'zod';
 import { reviewStory, ContentQuality } from './content-quality';
@@ -288,6 +289,13 @@ export class AiService {
     idea?: { title: string; description: string } | null,
     sources?: Array<{ title: string | null; snippet: string | null; verified: boolean }>,
   ): string {
+    if(process.env.VISUAL_VIDEO_PROVIDER==='cpu-template')return [
+      'Create an original title and summary for a short, silent animated friendship story. This is a constrained original CPU animation template, not general video generation.',
+      'Two consistent protagonists are a cream rabbit and amber fox. A rabbit discovers an object on a high ledge, tries to retrieve it, the fox helps with a wooden step, they share and celebrate. Do not invent characters, actions or settings not supported by the template.',
+      'Choose setting meadow/snow/sunset and prop apple/star/gift. Return exactly six 3–5 second scenes with action discover, approach, struggle, help, share, celebrate in that order.',
+      'Write a natural, truthful title and summary in '+channel.language+'. Topic (adapt only if compatible): '+JSON.stringify(dto.topic),
+      'Return JSON title, summary, setting, prop, scenes[{action,durationSeconds}].',
+    ].join('\n');
     const duration = Math.max(9, Math.min(45, channel.defaultVideoDuration ?? 20));
     return [
       'Create an ORIGINAL silent visual story for a vertical animated short. No narration, dialogue, subtitles or on-screen text.',
@@ -302,6 +310,19 @@ export class AiService {
 
   private async generateVisualScript(request: { model: string; prompt: string; language: string }) {
     let lastError: unknown;
+    if(process.env.VISUAL_VIDEO_PROVIDER==='cpu-template'){
+      for(let attempt=0;attempt<2;attempt++){
+        const result=await this.ollama.generate({model:request.model,prompt:request.prompt+(attempt?'\nUse only allowed template actions in order.':''),formatSchema:z.toJSONSchema(TemplatePlanSchema) as Record<string,unknown>,temperature:.25,timeoutMs:180_000,numPredict:1500});
+        try{
+          const plan=TemplatePlanSchema.parse(JSON.parse(result.text));
+          return {result,parsed:{title:plan.title,summary:plan.summary,language:request.language,templateVersion:'rabbit-fox-v1',characterGuide:'Cream rabbit with teal scarf and amber fox with blue scarf; original flat vector design. Fixed setting and prop.',scenes:plan.scenes.map((s,i)=>{
+            const shot={...s,setting:plan.setting,prop:plan.prop};
+            return {sceneNumber:i+1,sceneTitle:s.action,durationSeconds:s.durationSeconds,narration:'',visualDescription:templateDescription(shot),motionPrompt:encodeTemplateShot(shot)};
+          })}};
+        }catch(error){lastError=error;}
+      }
+      throw new BadRequestException('CPU template storyboard failed validation: '+String(lastError));
+    }
     for (let attempt = 0; attempt < 2; attempt++) {
       const result = await this.ollama.generate({
         model: request.model, prompt: request.prompt + (attempt ? '\nCorrect invalid JSON, missing motion, or shot duration. Follow schema strictly.' : ''),

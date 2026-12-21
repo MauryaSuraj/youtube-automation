@@ -12,6 +12,7 @@ import { isApprovedAsset, isCurrentAsset, sceneRevision } from '../common/produc
 import { MediaService } from '../media/media.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { mediaRequirement, requiredMediaKinds } from '../common/visual-story';
+import { EditingSnapshotSchema } from '../render/editing';
 import { RenderManifestSchema, selectRenderManifest } from '../render/render-manifest';
 import { PublicationService } from '../publishing/publication.service';
 import { RenderService } from '../render/render.service';
@@ -25,9 +26,10 @@ const mediaInput = storyboardInput.extend({
   scenes: z.array(z.object({ id: z.string().uuid(), revision: z.string().min(1) })).min(1),
   manifest: RenderManifestSchema.optional(),
   aspectRatio: z.enum(['9:16', '16:9']).optional(),
+  editing:EditingSnapshotSchema.optional(),
 });
 const renderOutput = z.object({ renderProjectId: z.string().uuid(), renderJobId: z.string().uuid(),
-  manifest: RenderManifestSchema.optional(), aspectRatio: z.enum(['9:16', '16:9']).optional() });
+  manifest: RenderManifestSchema.optional(), aspectRatio: z.enum(['9:16', '16:9']).optional(),editing:EditingSnapshotSchema.optional() });
 
 @Injectable()
 export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy {
@@ -336,7 +338,7 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
                 message: (error instanceof Error ? error.message : 'Preview inputs changed') + '; cancel and restart the workflow.' },
             });
           }
-          return this.enqueueStage(transaction, workflowId, 'FINAL_RENDER', { ...input, manifest: output.manifest, aspectRatio: output.aspectRatio });
+          return this.enqueueStage(transaction, workflowId, 'FINAL_RENDER', { ...input, manifest: output.manifest, aspectRatio: output.aspectRatio, ...(output.editing?{editing:output.editing}:{}) });
         }
         if (final && this.publication) {
           return this.enqueueStage(transaction, workflowId, 'SEO', { renderProjectId: output.renderProjectId, scriptVersion: script.version });

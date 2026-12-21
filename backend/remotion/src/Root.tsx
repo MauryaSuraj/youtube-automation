@@ -10,6 +10,7 @@ export interface SceneInput {
   imagePath?: string;
   audioPath?: string;
   subtitleText?: string;
+  captionCues?:Array<{text:string;start:number;end:number}>;
 }
 
 export interface SceneVideoProps {
@@ -18,6 +19,7 @@ export interface SceneVideoProps {
   width: number;
   height: number;
   fps: number;
+  editing?:{captions:boolean;transition:'fade'|'cut';animateStills:boolean};
 }
 
 export const RemotionRoot: React.FC = () => {

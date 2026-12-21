@@ -16,6 +16,7 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { isApprovedAsset, requireApprovedScript, sceneRevision } from '../common/production-prerequisites';
 import { renderVisualStory, probeSceneVideo } from '../media/scene-video';
+import { audioLibrary,captionCues,defaultEditing,EditingConfigSchema,EditingSnapshot,EditingSnapshotSchema,freezeEditing,mixEditingAudio } from './editing';
 import { RenderManifest, selectRenderManifest } from './render-manifest';
 import { requiredMediaKinds } from '../common/visual-story';
 import { QueueDispatchService } from '../queue/queue-dispatch.service';
@@ -27,6 +28,7 @@ interface RenderJobPayload {
   channelId: string;
   scriptVersion?: number;
   manifest?: RenderManifest;
+  editing?:EditingSnapshot;
 }
 
 type TimelineScene = {
@@ -35,6 +37,8 @@ type TimelineScene = {
   durationSeconds: number;
   narration: string;
   subtitleText: string;
+  captionCues?:ReturnType<typeof captionCues>;
+  audioDuration?:number;
   imagePath?: string;
   audioPath?: string;
   videoPath?: string;
@@ -73,6 +77,31 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
   async onModuleDestroy(): Promise<void> {
     await this.worker?.close();
     await this.connection.quit();
+  }
+
+  async editingSettings(ownerId:string,channelId:string) {
+    const channel=await this.prisma.channel.findFirst({where:{ownerId,id:channelId},include:{settings:true}});
+    if(!channel)throw new NotFoundException('Channel not found');
+    const config=(channel.settings?.aiPromptConfig as {renderEditing?:unknown}|null)?.renderEditing;
+    return {config:EditingConfigSchema.parse(config??{}),tracks:await audioLibrary()};
+  }
+  async saveEditing(ownerId:string,channelId:string,body:unknown){
+    const parsed=EditingConfigSchema.safeParse(body);
+    if(!parsed.success)throw new ConflictException(parsed.error.message);
+    await freezeEditing(parsed.data);
+    await this.prisma.$transaction(async tx=>{
+      const channel=await tx.channel.findFirst({where:{id:channelId,ownerId},include:{settings:true}});
+      if(!channel)throw new NotFoundException('Channel not found');
+      const prior=channel.settings?.aiPromptConfig;
+      const config={...(prior&&typeof prior==='object'&&!Array.isArray(prior)?prior:{}),renderEditing:parsed.data};
+      await tx.channelSettings.upsert({where:{channelId},create:{channelId,aiPromptConfig:config},update:{aiPromptConfig:config}});
+    },{isolationLevel:Prisma.TransactionIsolationLevel.Serializable});
+    return this.editingSettings(ownerId,channelId);
+  }
+  private async editingSnapshot(channelId:string){
+    const settings=await this.prisma.channelSettings.findUnique({where:{channelId},select:{aiPromptConfig:true}});
+    const config=(settings?.aiPromptConfig as {renderEditing?:unknown}|null)?.renderEditing;
+    return config?freezeEditing(config):undefined;
   }
 
   async projects(ownerId: string, channelId: string) {
@@ -130,6 +159,7 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
     if (project.workflowManaged) throw new ConflictException('Restart the production workflow to retry this managed render');
     const script = await requireApprovedScript(this.prisma, ownerId, channelId, project.scriptId);
 
+    const editing=await this.editingSnapshot(channelId);
     const correlationId = randomUUID();
     const queueJobId = randomUUID();
     const record = await this.prisma.$transaction(async (transaction) => {
@@ -154,7 +184,7 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
           queueName: 'video-render',
           queueJobId,
           jobName: 'render-project',
-          payload: { projectId, ownerId, channelId, scriptVersion: script.version },
+          payload: { projectId, ownerId, channelId, scriptVersion: script.version, ...(editing?{editing}:{}) },
           maxAttempts: 1,
         },
       });
@@ -166,11 +196,12 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
 
   async enqueueWorkflowRender(
     ownerId: string, channelId: string, claim: WorkflowClaim,
-    input: { scriptId: string; scriptVersion: number; scenes: Array<{ id: string; revision: string }>; manifest?: RenderManifest; aspectRatio?: '9:16' | '16:9' },
+    input: { scriptId: string; scriptVersion: number; scenes: Array<{ id: string; revision: string }>; manifest?: RenderManifest; aspectRatio?: '9:16' | '16:9'; editing?:EditingSnapshot },
     final: boolean,
   ) {
     const queueJobId = randomUUID();
     const stage = final ? 'FINAL_RENDER' : 'RENDER';
+    const editing=final?input.editing:await this.editingSnapshot(channelId);
     const result = await this.prisma.$transaction(async (transaction) => {
       await lockWorkflowClaim(transaction, claim, stage);
       const script = await requireApprovedScript(transaction, ownerId, channelId, input.scriptId);
@@ -214,10 +245,10 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
       await transaction.queueDispatch.create({
         data: {
           renderJobId: job.id, queueName: 'video-render', queueJobId, jobName: 'render-project',
-          payload: { projectId: project.id, ownerId, channelId, scriptVersion: script.version, manifest }, maxAttempts: 1,
+          payload: { projectId: project.id, ownerId, channelId, scriptVersion: script.version, manifest, ...(editing?{editing}:{}) }, maxAttempts: 1,
         },
       });
-      await completeWorkflowStage(transaction, claim, stage, { renderProjectId: project.id, renderJobId: job.id, manifest, aspectRatio }, {
+      await completeWorkflowStage(transaction, claim, stage, { renderProjectId: project.id, renderJobId: job.id, manifest, aspectRatio, ...(editing?{editing}:{}) }, {
         status: 'WAITING_RENDER', stage: final ? 'FINAL_RENDERING' : 'PREVIEW_RENDER',
         message: `${final ? 'Final' : 'Preview'} render queued; Render Studio verifies its files and quality.`,
       });
@@ -362,6 +393,7 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
     timeline: TimelineScene[],
     publicDir: string,
     outputPath: string,
+    editing=defaultEditing(),
   ): Promise<void> {
     const bundleModule = await import('@remotion/bundler');
     const rendererModule = await import('@remotion/renderer');
@@ -380,7 +412,7 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
         scenes: timeline,
         width: project.width,
         height: project.height,
-        fps: project.fps,
+        fps: project.fps, editing,
       },
     });
     await rendererModule.renderMedia({
@@ -397,22 +429,18 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
         scenes: timeline,
         width: project.width,
         height: project.height,
-        fps: project.fps,
+        fps: project.fps, editing,
       },
     });
   }
 
   private buildSrt(timeline: TimelineScene[]): string {
     let cursor = 0;
-    return timeline.map((scene, index) => {
-      const start = cursor;
-      cursor += scene.durationSeconds;
-      return [
-        String(index + 1),
-        `${this.formatSrtTime(start)} --> ${this.formatSrtTime(cursor)}`,
-        scene.subtitleText || scene.narration,
-        '',
-      ].join('\n');
+    let index=0;
+    return timeline.flatMap(scene=>{
+      const start=cursor;cursor+=scene.durationSeconds;
+      const cues=scene.captionCues??[{text:scene.subtitleText||scene.narration,start:0,end:scene.durationSeconds}];
+      return cues.map(cue=>[String(++index),`${this.formatSrtTime(start+cue.start)} --> ${this.formatSrtTime(start+cue.end)}`,cue.text,''].join('\n'));
     }).join('\n');
   }
 
@@ -563,6 +591,7 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
       if (!scenes.length) throw new Error('Script has no scene breakdown');
 
       const visualStory = script.productionMode === 'VISUAL_STORY';
+      const editing=payload.editing?EditingSnapshotSchema.parse(payload.editing):await freezeEditing({});
       const manifest = payload.manifest;
       if (manifest && (manifest.length !== scenes.length || scenes.some((scene, index) =>
           scene.id !== manifest[index].sceneId || sceneRevision(scene) !== manifest[index].revision))) {
@@ -642,6 +671,10 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
         const audioName = `scene-${scene.sceneNumber}${path.extname(audioSource)}`;
         await fs.copyFile(imageSource, path.join(publicDir, 'images', imageName));
         await fs.copyFile(audioSource, path.join(publicDir, 'audio', audioName));
+        for(const [asset,copy] of [[image,path.join(publicDir,'images',imageName)],[voice,path.join(publicDir,'audio',audioName)]] as const){
+          const expected=(asset.metadata as {sha256?:string}|null)?.sha256;
+          if(expected&&createHash('sha256').update(await fs.readFile(copy)).digest('hex')!==expected)throw new Error('Approved media changed on disk; regenerate and review');
+        }
 
         timeline.push({
           sceneNumber: scene.sceneNumber,
@@ -651,6 +684,7 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
           durationSeconds: Math.max(scene.durationSeconds, Math.ceil(audioDuration)),
           narration: scene.narration,
           subtitleText: scene.subtitleText ?? scene.narration,
+          audioDuration,captionCues:captionCues(scene.subtitleText??scene.narration,audioDuration),
           imagePath: `images/${imageName}`,
           audioPath: `audio/${audioName}`,
           ...(image.id ? { imageAssetId: image.id } : {}),
@@ -666,17 +700,11 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
       const remotionTempPath = path.join(outputDir, '.remotion-output.mp4');
       const mp4Path = path.join(outputDir, 'output.mp4');
       if (visualStory) await renderVisualStory(timeline, project, publicDir, remotionTempPath);
-      else await this.renderWithRemotion(project, timeline, publicDir, remotionTempPath);
+      else await this.renderWithRemotion(project, timeline, publicDir, remotionTempPath,editing.config);
       await this.updateProgress(job, attempt, 85);
 
-      await this.runFfmpeg([
-        '-y',
-        '-i',
-        remotionTempPath,
-        '-c', 'copy',
-        '-movflags', '+faststart',
-        mp4Path,
-      ]);
+      if(editing.config.music||editing.config.cue)await mixEditingAudio(remotionTempPath,mp4Path,timeline,!visualStory,editing);
+      else await this.runFfmpeg(['-y','-i',remotionTempPath,'-c','copy','-movflags','+faststart',mp4Path]);
 
       await this.runFfmpeg(['-v', 'error', '-xerror', '-i', mp4Path, '-f', 'null', '-']);
       const ffprobe = await this.runFfprobe([
@@ -690,7 +718,7 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
       ]);
       const quality = this.evaluateQuality(
         ffprobe, project.width, project.height, project.fps,
-        timeline.reduce((total, scene) => total + scene.durationSeconds, 0), !visualStory,
+        timeline.reduce((total, scene) => total + scene.durationSeconds, 0), !visualStory||!!editing.config.music||!!(editing.config.cue&&timeline.length>1),
       );
       if (!quality.passed) throw new Error('Rendered video failed quality checks');
 

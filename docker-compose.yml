@@ -32,6 +32,7 @@ services:
       SPEECH_REVIEW_URL: ${SPEECH_REVIEW_URL:-}
       OLLAMA_EDITING_MODEL: ${OLLAMA_EDITING_MODEL:-}
       OLLAMA_VISUAL_PROMPT_MODEL: ${OLLAMA_VISUAL_PROMPT_MODEL:-}
+      VISUAL_VIDEO_PROVIDER: ${VISUAL_VIDEO_PROVIDER:-comfyui}
       COMFYUI_ENABLED: ${COMFYUI_ENABLED:-false}
       COMFYUI_BASE_URL: http://comfyui:8188
       COMFYUI_VIDEO_WORKFLOW_PATH: ${COMFYUI_VIDEO_WORKFLOW_PATH:-}
@@ -49,6 +50,7 @@ services:
       PIPER_HTTP_URL: ${PIPER_HTTP_URL:-}
       PIPER_EXECUTABLE_PATH: ${PIPER_EXECUTABLE_PATH:-}
       PIPER_VOICE_MODEL_PATH: ${PIPER_VOICE_MODEL_PATH:-}
+      EDITING_AUDIO_PATH: /data/editing-audio
       MEDIA_STORAGE_PATH: /data/storage
       CORS_ORIGIN: ${CORS_ORIGIN:-http://127.0.0.1:4200,http://localhost:4200}
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
@@ -59,6 +61,7 @@ services:
       - "127.0.0.1:${BACKEND_PORT:-3000}:3000"
     volumes:
       - media_storage:/data/storage
+      - ./editing-audio:/data/editing-audio:ro
       - ./comfyui-workflows:/data/comfyui/workflows:ro
     depends_on:
       postgres:

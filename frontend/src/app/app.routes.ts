@@ -9,6 +9,7 @@ export const routes: Routes = [
   { path: 'calendar', loadComponent: () => import('./pages/calendar-page.component').then(m => m.CalendarPageComponent) },
   { path: 'studio', loadComponent: () => import('./pages/studio-page.component').then(m => m.StudioPageComponent) },
   { path: 'characters', loadComponent: () => import('./pages/characters-page.component').then(m => m.CharactersPageComponent) },
+  { path: 'render-settings', loadComponent: () => import('./pages/render-settings-page.component').then(m => m.RenderSettingsPageComponent) },
   { path: 'production', loadComponent: () => import('./pages/production-page.component').then(m => m.ProductionPageComponent) },
   { path: 'media', loadComponent: () => import('./pages/media-page.component').then(m => m.MediaPageComponent) },
   { path: 'approvals', loadComponent: () => import('./pages/approvals-page.component').then(m => m.ApprovalsPageComponent) },
