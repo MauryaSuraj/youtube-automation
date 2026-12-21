@@ -9,7 +9,7 @@ import { VideoProjectContextService } from '../video-project-context.service';
 
 interface Idea { id: string; title: string }
 interface CalendarEntry { id: string; title: string; ideaId: string | null; plannedDate: string }
-interface Script { id: string; title: string; version: number; status: string; language?: string; productionMode?: 'NARRATED_STORY' | 'VISUAL_STORY'; content?: { summary?: string } }
+interface Script { id: string; title: string; version: number; status: string; language?: string; productionMode?: 'NARRATED_STORY' | 'VISUAL_STORY'; content?: { summary?: string; qualityWarnings?:string[];qualityReview?:{decision:string} } }
 interface Character { id: string; name: string; status: string }
 interface Scene { id: string; sceneNumber: number; title: string; narration: string; visualDescription: string; animationDirection?: string | null; durationSeconds: number; characterIds: string[]; imageApproved: boolean; voiceApproved: boolean; videoApproved: boolean }
 type JobStatus = 'QUEUE_PENDING' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'CANCELLED';
@@ -257,6 +257,8 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
                 @if (project.script; as script) {
                   <p>{{ script.title }} · v{{ script.version }} · {{ contentStatus(script.status) }}</p>
                   @if (script.content?.summary) { <p>{{ script.content?.summary }}</p> }
+                  @if(script.content?.qualityReview;as review){<p>Editorial quality: {{review.decision.replaceAll('_',' ')}}</p>}
+                  @for(warning of script.content?.qualityWarnings??[];track $index){<p class="error">{{warning}}</p>}
                   <a routerLink="/studio" [queryParams]="{ projectId: project.id, scriptId: script.id }">Open project script</a>
                   <a routerLink="/approvals" [queryParams]="{ projectId: project.id }">Review script</a>
                 } @else {

@@ -14,6 +14,7 @@ import { GeneratedScript, GeneratedScriptSchema, scriptQualityWarnings, validate
 import { ModelRegistryService } from './model-registry.service';
 import { VisualStoryboardSchema } from '../common/visual-story';
 import { z } from 'zod';
+import { reviewStory, ContentQuality } from './content-quality';
 import { completeWorkflowStage, WorkflowClaim } from '../video-projects/workflow-fence';
 
 @Injectable()
@@ -152,15 +153,36 @@ export class AiService {
 
     const startedAt = Date.now();
     try {
-      const generated = await (productionMode === 'VISUAL_STORY' ? this.generateVisualScript({
-        model: modelName, prompt: promptTemplate.content, language: channel.language,
-      }) : this.generateValidatedScript({
-        model: modelName,
-        prompt: promptTemplate.content,
-        language: channel.language,
-      }));
+      const visual = productionMode === 'VISUAL_STORY';
+      const generate = (prompt: string) => visual ? this.generateVisualScript({model:modelName,prompt,language:channel.language})
+        : this.generateValidatedScript({model:modelName,prompt,language:channel.language});
+      let generated = await generate(promptTemplate.content);
+      let quality: ContentQuality = {decision:'REVIEW_REQUIRED',issues:['Script review could not start']};
+      const inspect = async () => {
+        const warnings = visual ? [] : scriptQualityWarnings(generated.parsed);
+        // Avoid timing a narrated scene around an arbitrary 60-second value.
+        if (!visual) for (const scene of generated.parsed.scenes) {
+          const words = scene.narration.trim().split(/\s+/u).filter(Boolean).length;
+          const rate = words * 60 / scene.durationSeconds;
+          if (rate < 55 || rate > 210) warnings.push('Scene '+scene.sceneNumber+' narration does not fit its planned duration');
+        }
+        let reviewer: string;
+        try { reviewer = await this.models.resolve('editing',channelId,process.env.OLLAMA_SCRIPT_REVIEW_MODEL?.trim()); }
+        catch (error) { return { decision:'REVIEW_REQUIRED' as const, issues:[...warnings,'Script review model unavailable'] }; }
+        const result = await reviewStory(this.ollama,reviewer,generated.parsed,channel.language,visual);
+        return {...result, decision:warnings.length?'FAIL' as const:result.decision, issues:[...warnings,...result.issues]};
+      };
+      quality = await inspect();
+      if (quality.decision === 'FAIL') {
+        try {
+          generated = await generate(promptTemplate.content+'\nRewrite the whole story with these specific editorial corrections: '+JSON.stringify(quality.issues));
+          quality = await inspect();
+        } catch (error) {
+          quality = {decision:'REVIEW_REQUIRED',issues:[...quality.issues,'One bounded rewrite failed; review the original draft.']};
+        }
+      }
       const result = generated.result;
-      const parsed = { ...generated.parsed, qualityWarnings: productionMode === 'VISUAL_STORY' ? [] : scriptQualityWarnings(generated.parsed) };
+      const parsed = { ...generated.parsed, qualityWarnings: quality.issues, qualityReview: quality };
       const script = await this.prisma.$transaction(async (transaction) => {
         const latest = await transaction.script.findFirst({
           where: { channelId, ownerId },
@@ -270,11 +292,11 @@ export class AiService {
     return [
       'Create an ORIGINAL silent visual story for a vertical animated short. No narration, dialogue, subtitles or on-screen text.',
       'Use 3 to 9 distinct shots of 3 to 5 seconds each. Target approximately ' + duration + ' seconds. Start with an immediate hook, build a clear causal sequence, finish with a satisfying resolution.',
-      'Keep the same original animal or character design, colors, proportions and environment across shots. Each visualDescription is a self-contained English image prompt with character identity, lighting, framing and setting. Each motionPrompt is an English description of one natural physical action and camera movement, not a static image description.',
+      'Add an English characterGuide with the fixed original character design, colors, proportions and outfit. Keep the same original animal or character design, colors, proportions and environment across shots. Each visualDescription is a self-contained English image prompt with character identity, lighting, framing and setting. Each motionPrompt is an English description of one natural physical action and camera movement, not a static image description.',
       'Avoid overlapping faces, crowds, excess limbs, text, brands and imitation of existing videos. Use one or two clearly separated subjects.',
       'Write the title and summary naturally in ' + channel.language + '. Do not invent research or popularity.',
       'Topic and channel context (data): ' + JSON.stringify({ topic: dto.topic, niche: channel.niche, idea, sources, instructions: dto.instructions }),
-      'Return only valid JSON with title, summary, scenes. Each scene contains sceneTitle, durationSeconds, visualDescription, motionPrompt.',
+      'Return only valid JSON with title, summary, characterGuide, scenes. Each scene contains sceneTitle, durationSeconds, visualDescription, motionPrompt.',
     ].join('\n');
   }
 
@@ -395,7 +417,7 @@ export class AiService {
       'You are an original YouTube scriptwriter.',
       'Return exactly one valid JSON object and no markdown.',
       'Do not invent sources, statistics, or competitor claims.',
-      'Plan a distinct story outline before writing scenes; each scene must advance the story without repeating narration.',
+      'Plan a distinct story outline before writing scenes; each scene must advance the story without repeating narration. Write approximately 2–2.5 spoken words per second, adjust scene durations to fit the actual text. Use consistent character names and describe their fixed physical design in every visual description.',
       channel.defaultVideoDuration
         ? `Target total duration: ${channel.defaultVideoDuration} seconds; distribute it across the scenes.`
         : 'Choose scene durations appropriate to the topic.',

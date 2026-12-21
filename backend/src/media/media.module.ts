@@ -1,3 +1,4 @@
+import { MediaQualityService } from './media-quality.service';
 import { Module } from '@nestjs/common';
 import { MediaController } from './media.controller';
 import { MediaService } from './media.service';
@@ -15,6 +16,7 @@ import { HealthModule } from '../health/health.module';
   imports: [AiModule, HealthModule],
   providers: [
     MediaService,
+    MediaQualityService,
     ComfyUiImageProvider,
     EspeakVoiceProvider,
     VisualPromptService,

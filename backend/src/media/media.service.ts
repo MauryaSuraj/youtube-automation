@@ -5,6 +5,7 @@ import {
   NotFoundException,
   OnModuleDestroy,
   OnModuleInit,
+  Optional,
 } from '@nestjs/common';
 import { Worker, Job, UnrecoverableError } from 'bullmq';
 import Redis from 'ioredis';
@@ -15,6 +16,7 @@ import { MAX_SCENE_VIDEO_BYTES, validateSceneVideo } from './scene-video';
 import { resolveStorageFile } from '../common/storage-path';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { MediaQualityService } from './media-quality.service';
 import { ComfyUiImageProvider, ImageGenerationCancelled } from './comfyui-image-provider';
 import { VisualPromptService } from './visual-prompt.service';
 import { VoiceRegistryService } from './voice-registry.service';
@@ -53,6 +55,7 @@ interface VideoJobPayload extends Prisma.InputJsonObject {
   assetId: string;
   prompt: string;
   initialImagePrompt: string;
+  characterReferencePaths?:string[];
   negativePrompt: string;
   durationSeconds: number;
   scriptVersion: number;
@@ -72,6 +75,7 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     private readonly voices: VoiceRegistryService,
     private readonly visualPrompts: VisualPromptService,
     private readonly dispatcher: QueueDispatchService,
+    @Optional() private readonly quality?: MediaQualityService,
   ) {
     this.connection = new Redis({
       host: process.env.REDIS_HOST ?? '127.0.0.1',
@@ -120,8 +124,13 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     if (workflowClaim && (revision !== workflowClaim.sceneRevision || script.version !== workflowClaim.scriptVersion)) {
       throw new ConflictException('Workflow inputs changed');
     }
-    const initialImagePrompt = scene.imagePrompt || scene.visualDescription;
-    const prompt = scene.visualDescription + '. Motion: ' + scene.animationDirection +
+    const guide=(script.content as {characterGuide?:string})?.characterGuide;
+    const identity=typeof guide==='string'?' Character guide: '+guide:'';
+    const initialImagePrompt = (scene.imagePrompt || scene.visualDescription)+identity;
+    const characters=scene.characterIds.length?await this.prisma.character.findMany({where:{ownerId,channelId,id:{in:scene.characterIds}},include:{versions:{where:{approved:true},orderBy:{version:'desc'},take:1,include:{assets:true}}}}):[];
+    const characterReferencePaths=characters.flatMap(c=>c.versions[0]?.assets??[]).filter(a=>a.relativePath).map(a=>a.relativePath);
+
+    const prompt = scene.visualDescription + identity + '. Motion: ' + scene.animationDirection +
       '. Consistent character appearance, natural motion, clear anatomy, cinematic vertical framing.';
     const negativePrompt = 'deformed faces, fused bodies, duplicate limbs, text, watermark, flicker, jitter';
     return this.dispatchMediaJob<VideoJobPayload>({
@@ -129,9 +138,9 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
       inputKey: JSON.stringify({ revision, version: script.version, provider: 'comfyui-video' }),
       assetData: { ownerId, channelId, scriptId, sceneId, kind: 'SCENE_VIDEO', status: 'PENDING', providerName: 'comfyui-video',
         metadata: { scriptVersion: script.version, sceneRevision: revision } },
-      payload: assetId => ({ assetId, prompt, initialImagePrompt, negativePrompt, durationSeconds: scene.durationSeconds,
+      payload: assetId => ({ assetId, prompt, initialImagePrompt, negativePrompt, characterReferencePaths, durationSeconds: scene.durationSeconds,
         scriptVersion: script.version, sceneRevision: revision }),
-      backoff: 30000, workflowClaim, maxAttempts: 1,
+      backoff: 30000, workflowClaim, maxAttempts: 2,
     });
   }
 
@@ -559,6 +568,17 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
+  private async inspectGenerated(relativePath:string, inspect:()=>Promise<Awaited<ReturnType<MediaQualityService['visual']>>>) {
+    try {
+      const quality=await inspect();
+      if(quality.decision==='FAIL')throw new Error('Quality review rejected asset: '+quality.issues.join('; '));
+      return quality;
+    } catch(error) {
+      try { await fs.rm(await resolveStorageFile(process.env.MEDIA_STORAGE_PATH??path.resolve(process.cwd(),'../storage'),relativePath),{force:true}); }catch{}
+      throw error;
+    }
+  }
+
   private async processImageJob(job: Job<ImageJobPayload>, attempt: number): Promise<string> {
     if (!job.id) throw new Error('Media job ID is missing');
     const jobId = job.id;
@@ -576,6 +596,8 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
       seed: payload.seed,
     }, () => this.cancellationRequested(jobId, attempt));
 
+    const quality=this.quality ? await this.inspectGenerated(result.relativePath,()=>this.quality!.visual(result.relativePath,payload.prompt,undefined,payload.characterReferencePaths)) : undefined;
+    await this.requireCurrentJobInput(payload, 'SCENE_IMAGE');
     await job.updateProgress(90);
     await this.completeAsset(job.id, attempt, payload.assetId, {
         status: 'READY',
@@ -585,11 +607,11 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
         providerModel: result.providerModel,
         metadata: {
           ...result.metadata,
+          ...(quality?{quality,sha256:quality.sha256}:{}),
           generationPrompt: payload.prompt,
           promptInstructions: payload.promptInstructions ?? null,
           promptModel: payload.promptModel ?? null,
           characterReferencePaths: payload.characterReferencePaths,
-          referenceConditioning: false,
           scriptVersion: payload.scriptVersion ?? null,
           sceneRevision: payload.sceneRevision ?? null,
         } as never,
@@ -603,11 +625,12 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     await this.requireCurrentJobInput(payload, 'SCENE_VIDEO');
     await this.startAsset(id, attempt, payload.assetId);
     const result = await this.imageProvider.generateVideo(payload, () => this.cancellationRequested(id, attempt));
+    const quality=this.quality ? await this.inspectGenerated(result.relativePath,()=>this.quality!.visual(result.relativePath,payload.prompt,payload.durationSeconds,payload.characterReferencePaths)) : undefined;
     await this.requireCurrentJobInput(payload, 'SCENE_VIDEO');
     await this.completeAsset(id, attempt, payload.assetId, {
       status: 'READY', relativePath: result.relativePath, mimeType: 'video/mp4', providerName: 'comfyui-video',
-      metadata: { ...result.metadata, scriptVersion: payload.scriptVersion, sceneRevision: payload.sceneRevision,
-        generationPrompt: payload.prompt },
+      metadata: { ...result.metadata, ...(quality?{quality}:{}), scriptVersion: payload.scriptVersion, sceneRevision: payload.sceneRevision,
+        generationPrompt: payload.prompt } as Prisma.InputJsonObject,
     });
     return result.relativePath;
   }
@@ -622,6 +645,8 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     const provider = await this.voices.select(payload.language, payload.providerName ?? 'espeak-ng');
     const result = await provider.generate(payload);
 
+    const quality=this.quality ? await this.inspectGenerated(result.relativePath,()=>this.quality!.audio(result.relativePath,payload.text,payload.language,provider.name)) : undefined;
+    await this.requireCurrentJobInput(payload, 'VOICE_AUDIO');
     await job.updateProgress(90);
     await this.completeAsset(job.id, attempt, payload.assetId, {
         status: 'READY',
@@ -631,6 +656,7 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
         providerModel: result.providerModel,
         metadata: {
           ...result.metadata,
+          ...(quality?{quality,sha256:quality.sha256}:{}),
           scriptVersion: payload.scriptVersion ?? null,
           sceneRevision: payload.sceneRevision ?? null,
         } as never,

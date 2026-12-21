@@ -27,6 +27,9 @@ services:
       OLLAMA_TEXT_MODEL: ${OLLAMA_TEXT_MODEL:-}
       OLLAMA_RESEARCH_MODEL: ${OLLAMA_RESEARCH_MODEL:-}
       OLLAMA_SCRIPT_MODEL: ${OLLAMA_SCRIPT_MODEL:-}
+      OLLAMA_SCRIPT_REVIEW_MODEL: ${OLLAMA_SCRIPT_REVIEW_MODEL:-}
+      OLLAMA_VISION_REVIEW_MODEL: ${OLLAMA_VISION_REVIEW_MODEL:-}
+      SPEECH_REVIEW_URL: ${SPEECH_REVIEW_URL:-}
       OLLAMA_EDITING_MODEL: ${OLLAMA_EDITING_MODEL:-}
       OLLAMA_VISUAL_PROMPT_MODEL: ${OLLAMA_VISUAL_PROMPT_MODEL:-}
       COMFYUI_ENABLED: ${COMFYUI_ENABLED:-false}
@@ -173,6 +176,15 @@ services:
       retries: 5
       start_period: 90s
 
+  speech-review:
+    build: ./services/speech-review
+    profiles: ["speech-review"]
+    environment:
+      WHISPER_MODEL: ${WHISPER_MODEL:-small}
+    volumes:
+      - whisper_models:/models
+    networks: [creator-net]
+
 networks:
   creator-net:
     name: ai-creator-net
@@ -184,3 +196,4 @@ volumes:
   ollama_data:
   comfyui_data:
   media_storage:
+  whisper_models:

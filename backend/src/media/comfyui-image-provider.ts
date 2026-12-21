@@ -8,6 +8,7 @@ import {
   ImageGenerationResult,
 } from './providers';
 import { prepareVideoWorkflow, VideoWorkflowRequest } from './video-workflow';
+import { resolveStorageFile } from '../common/storage-path';
 import { MAX_SCENE_VIDEO_BYTES, validateSceneVideo } from './scene-video';
 import { createHash } from 'node:crypto';
 import { GpuExecutionFinishedError, GpuSchedulerService } from '../redis/gpu-scheduler.service';
@@ -67,7 +68,7 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     let prepared: ReturnType<ComfyUiImageProvider['prepareWorkflow']>;
     try {
       const raw = await fs.readFile(workflowPath, 'utf8');
-      prepared = this.prepareWorkflow(JSON.parse(raw), { prompt: 'Configuration check' });
+      prepared = this.prepareWorkflow(JSON.parse(raw), { prompt: 'Configuration check',referenceFilename:'reference.png' });
     } catch (error) {
       return {
         state: 'blocked',
@@ -229,7 +230,15 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     let settings: Record<string, string | number | boolean>;
     try {
       const raw = await fs.readFile(workflowPath, 'utf8');
-      ({ workflow, settings } = this.prepareWorkflow(JSON.parse(raw), request));
+      const preview=this.prepareWorkflow(JSON.parse(raw),{...request,referenceFilename:'reference.png'});
+      let referenceFilename:string|undefined;
+      if(preview.settings.referenceConditioning){
+        const referencePath=request.characterReferencePaths?.[0];
+        if(!referencePath)throw new Error('Reference-conditioned workflow requires an approved character reference image');
+        const reference=await resolveStorageFile(process.env.MEDIA_STORAGE_PATH??path.resolve(process.cwd(),'../storage'),referencePath);
+        referenceFilename=await this.uploadImage(reference);
+      }
+      ({ workflow, settings } = this.prepareWorkflow(JSON.parse(raw), {...request,referenceFilename}));
     } catch (error) {
       throw new ServiceUnavailableException(
         `Unable to load ComfyUI workflow: ${error instanceof Error ? error.message : 'Unknown error'}`,
@@ -252,7 +261,7 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
       metadata: {
         promptId: submitted.prompt_id,
         ...settings,
-        referenceConditioning: false,
+        referenceConditioning: settings.referenceConditioning === true,
       },
     };
   }
@@ -275,7 +284,7 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     } catch (error) { return { state: 'blocked', detail: error instanceof Error ? error.message : String(error) }; }
   }
 
-  async generateVideo(request: VideoWorkflowRequest & { initialImagePrompt: string }, cancelled: () => Promise<boolean>) {
+  async generateVideo(request: VideoWorkflowRequest & { initialImagePrompt: string;characterReferencePaths?:string[] }, cancelled: () => Promise<boolean>) {
     if (!this.videoConfigured()) throw new ServiceUnavailableException('Local video workflow is not configured; import a clip instead');
     const rawText = await fs.readFile(process.env.COMFYUI_VIDEO_WORKFLOW_PATH!, 'utf8');
     const raw = JSON.parse(rawText);
@@ -285,19 +294,12 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     let imageFilename: string | undefined;
     if (check.settings.referenceConditioning) {
       const image = await this.generate({ prompt: request.initialImagePrompt, negativePrompt: request.negativePrompt,
-        width: check.settings.width, height: check.settings.height, seed: request.seed }, cancelled);
+        width: check.settings.width, height: check.settings.height, seed: request.seed,characterReferencePaths:request.characterReferencePaths }, cancelled);
       initialImagePath = path.join(storageRoot, image.relativePath);
     }
     try {
       if (initialImagePath) {
-        const form = new FormData();
-        form.append('image', new Blob([new Uint8Array(await fs.readFile(initialImagePath))], { type: 'image/png' }), randomUUID() + '.png');
-        form.append('type', 'input');
-        const upload = await fetch(this.baseUrl + '/upload/image', { method: 'POST', body: form, signal: AbortSignal.timeout(30_000) });
-        if (!upload.ok) throw new ServiceUnavailableException('ComfyUI reference image upload failed');
-        const result = await upload.json() as { name?: string; subfolder?: string };
-        if (!result.name || /[\\/]/.test(result.name) || result.subfolder) throw new Error('Invalid ComfyUI reference image response');
-        imageFilename = result.name;
+        imageFilename = await this.uploadImage(initialImagePath);
       }
       const prepared = prepareVideoWorkflow(raw, { ...request, imageFilename });
       const { submitted, output } = await this.submitWorkflow(prepared.graph, cancelled, true);
@@ -317,6 +319,21 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     } finally {
       if (initialImagePath) await fs.rm(initialImagePath, { force: true });
     }
+  }
+
+  private async uploadImage(file:string):Promise<string>{
+    const bytes=await fs.readFile(file);
+    if(bytes.length>20*1024*1024)throw new Error('Reference image exceeds 20 MB');
+    const form=new FormData();
+    const ext=path.extname(file).toLowerCase();
+    if(!['.png','.jpg','.jpeg','.webp'].includes(ext))throw new Error('Unsupported reference image format');
+    form.append('image',new Blob([new Uint8Array(bytes)],{type:ext==='.png'?'image/png':ext==='.webp'?'image/webp':'image/jpeg'}),randomUUID()+ext);
+    form.append('type','input');
+    const upload=await fetch(this.baseUrl+'/upload/image',{method:'POST',body:form,signal:AbortSignal.timeout(30_000)});
+    if(!upload.ok)throw new ServiceUnavailableException('ComfyUI reference image upload failed');
+    const result=await upload.json() as {name?:string;subfolder?:string};
+    if(!result.name||/[\\/]/.test(result.name)||result.subfolder)throw new Error('Invalid ComfyUI image upload response');
+    return result.name;
   }
 
   private async submitWorkflow(workflow: Record<string, unknown>, isCancellationRequested: () => Promise<boolean>, video = false) {
@@ -373,6 +390,12 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
       if (matches.length !== 1) throw new Error(`Workflow must contain exactly one ${type} node`);
       return matches[0].inputs;
     };
+    const references=nodes.filter(node=>node.type==='LoadImage' && node.inputs.image==='{{reference_image}}');
+    if(references.length>1)throw new Error('Reference workflow supports one approved character reference');
+    if(references.length){
+      if(!request.referenceFilename)throw new Error('Reference filename required');
+      references[0].inputs.image=request.referenceFilename;
+    }
     const sampler = one('KSampler');
     const latent = one('EmptyLatentImage');
     const checkpoint = one('CheckpointLoaderSimple');
@@ -400,7 +423,7 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     checkpoint.ckpt_name = checkpointName;
     return {
       workflow,
-      settings: { width, height, seed, steps, sampler: samplerName, checkpoint: checkpointName },
+      settings: { width, height, seed, steps, sampler: samplerName, checkpoint: checkpointName, referenceConditioning:references.length===1 },
       nodeTypes: [...new Set(nodes.map((node) => node.type))],
     };
   }

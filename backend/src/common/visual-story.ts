@@ -3,6 +3,7 @@ import { z } from 'zod';
 export const VisualStoryboardSchema = z.object({
   title: z.string().trim().min(3).max(200),
   summary: z.string().trim().min(10).max(1000),
+  characterGuide:z.string().trim().min(10).max(800).optional(),
   scenes: z.array(z.object({
     sceneTitle: z.string().trim().min(2).max(200),
     durationSeconds: z.number().int().min(1).max(15),

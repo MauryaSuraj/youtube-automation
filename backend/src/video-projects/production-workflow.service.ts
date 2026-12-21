@@ -15,6 +15,7 @@ import { mediaRequirement, requiredMediaKinds } from '../common/visual-story';
 import { RenderManifestSchema, selectRenderManifest } from '../render/render-manifest';
 import { PublicationService } from '../publishing/publication.service';
 import { RenderService } from '../render/render.service';
+import { canAutoApproveQuality } from '../ai/content-quality';
 import { completeWorkflowStage, lockWorkflowClaim, WorkflowClaim } from './workflow-fence';
 
 const QUEUE = 'production-workflow';
@@ -236,12 +237,12 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
         where: { workflowId_name: { workflowId, name: 'SCRIPT' } },
       });
       const generated = storyboardInput.safeParse(generatedStage?.output);
-      const content = script.content as { qualityWarnings?: unknown[] };
+      const content = script.content as { qualityWarnings?: unknown[];qualityReview?:unknown };
       if (generated.success && generated.data.scriptId === script.id && generated.data.scriptVersion === script.version &&
-          !content?.qualityWarnings?.length) {
+          !content?.qualityWarnings?.length && canAutoApproveQuality(content?.qualityReview)) {
         const changed = await transaction.approval.updateMany({
           where: { ownerId, entityId: script.id, entityType: 'SCRIPT', version: script.version, status: 'PENDING' },
-          data: { status: 'APPROVED', comments: 'Automatic technical validation; human review skipped', reviewedAt: new Date() },
+          data: { status: 'APPROVED', comments: 'Automatic editorial and structural review; human review skipped', reviewedAt: new Date() },
         });
         if (changed.count) {
           await transaction.script.update({ where: { id: script.id }, data: { status: 'APPROVED' } });
@@ -265,7 +266,7 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
       }
       return transaction.productionWorkflow.update({
         where: { id: workflowId },
-        data: { status: 'WAITING_APPROVAL', currentStage: 'SCRIPT_REVIEW', message: 'Approve the current script version to continue.' },
+        data: { status: 'WAITING_APPROVAL', currentStage: 'SCRIPT_REVIEW', message: 'Review and approve the script. Automatic approval requires successful editorial checks.' },
       });
     }
     if (['MEDIA', 'MEDIA_REVIEW', 'RENDER', 'PREVIEW_RENDER', 'FINAL_REVIEW', 'FINAL_RENDERING'].includes(workflow.currentStage)) {
@@ -369,10 +370,12 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
             const asset = assets.find(item => item.sceneId === scene.id && item.kind === kind && item.relativePath &&
               isCurrentAsset(item.metadata, script.version, scene.revision));
             if (!asset || asset.providerName === 'espeak-ng' || isApprovedAsset(asset.metadata, script.version, scene.revision)) continue;
+            const report = asset.metadata as {quality?:unknown}|null;
+            if (!canAutoApproveQuality(report?.quality)) continue;
             const metadata = asset.metadata as Prisma.JsonObject;
             if (metadata.review && typeof metadata.review === 'object' && !Array.isArray(metadata.review) &&
                 metadata.review.status && metadata.review.status !== 'PENDING') continue;
-            const approved = { ...metadata, review: { status: 'APPROVED', method: 'automatic-technical-validation', reviewedAt: new Date().toISOString() } };
+            const approved = { ...metadata, review: { status: 'APPROVED', method: 'automatic-quality-validation', reviewedAt: new Date().toISOString() } };
             await transaction.mediaAsset.update({ where: { id: asset.id }, data: { metadata: approved } });
             asset.metadata = approved;
           }
@@ -382,7 +385,7 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
             isApprovedAsset(asset.metadata, script.version, scene.revision)),
         ));
         if (!allApproved) {
-          let message = 'Review and approve the current ' + mediaRequirement(script.productionMode) + ' for every scene.';
+          let message = 'Review and approve the current ' + mediaRequirement(script.productionMode) + ' for every scene. Automatic approval requires successful quality checks.';
           if (script.productionMode === 'VISUAL_STORY') {
             const jobs = await transaction.mediaJob.findMany({
               where: { ownerId, channelId, scriptId: script.id, jobType: 'scene-video' },
@@ -393,7 +396,7 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
               ? 'Local video clips are generating. Wait for the jobs to finish.'
               : latest.some(job => ['FAILED','CANCELLED'].includes(job.status))
                 ? 'Video generation failed or was cancelled. Retry a scene or import an MP4.'
-                : 'Review generated clips or import one original or authorized MP4 per scene.';
+                : 'Review generated clips (quality checks must pass for automatic approval), or import an original or authorized MP4 per scene.';
           } else {
             const jobs = await transaction.mediaJob.findMany({
               where: { ownerId, channelId, scriptId: script.id, sceneId: { in: current.map(scene => scene.id) } },

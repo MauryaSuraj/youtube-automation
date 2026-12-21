@@ -64,11 +64,12 @@ export function validateScriptLanguage(script: GeneratedScript, channelLanguage:
     throw new Error(`Script language must match channel language (${channelLanguage})`);
   }
   if (expected === 'hi') {
-    const narration = script.scenes.map((scene) => scene.narration).join(' ');
-    const letters = narration.match(/\p{L}/gu) ?? [];
-    const hindiLetters = narration.match(/[\u0904-\u0939\u0958-\u0961]/gu) ?? [];
-    if (!letters.length || hindiLetters.length / letters.length < 0.35) {
-      throw new Error('Hindi narration must be written primarily in Devanagari');
+    for (const scene of script.scenes) {
+      const letters = scene.narration.match(/\p{L}/gu) ?? [];
+      const hindiLetters = letters.filter(letter => /\p{Script=Devanagari}/u.test(letter));
+      if (!letters.length || hindiLetters.length / letters.length < 0.75) {
+        throw new Error('Hindi narration must be written primarily in Devanagari in scene '+scene.sceneNumber);
+      }
     }
   }
 }

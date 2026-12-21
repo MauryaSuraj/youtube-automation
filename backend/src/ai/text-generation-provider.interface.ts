@@ -7,6 +7,7 @@ export interface TextGenerationRequest {
   repeatPenalty?: number;
   repeatLastN?: number;
   numCtx?: number;
+  images?: string[]; // base64 local media samples for vision-capable Ollama models
   formatSchema?: Record<string, unknown>;
 }
 

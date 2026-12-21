@@ -23,7 +23,7 @@ interface Asset {
   status: 'PENDING' | 'PROCESSING' | 'READY' | 'FAILED' | 'CANCELLED' | 'ARCHIVED';
   relativePath: string | null;
   mimeType: string | null;
-  metadata: { scriptVersion?: number; sceneRevision?: string; durationSeconds?: number; review?: { status?: string } } | null;
+  metadata: { quality?:{decision:string;issues:string[]};scriptVersion?: number; sceneRevision?: string; durationSeconds?: number; review?: { status?: string } } | null;
 }
 
 @Component({
@@ -105,6 +105,7 @@ interface Asset {
                     <button type="button" (click)="downloadAsset(asset)">Download</button>
                   }
                 </div>
+                @if(asset.metadata?.quality;as quality){<p><strong>Quality review: {{quality.decision.replaceAll('_',' ')}}</strong></p>@for(issue of quality.issues;track $index){<small>{{issue}}</small>}}
                 @if (asset.relativePath) {
                   <code>{{ asset.relativePath }}</code>
                 } @else {
