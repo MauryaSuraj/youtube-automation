@@ -8,8 +8,10 @@ import {
 } from '@nestjs/common';
 import { Worker, Job, UnrecoverableError } from 'bullmq';
 import Redis from 'ioredis';
-import { randomUUID } from 'node:crypto';
+import { promises as fs } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
 import * as path from 'node:path';
+import { MAX_SCENE_VIDEO_BYTES, validateSceneVideo } from './scene-video';
 import { resolveStorageFile } from '../common/storage-path';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -90,6 +92,44 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
   async onModuleDestroy(): Promise<void> {
     await Promise.all([this.imageWorker?.close(), this.voiceWorker?.close()]);
     await this.connection.quit();
+  }
+
+  async importSceneVideo(ownerId: string, channelId: string, scriptId: string, sceneId: string, buffer?: Buffer) {
+    if (!buffer?.length || buffer.length > MAX_SCENE_VIDEO_BYTES) {
+      throw new BadRequestException('Select an MP4 file up to 50 MB');
+    }
+    const { scene, script } = await this.ensureScene(ownerId, channelId, scriptId, sceneId);
+    if (script.productionMode !== 'VISUAL_STORY') throw new BadRequestException('Video clips require a visual story');
+    const revision = sceneRevision(scene);
+    const storageRoot = process.env.MEDIA_STORAGE_PATH ?? path.resolve(process.cwd(), '../storage');
+    const relativePath = 'imports/' + ownerId + '/' + channelId + '/' + randomUUID() + '.mp4';
+    const absolutePath = path.join(storageRoot, relativePath);
+    await fs.mkdir(path.dirname(absolutePath), { recursive: true });
+    await fs.writeFile(absolutePath, buffer, { flag: 'wx', mode: 0o600 });
+    try {
+      let info: Awaited<ReturnType<typeof validateSceneVideo>>;
+      try {
+        info = await validateSceneVideo(absolutePath, scene.durationSeconds);
+      } catch {
+        throw new BadRequestException('Invalid or corrupt video. Use H.264 MP4, max 50 MB, 60 seconds, up to 4K, at least the scene duration.');
+      }
+      return await this.prisma.$transaction(async transaction => {
+        const currentScript = await requireApprovedScript(transaction, ownerId, channelId, scriptId);
+        const current = await transaction.scriptScene.findFirst({ where: { id: sceneId, scriptId, ownerId, channelId } });
+        if (!current || currentScript.version !== script.version || sceneRevision(current) !== revision) {
+          throw new ConflictException('Storyboard changed while importing; review it and import again');
+        }
+        return transaction.mediaAsset.create({ data: {
+          ownerId, channelId, scriptId, sceneId, kind: 'SCENE_VIDEO', status: 'READY',
+          relativePath, mimeType: 'video/mp4', providerName: 'manual-import',
+          metadata: { ...info, scriptVersion: script.version, sceneRevision: revision,
+            sha256: createHash('sha256').update(buffer).digest('hex') },
+        } });
+      }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    } catch (error) {
+      await fs.rm(absolutePath, { force: true });
+      throw error;
+    }
   }
 
   async requestSceneImage(
@@ -185,6 +225,7 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     workflowClaim?: WorkflowMediaClaim,
   ) {
     const { scene, script } = await this.ensureScene(ownerId, channelId, scriptId, sceneId);
+    if (script.productionMode === 'VISUAL_STORY') throw new BadRequestException('Visual stories do not require narration');
     if (workflowClaim && (script.version !== workflowClaim.scriptVersion || sceneRevision(scene) !== workflowClaim.sceneRevision)) {
       throw new ConflictException('Workflow script or scene revision changed');
     }

@@ -18,6 +18,7 @@ describe('RenderService', () => {
     };
     expect(service['evaluateQuality'](probe, 1280, 720, 30, 10).passed).toBe(true);
     expect(service['evaluateQuality']({ ...probe, streams: [probe.streams[0]] }, 1280, 720, 30, 10).passed).toBe(false);
+    expect(service['evaluateQuality']({ ...probe, streams: [probe.streams[0]] }, 1280, 720, 30, 10, false).passed).toBe(true);
     expect(service['evaluateQuality'](probe, 1280, 720, 30, 11).passed).toBe(false);
     expect(service['evaluateQuality'](probe, 1280, 720, 25, 10).passed).toBe(false);
   });

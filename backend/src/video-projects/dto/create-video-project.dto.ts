@@ -1,4 +1,4 @@
-import { IsOptional, IsString, IsUUID, MaxLength, MinLength, ValidateIf } from 'class-validator';
+import { IsObject, IsOptional, IsString, IsUUID, MaxLength, MinLength, ValidateIf } from 'class-validator';
 
 export class CreateVideoProjectDto {
   @IsString()
@@ -38,4 +38,9 @@ export class UpdateVideoProjectDto {
   @IsOptional()
   @IsUUID()
   calendarId?: string | null;
+}
+
+export class CreateVisualStoryboardDto {
+  @IsObject()
+  storyboard!: Record<string, unknown>;
 }

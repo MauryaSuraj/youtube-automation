@@ -9,19 +9,19 @@ import { VideoProjectContextService } from '../video-project-context.service';
 
 interface Idea { id: string; title: string }
 interface CalendarEntry { id: string; title: string; ideaId: string | null; plannedDate: string }
-interface Script { id: string; title: string; version: number; status: string; language?: string; content?: { summary?: string } }
+interface Script { id: string; title: string; version: number; status: string; language?: string; productionMode?: 'NARRATED_STORY' | 'VISUAL_STORY'; content?: { summary?: string } }
 interface Character { id: string; name: string; status: string }
-interface Scene { id: string; sceneNumber: number; title: string; narration: string; visualDescription: string; durationSeconds: number; characterIds: string[]; imageApproved: boolean; voiceApproved: boolean }
+interface Scene { id: string; sceneNumber: number; title: string; narration: string; visualDescription: string; animationDirection?: string | null; durationSeconds: number; characterIds: string[]; imageApproved: boolean; voiceApproved: boolean; videoApproved: boolean }
 type JobStatus = 'QUEUE_PENDING' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'CANCELLED';
 interface Job { id: string; status: JobStatus; progress: number; attempts: number; errorMessage: string | null }
 type WorkflowMode = 'MANUAL' | 'HYBRID' | 'AUTOMATIC';
 interface Workflow {
   id: string;
   mode: WorkflowMode;
-  status: 'ACTIVE' | 'WAITING_APPROVAL' | 'WAITING_MANUAL' | 'WAITING_RENDER' | 'FAILED' | 'CANCELLED';
+  status: 'ACTIVE' | 'WAITING_APPROVAL' | 'WAITING_MANUAL' | 'WAITING_RENDER' | 'FAILED' | 'CANCELLED' | 'COMPLETED';
   currentStage: string;
   message: string | null;
-  stages: Array<{ id: string; name: 'SCRIPT' | 'STORYBOARD' | 'MEDIA' | 'RENDER' | 'FINAL_RENDER'; status: JobStatus; progress: number; attempts: number; errorMessage: string | null }>;
+  stages: Array<{ id: string; name: 'SCRIPT' | 'STORYBOARD' | 'MEDIA' | 'RENDER' | 'FINAL_RENDER'; status: JobStatus; progress: number; attempts: number; errorMessage: string | null; output?: { renderProjectId?: string } | null }>;
 }
 interface Project {
   id: string;
@@ -117,7 +117,7 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
               @if (project.calendar) { <p>Planned: {{ project.calendar.plannedDate.slice(0, 10) }} ({{ project.calendar.timezone }})</p> }
               @if (project.blocker) { <p class="notice">{{ project.blocker }}</p> }
               <h3>Production workflow</h3>
-              <p class="notice">The workflow can generate a script, storyboard, images, voice and renders. All modes require script and media approval and explicit preview review; publishing is not yet available.</p>
+              <p class="notice">Narrated stories use AI-generated scripts, images and voice. Visual stories use imported clips and need no narration. Both require approval before rendering; publishing is not available.</p>
               @if (workflowError()) { <p class="error" role="alert">{{ workflowError() }}</p> }
               @if (!workflowLoaded() && !workflowError()) { <p>Loading workflow...</p> }
               @if (workflow(); as run) {
@@ -131,10 +131,19 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
                   </article>
                 }
                 @if (run.status === 'WAITING_MANUAL' && run.currentStage === 'FINAL_REVIEW') {
-                  <a routerLink="/production" [queryParams]="{ projectId: project.id }">Review preview in Render Studio</a>
+                  @if (renderId(run, 'RENDER'); as id) {
+                    <video controls preload="metadata" crossorigin="use-credentials" [src]="renderUrl(id)"></video>
+                    <a routerLink="/production" [queryParams]="{ projectId: project.id }">Open Render Studio</a>
+                  }
                   <button type="button" [disabled]="busy()" (click)="workflowAction('continue')">Approve preview and render final video</button>
                 }
-                @if (run.status === 'WAITING_MANUAL' && run.currentStage !== 'FINAL_REVIEW' && run.currentStage !== 'INPUT_CHANGED' && run.currentStage !== 'PUBLISHING_UNAVAILABLE') {
+                @if (run.status === 'COMPLETED') {
+                  @if (renderId(run, 'FINAL_RENDER'); as id) {
+                    <video controls preload="metadata" crossorigin="use-credentials" [src]="renderUrl(id)"></video>
+                    <a [href]="renderUrl(id)" target="_blank" rel="noopener">Open or save final MP4</a>
+                  }
+                }
+                @if (run.status === 'WAITING_MANUAL' && run.currentStage !== 'FINAL_REVIEW'  && run.currentStage !== 'INPUT_CHANGED' && run.currentStage !== 'PUBLISHING_UNAVAILABLE') {
                   <button type="button" [disabled]="busy()" (click)="workflowAction('continue')">Start next stage</button>
                 }
                 @if (run.status === 'WAITING_APPROVAL') {
@@ -156,24 +165,28 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
                   }
                 }
               }
-              @if (workflowLoaded() && (!workflow() || workflow()?.status === 'FAILED' || workflow()?.status === 'CANCELLED')) {
+              @if (workflowLoaded() && (!workflow() || workflow()?.status === 'FAILED' || workflow()?.status === 'CANCELLED' || workflow()?.status === 'COMPLETED')) {
                 <label>Workflow mode<select [formControl]="workflowMode">
                   <option value="MANUAL">Manual</option><option value="HYBRID">Hybrid</option><option value="AUTOMATIC">Automatic</option>
                 </select></label>
                 <button type="button" [disabled]="busy()" (click)="startWorkflow()">Start workflow</button>
               }
               @if (project.stage === 'RENDER') {
-                <p class="notice">Current assets are approved. Render Studio will check their files and audio before rendering.</p>
+                <p class="notice">Current assets are approved. Render Studio will verify the selected files and technical quality.</p>
               }
               @if (!project.script) {
-                <label>Attach an existing script<select [formControl]="attachScript">
+                <h3>Create a visual story without AI credits</h3>
+                <p>Paste an original storyboard as JSON. Each shot needs a title, duration, visual description and motion direction. Then approve it and import clips.</p>
+                <label>Visual storyboard JSON<textarea class="storyboard-json" rows="12" [formControl]="visualStoryboard"></textarea></label>
+                <button type="button" [disabled]="busy() || !workflowLoaded() || (workflow() && workflow()?.status !== 'FAILED' && workflow()?.status !== 'CANCELLED')" (click)="importStoryboard()">Create visual story</button>
+                <label>Or attach an existing script<select [formControl]="attachScript">
                   <option value="">Select a script</option>
                   @for (script of scripts(); track script.id) { <option [value]="script.id">{{ script.title }} · v{{ script.version }}</option> }
                 </select></label>
                 <button type="button" [disabled]="!attachScript.value || busy()" (click)="attach()">Attach script</button>
                 <a routerLink="/studio" [queryParams]="{ projectId: project.id }">Generate a script</a>
               } @else {
-                <p>Script: {{ project.script.title }} · v{{ project.script.version }} · {{ contentStatus(project.script.status) }}</p>
+                <p>{{ project.script.productionMode === 'VISUAL_STORY' ? 'Visual storyboard' : 'Narrated script' }}: {{ project.script.title }} · v{{ project.script.version }} · {{ contentStatus(project.script.status) }}</p>
                 <div class="actions">
                   <a routerLink="/studio" [queryParams]="{ projectId: project.id, scriptId: project.script.id }">View script</a>
                   <a routerLink="/approvals" [queryParams]="{ projectId: project.id }">Review script</a>
@@ -186,8 +199,11 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
                 @for (scene of project.scenes; track scene.id) {
                   <article>
                     <strong>{{ scene.sceneNumber }}. {{ scene.title }}</strong>
-                    <small>Image: {{ scene.imageApproved ? 'Approved' : 'Needs review' }} · Voice: {{ scene.voiceApproved ? 'Approved' : 'Needs review' }}</small>
-                    @if (project.stage === 'MEDIA_REVIEW') {
+                    @if (project.script.productionMode === 'VISUAL_STORY') {
+                      <small>Clip: {{ scene.videoApproved ? 'Approved' : 'Import / review required' }} · {{ scene.durationSeconds }}s</small>
+                      <a routerLink="/media" [queryParams]="{ projectId: project.id }">Import or review clip</a>
+                    } @else { <small>Image: {{ scene.imageApproved ? 'Approved' : 'Needs review' }} · Voice: {{ scene.voiceApproved ? 'Approved' : 'Needs review' }}</small> }
+                    @if (project.stage === 'MEDIA_REVIEW' && project.script.productionMode !== 'VISUAL_STORY') {
                       @if (!scene.imageApproved) { <button type="button" [disabled]="busy()" (click)="generate(project.script.id, scene.id, 'image')">Generate image</button> }
                       @if (!scene.voiceApproved) { <button type="button" [disabled]="busy()" (click)="generate(project.script.id, scene.id, 'voice')">Generate voice</button> }
                     }
@@ -254,13 +270,14 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
                 @for (scene of project.scenes; track scene.id) {
                   <article>
                     <strong>{{ scene.sceneNumber }}. {{ scene.title }}</strong><small>{{ scene.durationSeconds }} seconds</small>
-                    <p>{{ scene.narration }}</p><p>{{ scene.visualDescription }}</p>
+                    <p>{{ scene.narration }}</p><p>{{ scene.visualDescription }}</p>@if (scene.animationDirection) { <p>Motion: {{ scene.animationDirection }}</p> }
                     <button type="button" [disabled]="busy()" (click)="beginSceneEdit(scene)">Edit scene</button>
                     @if (editingSceneId() === scene.id) {
                       <form [formGroup]="sceneForm" (ngSubmit)="saveScene()">
                         <label>Scene title<input formControlName="sceneTitle" maxlength="200"></label>
                         <label>Duration (seconds)<input type="number" formControlName="durationSeconds" min="1"></label>
-                        <label>Narration<textarea formControlName="narration"></textarea></label>
+                        @if (project.script?.productionMode !== 'VISUAL_STORY') { <label>Narration<textarea formControlName="narration"></textarea></label> }
+                        <label>Motion direction<textarea formControlName="animationDirection"></textarea></label>
                         <label>Visual description<textarea formControlName="visualDescription"></textarea></label>
                         <fieldset><legend>Characters in this scene</legend>
                           @if (charactersError()) { <p role="alert">{{ charactersError() }}</p> }
@@ -289,7 +306,10 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
               @if (tab() === 'media') {
                 <h3>Scene media</h3>
                 @for (scene of project.scenes; track scene.id) {
-                  <article><strong>{{ scene.sceneNumber }}. {{ scene.title }}</strong><small>Image: {{ scene.imageApproved ? 'Approved' : 'Needs review' }} · Voice: {{ scene.voiceApproved ? 'Approved' : 'Needs review' }}</small></article>
+                  <article><strong>{{ scene.sceneNumber }}. {{ scene.title }}</strong>@if (project.script?.productionMode === 'VISUAL_STORY') {
+                      <small>Clip: {{ scene.videoApproved ? 'Approved' : 'Import / review required' }} · {{ scene.durationSeconds }}s</small>
+                      <a routerLink="/media" [queryParams]="{ projectId: project.id }">Import or review clip</a>
+                    } @else { <small>Image: {{ scene.imageApproved ? 'Approved' : 'Needs review' }} · Voice: {{ scene.voiceApproved ? 'Approved' : 'Needs review' }}</small> }</article>
                 } @empty { <p>Create scenes before generating media.</p> }
                 @if (project.scriptId) { <a routerLink="/media" [queryParams]="{ projectId: project.id }">Open project media</a> }
               }
@@ -300,7 +320,17 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
                 } @empty { <p>No renders have been created for this project.</p> }
                 @if (project.scriptId) { <a routerLink="/production" [queryParams]="{ projectId: project.id }">Open project renders</a> }
               }
-              @if (tab() === 'timeline') { <h3>Timeline</h3><p>Timeline editing is not yet available. Render Studio assembles the current approved scene assets.</p> }
+              @if (tab() === 'timeline') {
+                <h3>Shot order</h3>
+                <p>Planned shot durations. Narrated scenes may extend to fit their audio.</p>
+                @for (scene of project.scenes; track scene.id) {
+                  <article><strong>{{scene.sceneNumber}}. {{scene.title}}</strong>
+                    <small>{{scene.durationSeconds}} seconds</small>
+                    <p>{{scene.visualDescription}}</p>
+                  </article>
+                } @empty { <p>Create a storyboard to see the shot order.</p> }
+                <button type="button" (click)="tab.set('storyboard')">Edit storyboard</button>
+              }
               @if (tab() === 'seo') { <h3>SEO &amp; Thumbnail</h3><p>Project SEO and thumbnail selection are not yet available.</p> }
               @if (tab() === 'publishing') { <h3>Publishing</h3><p>Publishing and scheduling are not yet available.</p> }
             } @else { <p>Select a video project.</p> }
@@ -319,6 +349,7 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
     .heading{display:flex;justify-content:space-between}.heading small{color:#738096}.notice{background:#fff7e8;padding:10px;border-radius:8px}
     .actions{display:flex;flex-wrap:wrap;gap:10px;margin:12px 0}a{color:#6258c9}article{border:1px solid #e7ebf2;border-radius:8px;padding:10px;margin:8px 0}
     .breadcrumbs{font-size:12px;color:#738096}.tabs{display:flex;flex-wrap:wrap;gap:5px;margin:12px 0}.tabs button{background:#f7f8fb;color:#536076}.tabs button.active{background:#6558dc;color:white}
+    video{display:block;max-width:100%;max-height:460px;background:#111827;margin:10px 0}.storyboard-json{font-family:monospace;width:100%;box-sizing:border-box}
     article button{margin:8px 6px 0 0}.error{color:#b42318}@media(max-width:900px){form{grid-template-columns:1fr 1fr}.layout{grid-template-columns:1fr}}
   `],
 })
@@ -353,13 +384,20 @@ export class VideoProjectsPageComponent {
   readonly editing = signal(false);
   readonly editingSceneId = signal('');
   readonly attachScript = this.fb.nonNullable.control('');
+  readonly visualStoryboard = this.fb.nonNullable.control(JSON.stringify({
+    title: 'My visual story', summary: 'A short original visual story with a clear beginning and ending.',
+    scenes: [
+      { sceneTitle: 'Opening', durationSeconds: 3, visualDescription: 'A small bird on a branch in soft morning light.', motionPrompt: 'The bird looks around and gently moves its wings.' },
+      { sceneTitle: 'Resolution', durationSeconds: 3, visualDescription: 'The bird flies toward the sunny forest canopy.', motionPrompt: 'Track the bird as it takes flight and exits the frame.' },
+    ],
+  }, null, 2));
   readonly workflowMode = this.fb.nonNullable.control<WorkflowMode>('HYBRID');
   readonly recoveryConfirmation = 'I CONFIRM THE ORIGINAL WORK HAS STOPPED';
   readonly recoveryText = this.fb.nonNullable.control('');
   private workflowRequest = 0;
   private sceneScriptVersion = 0;
   private editOriginal: { title: string; ideaId: string; calendarId: string } | null = null;
-  private sceneOriginal: { sceneTitle: string; durationSeconds: number; narration: string; visualDescription: string; characterIds: string[] } | null = null;
+  private sceneOriginal: { sceneTitle: string; durationSeconds: number; narration: string; visualDescription: string; animationDirection: string; characterIds: string[] } | null = null;
   readonly form = this.fb.nonNullable.group({
     title: ['', [Validators.required, Validators.maxLength(200)]],
     ideaId: [''], calendarId: [''], scriptId: [''],
@@ -371,7 +409,7 @@ export class VideoProjectsPageComponent {
   readonly sceneForm = this.fb.nonNullable.group({
     sceneTitle: ['', [Validators.required, Validators.maxLength(200)]],
     durationSeconds: [1, [Validators.required, Validators.min(1), Validators.pattern(/^\d+$/)]],
-    narration: [''], visualDescription: [''], characterIds: this.fb.nonNullable.control<string[]>([]),
+    narration: [''], visualDescription: [''], animationDirection: [''], characterIds: this.fb.nonNullable.control<string[]>([]),
   });
 
   constructor() {
@@ -467,6 +505,7 @@ export class VideoProjectsPageComponent {
       this.workflowError.set('');
       this.workflowRequest++;
       this.recoveryText.reset();
+      this.visualStoryboard.reset();
     }
     this.error.set('');
     this.selectedId.set(projectId);
@@ -513,6 +552,26 @@ export class VideoProjectsPageComponent {
           }
         },
       });
+  }
+
+  importStoryboard(): void {
+    const channelId = this.context.selectedChannelId();
+    const projectId = this.selectedId();
+    if (!channelId || !projectId || this.busy() || this.detail()?.scriptId) return;
+    let storyboard: unknown;
+    try { storyboard = JSON.parse(this.visualStoryboard.value); }
+    catch { this.error.set('Storyboard JSON is invalid. Check commas and quotation marks.'); return; }
+    this.perform(`${this.base(channelId)}/video-projects/${projectId}/visual-storyboard`, { storyboard }, () => {
+      if (this.selectedId() === projectId) this.load(channelId, false, projectId);
+    });
+  }
+
+  renderId(run: Workflow, stage: 'RENDER' | 'FINAL_RENDER'): string | undefined {
+    return run.stages.find(item => item.name === stage)?.output?.renderProjectId;
+  }
+
+  renderUrl(id: string): string {
+    return `${this.base(this.context.selectedChannelId() ?? '')}/render-projects/${id}/outputs/MP4`;
   }
 
   startWorkflow(): void {
@@ -598,7 +657,7 @@ export class VideoProjectsPageComponent {
     this.sceneScriptVersion = script.version;
     this.sceneOriginal = {
       sceneTitle: scene.title, durationSeconds: scene.durationSeconds, narration: scene.narration,
-      visualDescription: scene.visualDescription, characterIds: [...scene.characterIds],
+      visualDescription: scene.visualDescription, animationDirection: scene.animationDirection ?? '', characterIds: [...scene.characterIds],
     };
     this.sceneForm.setValue(this.sceneOriginal);
     this.editingSceneId.set(scene.id);
@@ -636,6 +695,7 @@ export class VideoProjectsPageComponent {
       ...(value.durationSeconds !== original.durationSeconds ? { durationSeconds: value.durationSeconds } : {}),
       ...(value.narration !== original.narration ? { narration: value.narration } : {}),
       ...(value.visualDescription !== original.visualDescription ? { visualDescription: value.visualDescription } : {}),
+      ...(value.animationDirection !== original.animationDirection ? { animationDirection: value.animationDirection } : {}),
       ...(JSON.stringify(value.characterIds) !== JSON.stringify(original.characterIds) ? { characterIds: value.characterIds } : {}),
     };
     if (!Object.keys(body).length) { this.editingSceneId.set(''); return; }
@@ -734,7 +794,7 @@ export class VideoProjectsPageComponent {
 
   workflowStatus(status: Workflow['status']): string {
     return {
-      ACTIVE: 'In progress', WAITING_APPROVAL: 'Waiting for approval',
+      COMPLETED: 'Export ready', ACTIVE: 'In progress', WAITING_APPROVAL: 'Waiting for approval',
       WAITING_MANUAL: 'Waiting for action', WAITING_RENDER: 'Rendering video', FAILED: 'Action required', CANCELLED: 'Cancelled',
     }[status];
   }
@@ -742,10 +802,10 @@ export class VideoProjectsPageComponent {
   workflowStage(stage: string): string {
     const labels: Record<string, string> = {
       SCRIPT: 'Script generation', SCRIPT_REVIEW: 'Script review',
-      STORYBOARD: 'Storyboard creation', MEDIA: 'Media generation',
+      STORYBOARD: 'Storyboard creation', MEDIA: 'Media preparation',
       MEDIA_REVIEW: 'Media review', RENDER: 'Preview render', PREVIEW_RENDER: 'Preview render',
       FINAL_REVIEW: 'Preview review', FINAL_RENDER: 'Final render', FINAL_RENDERING: 'Final render',
-      PUBLISHING_UNAVAILABLE: 'Publishing unavailable', INPUT_CHANGED: 'Input changed',
+      EXPORT_READY: 'Final video ready', PUBLISHING_UNAVAILABLE: 'Publishing unavailable', INPUT_CHANGED: 'Input changed',
     };
     return labels[stage] ?? stage;
   }

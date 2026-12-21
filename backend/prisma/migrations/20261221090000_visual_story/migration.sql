@@ -1,0 +1,5 @@
+CREATE TYPE "ProductionMode" AS ENUM ('NARRATED_STORY', 'VISUAL_STORY');
+ALTER TABLE "scripts" ADD COLUMN "production_mode" "ProductionMode" NOT NULL DEFAULT 'NARRATED_STORY';
+ALTER TYPE "MediaAssetKind" ADD VALUE 'SCENE_VIDEO';
+ALTER TYPE "WorkflowStatus" ADD VALUE 'COMPLETED';
+ALTER TABLE "render_projects" ADD COLUMN "workflow_managed" BOOLEAN NOT NULL DEFAULT false;

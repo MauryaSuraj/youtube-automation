@@ -7,7 +7,7 @@ import {
 } from '@nestjs/common';
 import { Worker, Job } from 'bullmq';
 import Redis from 'ioredis';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
@@ -15,6 +15,9 @@ import { resolveStorageFile } from '../common/storage-path';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { isApprovedAsset, requireApprovedScript, sceneRevision } from '../common/production-prerequisites';
+import { renderVisualStory, probeSceneVideo } from '../media/scene-video';
+import { RenderManifest, selectRenderManifest } from './render-manifest';
+import { requiredMediaKinds } from '../common/visual-story';
 import { QueueDispatchService } from '../queue/queue-dispatch.service';
 import { completeWorkflowStage, lockWorkflowClaim, WorkflowClaim } from '../video-projects/workflow-fence';
 
@@ -23,6 +26,7 @@ interface RenderJobPayload {
   ownerId: string;
   channelId: string;
   scriptVersion?: number;
+  manifest?: RenderManifest;
 }
 
 type TimelineScene = {
@@ -31,8 +35,12 @@ type TimelineScene = {
   durationSeconds: number;
   narration: string;
   subtitleText: string;
-  imagePath: string;
-  audioPath: string;
+  imagePath?: string;
+  audioPath?: string;
+  videoPath?: string;
+  imageAssetId?: string;
+  voiceAssetId?: string;
+  videoAssetId?: string;
   sceneId: string;
   revision: string;
 };
@@ -95,7 +103,7 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
       format === 'portrait'
         ? { width: 1080, height: 1920 }
         : format === 'preview'
-          ? { width: 1280, height: 720 }
+          ? (script.productionMode === 'VISUAL_STORY' ? { width: 720, height: 1280 } : { width: 1280, height: 720 })
           : { width: 1920, height: 1080 };
 
     return this.prisma.renderProject.create({
@@ -119,6 +127,7 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
       where: { id: projectId, ownerId, channelId },
     });
     if (!project) throw new NotFoundException('Render project not found');
+    if (project.workflowManaged) throw new ConflictException('Restart the production workflow to retry this managed render');
     const script = await requireApprovedScript(this.prisma, ownerId, channelId, project.scriptId);
 
     const correlationId = randomUUID();
@@ -157,7 +166,7 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
 
   async enqueueWorkflowRender(
     ownerId: string, channelId: string, claim: WorkflowClaim,
-    input: { scriptId: string; scriptVersion: number; scenes: Array<{ id: string; revision: string }> },
+    input: { scriptId: string; scriptVersion: number; scenes: Array<{ id: string; revision: string }>; manifest?: RenderManifest; aspectRatio?: '9:16' | '16:9' },
     final: boolean,
   ) {
     const queueJobId = randomUUID();
@@ -173,25 +182,27 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
           JSON.stringify(input.scenes)) {
         throw new ConflictException('Scenes changed before preview rendering');
       }
+      if (final && (!input.manifest || !input.aspectRatio)) {
+        throw new ConflictException('This preview does not have a frozen asset manifest; restart and review a new preview');
+      }
       const assets = await transaction.mediaAsset.findMany({
-        where: { ownerId, channelId, scriptId: script.id, status: 'READY', kind: { in: ['SCENE_IMAGE', 'VOICE_AUDIO'] } },
-        select: { sceneId: true, kind: true, relativePath: true, metadata: true },
+        where: { ownerId, channelId, scriptId: script.id, status: 'READY', kind: { in: requiredMediaKinds(script.productionMode) } },
+        select: { id: true, sceneId: true, kind: true, relativePath: true, metadata: true },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       });
-      if (!input.scenes.every(scene => ['SCENE_IMAGE', 'VOICE_AUDIO'].every(kind => assets.some(
-        asset => asset.sceneId === scene.id && asset.kind === kind && Boolean(asset.relativePath) &&
-          isApprovedAsset(asset.metadata, script.version, scene.revision),
-      )))) throw new ConflictException('Approve the current image and voice for every scene before rendering');
+      const manifest = selectRenderManifest(input.scenes, assets, script.version, script.productionMode, final ? input.manifest : undefined);
       const channel = await transaction.channel.findFirst({
         where: { id: channelId, ownerId }, select: { preferredAspectRatio: true },
       });
       if (!channel) throw new NotFoundException('Channel not found');
+      const aspectRatio = final ? input.aspectRatio! : script.productionMode === 'VISUAL_STORY' || channel.preferredAspectRatio === '9:16' ? '9:16' : '16:9';
       const project = await transaction.renderProject.create({
         data: {
           ownerId, channelId, scriptId: script.id, title: script.title,
-          format: final ? (channel.preferredAspectRatio === '9:16' ? 'portrait' : 'landscape') : 'preview',
-          width: channel.preferredAspectRatio === '9:16' ? (final ? 1080 : 720) : (final ? 1920 : 1280),
-          height: channel.preferredAspectRatio === '9:16' ? (final ? 1920 : 1280) : (final ? 1080 : 720),
-          fps: 30, status: 'QUEUE_PENDING', timeline: {},
+          format: final ? (aspectRatio === '9:16' ? 'portrait' : 'landscape') : 'preview',
+          width: aspectRatio === '9:16' ? (final ? 1080 : 720) : (final ? 1920 : 1280),
+          height: aspectRatio === '9:16' ? (final ? 1920 : 1280) : (final ? 1080 : 720),
+          fps: 30, status: 'QUEUE_PENDING', timeline: {}, workflowManaged: true,
         },
       });
       const job = await transaction.renderJob.create({
@@ -203,10 +214,10 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
       await transaction.queueDispatch.create({
         data: {
           renderJobId: job.id, queueName: 'video-render', queueJobId, jobName: 'render-project',
-          payload: { projectId: project.id, ownerId, channelId, scriptVersion: script.version }, maxAttempts: 1,
+          payload: { projectId: project.id, ownerId, channelId, scriptVersion: script.version, manifest }, maxAttempts: 1,
         },
       });
-      await completeWorkflowStage(transaction, claim, stage, { renderProjectId: project.id, renderJobId: job.id }, {
+      await completeWorkflowStage(transaction, claim, stage, { renderProjectId: project.id, renderJobId: job.id, manifest, aspectRatio }, {
         status: 'WAITING_RENDER', stage: final ? 'FINAL_RENDERING' : 'PREVIEW_RENDER',
         message: `${final ? 'Final' : 'Preview'} render queued; Render Studio verifies its files and quality.`,
       });
@@ -444,6 +455,7 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
     expectedHeight: number,
     expectedFps: number,
     expectedDuration: number,
+    requireAudio = true,
   ): {
     passed: boolean;
     codec?: string;
@@ -481,7 +493,7 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
       video?.codec_name === 'h264' &&
       width === expectedWidth &&
       height === expectedHeight &&
-      Boolean(audio) &&
+      (!requireAudio || Boolean(audio)) &&
       fps !== undefined &&
       Math.abs(fps - expectedFps) < 0.01 &&
       Number.isFinite(durationSeconds) &&
@@ -500,6 +512,7 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
         expectedHeight,
         expectedFps,
         expectedDuration,
+        requireAudio,
         streamCount: streams.length,
       },
     };
@@ -540,6 +553,7 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
       const outputDir = path.join(projectDir, 'output');
       await fs.mkdir(path.join(publicDir, 'images'), { recursive: true });
       await fs.mkdir(path.join(publicDir, 'audio'), { recursive: true });
+      await fs.mkdir(path.join(publicDir, 'videos'), { recursive: true });
       await fs.mkdir(outputDir, { recursive: true });
 
       const scenes = await this.prisma.scriptScene.findMany({
@@ -548,10 +562,43 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
       });
       if (!scenes.length) throw new Error('Script has no scene breakdown');
 
+      const visualStory = script.productionMode === 'VISUAL_STORY';
+      const manifest = payload.manifest;
+      if (manifest && (manifest.length !== scenes.length || scenes.some((scene, index) =>
+          scene.id !== manifest[index].sceneId || sceneRevision(scene) !== manifest[index].revision))) {
+        throw new Error('Storyboard changed while render was queued; review a new preview');
+      }
       const timeline: TimelineScene[] = [];
       for (const scene of scenes) {
         if (!Number.isInteger(scene.durationSeconds) || scene.durationSeconds <= 0) {
           throw new Error(`Scene ${scene.sceneNumber} has an invalid duration`);
+        }
+        const revision = sceneRevision(scene);
+        const frozen = manifest?.find(row => row.sceneId === scene.id);
+        const matches = (asset: { id: string; metadata: Prisma.JsonValue }, kind: string) =>
+          (!manifest || frozen?.assets.some(item => item.kind === kind && item.id === asset.id)) &&
+          isApprovedAsset(asset.metadata, script.version, revision);
+        if (visualStory) {
+          const videoAssets = await this.prisma.mediaAsset.findMany({
+            where: { ownerId: payload.ownerId, channelId: payload.channelId, scriptId: project.scriptId,
+              sceneId: scene.id, kind: 'SCENE_VIDEO', status: 'READY' },
+            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          });
+          const video = videoAssets.find(asset => matches(asset, 'SCENE_VIDEO'));
+          if (!video?.relativePath) throw new Error('Scene ' + scene.sceneNumber + ' requires the approved video clip for the current revision');
+          const source = await this.resolveStorageFile(storageRoot, video.relativePath);
+          const metadata = video.metadata as { sha256?: string };
+          const videoName = 'scene-' + scene.sceneNumber + '.mp4';
+          const destination = path.join(publicDir, 'videos', videoName);
+          await fs.copyFile(source, destination);
+          if (!metadata?.sha256 || createHash('sha256').update(await fs.readFile(destination)).digest('hex') !== metadata.sha256) {
+            throw new Error('Imported scene video changed on disk; import and approve it again');
+          }
+          await probeSceneVideo(destination, scene.durationSeconds);
+          timeline.push({ sceneNumber: scene.sceneNumber, sceneId: scene.id, revision,
+            sceneTitle: scene.sceneTitle, durationSeconds: scene.durationSeconds, narration: '', subtitleText: '',
+            videoPath: 'videos/' + videoName, videoAssetId: video.id });
+          continue;
         }
         const imageAssets = await this.prisma.mediaAsset.findMany({
           where: {
@@ -576,9 +623,8 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
           orderBy: { createdAt: 'desc' },
         });
 
-        const revision = sceneRevision(scene);
-        const image = imageAssets.find((asset) => isApprovedAsset(asset.metadata, script.version, revision));
-        const voice = voiceAssets.find((asset) => isApprovedAsset(asset.metadata, script.version, revision));
+        const image = imageAssets.find(asset => matches(asset, 'SCENE_IMAGE'));
+        const voice = voiceAssets.find(asset => matches(asset, 'VOICE_AUDIO'));
         if (!image?.relativePath || !voice?.relativePath) {
           throw new Error(`Scene ${scene.sceneNumber} requires an approved image and voice for the current script and scene revision`);
         }
@@ -607,17 +653,20 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
           subtitleText: scene.subtitleText ?? scene.narration,
           imagePath: `images/${imageName}`,
           audioPath: `audio/${audioName}`,
+          ...(image.id ? { imageAssetId: image.id } : {}),
+          ...(voice.id ? { voiceAssetId: voice.id } : {}),
         });
       }
 
       await this.updateProgress(job, attempt, 20, timeline);
 
       const srtPath = path.join(outputDir, 'subtitles.srt');
-      await fs.writeFile(srtPath, this.buildSrt(timeline), 'utf8');
+      if (!visualStory) await fs.writeFile(srtPath, this.buildSrt(timeline), 'utf8');
 
       const remotionTempPath = path.join(outputDir, '.remotion-output.mp4');
       const mp4Path = path.join(outputDir, 'output.mp4');
-      await this.renderWithRemotion(project, timeline, publicDir, remotionTempPath);
+      if (visualStory) await renderVisualStory(timeline, project, publicDir, remotionTempPath);
+      else await this.renderWithRemotion(project, timeline, publicDir, remotionTempPath);
       await this.updateProgress(job, attempt, 85);
 
       await this.runFfmpeg([
@@ -641,7 +690,7 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
       ]);
       const quality = this.evaluateQuality(
         ffprobe, project.width, project.height, project.fps,
-        timeline.reduce((total, scene) => total + scene.durationSeconds, 0),
+        timeline.reduce((total, scene) => total + scene.durationSeconds, 0), !visualStory,
       );
       if (!quality.passed) throw new Error('Rendered video failed quality checks');
 
@@ -674,6 +723,15 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
             currentScenes.some((scene, index) => scene.id !== timeline[index].sceneId || sceneRevision(scene) !== timeline[index].revision)) {
           throw new Error('Script or scenes changed during rendering; approve the new revision and render again');
         }
+        if (manifest) {
+          const currentAssets = await transaction.mediaAsset.findMany({
+            where: { ownerId: payload.ownerId, channelId: payload.channelId, scriptId: script.id, status: 'READY',
+              kind: { in: requiredMediaKinds(script.productionMode) } },
+            select: { id: true, sceneId: true, kind: true, relativePath: true, metadata: true },
+          });
+          selectRenderManifest(currentScenes.map(scene => ({ id: scene.id, revision: sceneRevision(scene) })),
+            currentAssets, currentScript.version, currentScript.productionMode, manifest);
+        }
         await transaction.renderOutput.deleteMany({ where: { projectId: project.id } });
         await transaction.renderOutput.createMany({
           data: [
@@ -696,13 +754,13 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
               height: project.height,
               metadata: {},
             },
-            {
+            ...(!visualStory ? [{
               projectId: project.id,
-              type: 'SUBTITLE',
+              type: 'SUBTITLE' as const,
               relativePath: `${relativeBase}/subtitles.srt`,
               mimeType: 'application/x-subrip',
               metadata: {},
-            },
+            }] : []),
           ],
         });
         await transaction.renderQualityCheck.create({

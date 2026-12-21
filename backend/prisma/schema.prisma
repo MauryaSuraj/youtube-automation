@@ -216,6 +216,11 @@ model PromptTemplate {
   @@map("prompt_templates")
 }
 
+enum ProductionMode {
+  NARRATED_STORY
+  VISUAL_STORY
+}
+
 model Script {
   id        String       @id @default(uuid()) @db.Uuid
   ownerId   String       @map("owner_id") @db.Uuid
@@ -223,6 +228,7 @@ model Script {
   title     String
   language  String
   content   Json
+  productionMode ProductionMode @default(NARRATED_STORY) @map("production_mode")
   status    ScriptStatus @default(DRAFT)
   version   Int          @default(1)
   modelName String       @map("model_name")
@@ -419,6 +425,7 @@ enum WorkflowStatus {
   WAITING_RENDER
   FAILED
   CANCELLED
+  COMPLETED
 }
 
 enum WorkflowStageName {
@@ -617,6 +624,7 @@ enum MediaAssetKind {
   DIALOGUE_AUDIO
   SFX
   PREVIEW
+  SCENE_VIDEO
 }
 
 enum MediaAssetStatus {
@@ -717,6 +725,7 @@ model RenderProject {
   fps            Int                @default(30)
   status         RenderProjectStatus @default(DRAFT)
   timeline       Json               @default("{}")
+  workflowManaged Boolean           @default(false) @map("workflow_managed")
   errorMessage   String?            @map("error_message")
   createdAt      DateTime           @default(now()) @map("created_at")
   updatedAt      DateTime           @updatedAt @map("updated_at")

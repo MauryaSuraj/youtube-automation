@@ -274,6 +274,8 @@ warnings are heuristic and require manual review.
 
 ## Video projects
 
+For a narration-free Shorts workflow with imported moving clips, see [Visual Story Workflow](docs/VisualStoryWorkflow.md).
+
 The Video Projects workspace creates a channel-owned project before a script
 exists. An existing idea, calendar entry and script can be linked; a calendar
 entry supplies its idea automatically. A script or calendar entry can belong to
