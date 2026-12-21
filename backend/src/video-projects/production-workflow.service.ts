@@ -1,6 +1,6 @@
 import {
   BadRequestException, ConflictException, Injectable, Logger, NotFoundException,
-  OnModuleDestroy, OnModuleInit, ServiceUnavailableException,
+  OnModuleDestroy, OnModuleInit, ServiceUnavailableException, Optional,
 } from '@nestjs/common';
 import { Prisma, WorkflowMode, WorkflowStageName } from '@prisma/client';
 import { Job, Queue, Worker } from 'bullmq';
@@ -13,6 +13,7 @@ import { MediaService } from '../media/media.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { mediaRequirement, requiredMediaKinds } from '../common/visual-story';
 import { RenderManifestSchema, selectRenderManifest } from '../render/render-manifest';
+import { PublicationService } from '../publishing/publication.service';
 import { RenderService } from '../render/render.service';
 import { completeWorkflowStage, lockWorkflowClaim, WorkflowClaim } from './workflow-fence';
 
@@ -43,6 +44,7 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
     private readonly creative: CreativeService,
     private readonly media: MediaService,
     private readonly render: RenderService,
+    @Optional() private readonly publication?: PublicationService,
   ) {
     this.connection = new Redis({
       host: process.env.REDIS_HOST ?? '127.0.0.1',
@@ -335,6 +337,9 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
           }
           return this.enqueueStage(transaction, workflowId, 'FINAL_RENDER', { ...input, manifest: output.manifest, aspectRatio: output.aspectRatio });
         }
+        if (final && this.publication) {
+          return this.enqueueStage(transaction, workflowId, 'SEO', { renderProjectId: output.renderProjectId, scriptVersion: script.version });
+        }
         return transaction.productionWorkflow.update({
           where: { id: workflowId },
           data: final
@@ -565,7 +570,11 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
         const input = scriptInput.parse(stage.input);
         await this.ai.generateScript(project.ownerId, project.channelId, { ...input, projectId: project.id }, claim);
       } else {
-        if (stage.name === 'STORYBOARD') {
+        if (stage.name === 'SEO') {
+          if (!this.publication) throw new Error('Publication module unavailable');
+          const input = z.object({ renderProjectId: z.string().uuid(), scriptVersion: z.number().int().positive() }).parse(stage.input);
+          await this.publication.prepare(project.ownerId, project.channelId, project.id, input.renderProjectId, input.scriptVersion, claim);
+        } else if (stage.name === 'STORYBOARD') {
           const input = storyboardInput.parse(stage.input);
           await this.creative.sceneBreakdown(project.ownerId, project.channelId, input.scriptId, {
             claim, scriptVersion: input.scriptVersion,

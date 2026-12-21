@@ -21,7 +21,7 @@ interface Workflow {
   status: 'ACTIVE' | 'WAITING_APPROVAL' | 'WAITING_MANUAL' | 'WAITING_RENDER' | 'FAILED' | 'CANCELLED' | 'COMPLETED';
   currentStage: string;
   message: string | null;
-  stages: Array<{ id: string; name: 'SCRIPT' | 'STORYBOARD' | 'MEDIA' | 'RENDER' | 'FINAL_RENDER'; status: JobStatus; progress: number; attempts: number; errorMessage: string | null; output?: { renderProjectId?: string } | null }>;
+  stages: Array<{ id: string; name: 'SCRIPT' | 'STORYBOARD' | 'MEDIA' | 'RENDER' | 'FINAL_RENDER' | 'SEO'; status: JobStatus; progress: number; attempts: number; errorMessage: string | null; output?: { renderProjectId?: string } | null }>;
 }
 interface Project {
   id: string;
@@ -145,6 +145,7 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
                   @if (renderId(run, 'FINAL_RENDER'); as id) {
                     <video controls preload="metadata" crossorigin="use-credentials" [src]="renderUrl(id)"></video>
                     <a [href]="renderUrl(id)" target="_blank" rel="noopener">Open or save final MP4</a>
+                    <a routerLink="/publishing" [queryParams]="{projectId:project.id}">SEO &amp; Publishing</a>
                   }
                 }
                 @if (run.status === 'WAITING_MANUAL' && run.currentStage !== 'FINAL_REVIEW'  && run.currentStage !== 'INPUT_CHANGED' && run.currentStage !== 'PUBLISHING_UNAVAILABLE') {
@@ -337,8 +338,8 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
                 } @empty { <p>Create a storyboard to see the shot order.</p> }
                 <button type="button" (click)="tab.set('storyboard')">Edit storyboard</button>
               }
-              @if (tab() === 'seo') { <h3>SEO &amp; Thumbnail</h3><p>Project SEO and thumbnail selection are not yet available.</p> }
-              @if (tab() === 'publishing') { <h3>Publishing</h3><p>Publishing and scheduling are not yet available.</p> }
+              @if (tab() === 'seo') { <h3>SEO &amp; Thumbnail</h3><p>SEO is generated from the current final render, script and research.</p><a routerLink="/publishing" [queryParams]="{projectId:project.id}">Review SEO and thumbnail</a> }
+              @if (tab() === 'publishing') { <h3>Publishing</h3><p>Connect your YouTube channel and choose private upload or scheduled publication.</p><a routerLink="/publishing" [queryParams]="{projectId:project.id}">Open publishing workflow</a> }
             } @else { <p>Select a video project.</p> }
           </section>
         </div>
@@ -810,7 +811,7 @@ export class VideoProjectsPageComponent {
       SCRIPT: 'Script generation', SCRIPT_REVIEW: 'Script review',
       STORYBOARD: 'Storyboard creation', MEDIA: 'Media preparation',
       MEDIA_REVIEW: 'Media review', RENDER: 'Preview render', PREVIEW_RENDER: 'Preview render',
-      FINAL_REVIEW: 'Preview review', FINAL_RENDER: 'Final render', FINAL_RENDERING: 'Final render',
+      FINAL_REVIEW: 'Preview review', FINAL_RENDER: 'Final render', FINAL_RENDERING: 'Final render', SEO: 'SEO preparation',
       EXPORT_READY: 'Final video ready', PUBLISHING_UNAVAILABLE: 'Publishing unavailable', INPUT_CHANGED: 'Input changed',
     };
     return labels[stage] ?? stage;

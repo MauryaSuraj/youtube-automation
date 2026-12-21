@@ -89,6 +89,7 @@ model Channel {
   preferredPublishingTime String?      @map("preferred_publishing_time")
   timezone             String           @default("UTC")
   status               ChannelStatus    @default(ACTIVE)
+  youtubeConnection    YoutubeConnection?
   settings             ChannelSettings?
   branding             ChannelBranding?
   schedules            ChannelSchedule[]
@@ -405,6 +406,7 @@ model VideoProject {
   script     Script?          @relation(fields: [scriptId], references: [id], onDelete: SetNull)
   productionMode ProductionMode @default(NARRATED_STORY) @map("production_mode")
   contextVersion Int          @default(0) @map("context_version")
+  publication ProjectPublication?
   workflows  ProductionWorkflow[]
   createdAt  DateTime         @default(now()) @map("created_at")
   updatedAt  DateTime         @updatedAt @map("updated_at")
@@ -435,6 +437,7 @@ enum WorkflowStageName {
   MEDIA
   RENDER
   FINAL_RENDER
+  SEO
 }
 
 enum WorkflowStageStatus {
@@ -829,4 +832,59 @@ model RenderQualityCheck {
 
   @@index([projectId, passed])
   @@map("render_quality_checks")
+}
+
+enum PublicationStatus {
+  DRAFT
+  READY
+  QUEUED
+  UPLOADING
+  UPLOADED_PRIVATE
+  SCHEDULED
+  PUBLISHED
+  FAILED
+  NEEDS_RECONCILIATION
+}
+
+model YoutubeConnection {
+  channelId String @id @map("channel_id") @db.Uuid
+  channel Channel @relation(fields: [channelId], references: [id], onDelete: Cascade)
+  youtubeChannelId String @unique @map("youtube_channel_id")
+  channelTitle String @map("channel_title")
+  refreshTokenEncrypted String @map("refresh_token_encrypted")
+  updatedAt DateTime @updatedAt @map("updated_at")
+  @@map("youtube_connections")
+}
+
+model YoutubeOAuthState {
+  stateHash String @id @map("state_hash")
+  ownerId String @map("owner_id") @db.Uuid
+  channelId String @map("channel_id") @db.Uuid
+  verifierEncrypted String @map("verifier_encrypted")
+  expiresAt DateTime @map("expires_at")
+  @@index([expiresAt])
+  @@map("youtube_oauth_states")
+}
+
+model ProjectPublication {
+  projectId String @id @map("project_id") @db.Uuid
+  project VideoProject @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  renderProjectId String @map("render_project_id") @db.Uuid
+  scriptVersion Int @map("script_version")
+  metadata Json
+  metadataSource String @map("metadata_source")
+  status PublicationStatus @default(DRAFT)
+  publishAt DateTime? @map("publish_at")
+  madeForKids Boolean? @map("made_for_kids")
+  syntheticContent Boolean @default(true) @map("synthetic_content")
+  youtubeVideoId String? @unique @map("youtube_video_id")
+  uploadSessionEncrypted String? @map("upload_session_encrypted")
+  errorMessage String? @map("error_message")
+  thumbnailStatus String? @map("thumbnail_status")
+  statistics Json @default("{}")
+  lastSyncedAt DateTime? @map("last_synced_at")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+  @@index([status, updatedAt])
+  @@map("project_publications")
 }
