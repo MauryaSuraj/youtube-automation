@@ -43,7 +43,7 @@ interface Asset {
         @if (project()?.script?.productionMode === 'VISUAL_STORY') {
           <section class="import-panel">
             <h2>Import scene clips</h2>
-            <p>Choose an original or authorized H.264 MP4 (max 50 MB, 60 seconds). Each clip must be at least as long as its shot. Export is silent and preserves framing.</p>
+            <p>Choose an original or authorized H.264 MP4 or WebM (max 50 MB, 60 seconds). WebM is converted to MP4. Each clip must be at least as long as its shot. Visual-story export is silent and preserves framing.</p>
             @if (project()?.script?.status !== 'APPROVED') {
               <p>Approve the storyboard before importing media.</p>
               <a routerLink="/approvals" [queryParams]="{projectId: project()?.id}">Review storyboard</a>
@@ -52,7 +52,7 @@ interface Asset {
                 <article>
                   <strong>{{scene.sceneNumber}}. {{scene.title}} · {{scene.durationSeconds}}s</strong>
                   @if (scene.animationDirection) { <p>{{scene.animationDirection}}</p> }
-                  <label>MP4 clip <input type="file" accept="video/mp4,.mp4" [disabled]="uploading()" (change)="importVideo(scene.id, $event)"></label>
+                  <label>Video clip (MP4 or WebM) <input type="file" accept="video/mp4,video/webm,.mp4,.webm" [disabled]="uploading()" (change)="importVideo(scene.id, $event)"></label>
                 </article>
               } @empty { <p>Create storyboard scenes in the project first.</p> }
               @if (uploading()) { <p>Uploading and validating video…</p> }

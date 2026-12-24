@@ -2,12 +2,24 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
-import { renderVisualStory, validateSceneVideo } from './scene-video';
+import { convertGeneratedWebm, renderVisualStory, validateSceneVideo } from './scene-video';
 
 const hasFfmpeg = spawnSync('ffmpeg', ['-version']).status === 0 && spawnSync('ffprobe', ['-version']).status === 0;
 const testMedia = hasFfmpeg ? it : it.skip;
 
 describe('real visual story media', () => {
+  testMedia('converts a verified VP9 WebM to silent H.264 and rejects a too-short source', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ltx-webm-test-'));
+    try {
+      const source = path.join(root, 'source.webm'), output = path.join(root, 'output.mp4');
+      execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=120x160:rate=16:duration=2',
+        '-c:v', 'libvpx-vp9', '-threads', '1', source]);
+      await expect(convertGeneratedWebm(source, output, 3)).rejects.toThrow('Invalid generated WebM');
+      await expect(fs.stat(output)).rejects.toThrow();
+      await expect(convertGeneratedWebm(source, output, 2)).resolves.toMatchObject({ durationSeconds: 2, width: 120, height: 160, fps: 16 });
+      await expect(validateSceneVideo(output, 2)).resolves.toMatchObject({ fps: 16 });
+    } finally { await fs.rm(root, { recursive: true, force: true }); }
+  }, 30_000);
   testMedia('validates clips and exports an exact-duration, silent H.264 portrait video', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'visual-story-test-'));
     try {

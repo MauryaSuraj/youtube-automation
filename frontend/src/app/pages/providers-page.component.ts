@@ -13,7 +13,7 @@ interface ProviderHealth {
     checkpoint?: string;
     sampler?: string;
   };
-  videoConfiguration?: {state:string;detail:string};
+  videoConfiguration?: {state:string;detail:string;preset?:string;outputWidth?:number;outputHeight?:number};
   voice: { status: 'healthy' | 'unhealthy'; provider: string; detail?: string };
   storage?: {
     status: 'healthy' | 'unhealthy' | 'disabled';
@@ -67,7 +67,9 @@ interface GpuStatus {
             <small role="alert">{{ healthError() }}</small>
           } @else { <small>Checking...</small> }
           @if (health()?.videoConfiguration; as video) {
-            <small>Video: {{ video.state.replaceAll('_',' ') }}</small><small>{{ video.detail }}</small>
+            <small>Video: {{ video.state.replaceAll('_',' ') }}</small>
+            @if (video.preset) { <small>Configured animation preset: {{ video.preset }} @if (video.outputWidth && video.outputHeight) { · {{ video.outputWidth }} × {{ video.outputHeight }} }</small> }
+            <small>{{ video.detail }}</small>
           }
           <button type="button" [disabled]="healthLoading()" (click)="refreshHealth()">Refresh checks</button>
         </article>

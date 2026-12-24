@@ -12,7 +12,8 @@ import Redis from 'ioredis';
 import { promises as fs } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import * as path from 'node:path';
-import { MAX_SCENE_VIDEO_BYTES, validateSceneVideo } from './scene-video';
+import { MAX_SCENE_VIDEO_BYTES, convertGeneratedWebm, validateSceneVideo } from './scene-video';
+import { VideoPreset } from './video-preset';
 import { resolveStorageFile } from '../common/storage-path';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -23,7 +24,7 @@ import { ComfyUiImageProvider, ImageGenerationCancelled } from './comfyui-image-
 import { VisualPromptService } from './visual-prompt.service';
 import { VoiceRegistryService } from './voice-registry.service';
 import { normalizeVoiceLanguage } from './voice-language';
-import { requireApprovedScript, sceneRevision } from '../common/production-prerequisites';
+import { isApprovedAsset, requireApprovedScript, sceneRevision } from '../common/production-prerequisites';
 import { QueueDispatchService } from '../queue/queue-dispatch.service';
 import { GpuExecutionUncertainError } from '../redis/gpu-scheduler.service';
 import { lockWorkflowClaim, WorkflowMediaClaim } from '../video-projects/workflow-fence';
@@ -59,6 +60,9 @@ interface VideoJobPayload extends Prisma.InputJsonObject {
   initialImagePrompt: string;
   characterReferencePaths?:string[];
   templateShot?:Prisma.InputJsonObject;
+  videoPreset?: VideoPreset;
+  referenceImageAssetId?: string;
+  referenceImageSha256?: string;
   negativePrompt: string;
   durationSeconds: number;
   scriptVersion: number;
@@ -117,15 +121,20 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
 
   videoConfigured(): boolean { return cpuAnimationEnabled() || this.imageProvider.videoConfigured(); }
 
-  async requestSceneVideo(ownerId: string, channelId: string, scriptId: string, sceneId: string, workflowClaim?: WorkflowMediaClaim) {
-    if (!this.videoConfigured()) throw new BadRequestException('Configure the local video provider, or import an MP4 clip');
+  async requestSceneVideo(ownerId: string, channelId: string, scriptId: string, sceneId: string, workflowClaim?: WorkflowMediaClaim, requestedPreset?: VideoPreset) {
+    if (!this.videoConfigured() && !this.imageProvider.videoConfigured(requestedPreset)) throw new BadRequestException('Configure the local video provider, or import an MP4 clip');
     const { scene, script } = await this.ensureScene(ownerId, channelId, scriptId, sceneId);
     if (script.productionMode !== 'VISUAL_STORY' || !scene.animationDirection?.trim()) {
       throw new BadRequestException('A visual story with a motion direction is required');
     }
     const templateShot=decodeTemplateShot(scene.animationDirection,scene.durationSeconds);
     if(templateShot && scene.visualDescription!==templateDescription(templateShot))throw new BadRequestException('Template shot description changed; restore the canonical scene or import an authorized clip.');
-    if(!templateShot&&cpuAnimationEnabled())throw new BadRequestException('Generate a CPU-template storyboard or configure the ComfyUI video provider for arbitrary scenes.');
+    if (templateShot && requestedPreset) throw new BadRequestException('CPU-template scenes use their authored animation, not an LTX preset');
+    if (!templateShot && !this.imageProvider.videoConfigured(requestedPreset)) throw new BadRequestException('Configure the ComfyUI video provider for arbitrary scenes.');
+    const videoPreset = templateShot ? undefined : this.imageProvider.selectedVideoPreset(requestedPreset);
+    if ((videoPreset === 'fast' || videoPreset === 'quality') && scene.durationSeconds > 5) {
+      throw new BadRequestException('Bundled LTX presets support shots up to 5 seconds; use 3-second shots for the validated laptop profile');
+    }
     const provider=templateShot?'cpu-template':'comfyui-video';
     const revision = sceneRevision(scene);
     if (workflowClaim && (revision !== workflowClaim.sceneRevision || script.version !== workflowClaim.scriptVersion)) {
@@ -137,15 +146,33 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     const characters=scene.characterIds.length?await this.prisma.character.findMany({where:{ownerId,channelId,id:{in:scene.characterIds}},include:{versions:{where:{approved:true},orderBy:{version:'desc'},take:1,include:{assets:true}}}}):[];
     const characterReferencePaths=characters.flatMap(c=>c.versions[0]?.assets??[]).filter(a=>a.relativePath).map(a=>a.relativePath);
 
+    let referenceImage: { referenceImageAssetId: string; referenceImageSha256: string } | undefined;
+    if (videoPreset === 'fast' || videoPreset === 'quality') {
+      const images = await this.prisma.mediaAsset.findMany({
+        where: { ownerId, channelId, scriptId, sceneId, kind: 'SCENE_IMAGE', status: 'READY' },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      });
+      const approvedImage = images.find(asset => asset.relativePath && isApprovedAsset(asset.metadata, script.version, revision));
+      if (approvedImage?.relativePath) {
+        const root = process.env.MEDIA_STORAGE_PATH ?? path.resolve(process.cwd(), '../storage');
+        const file = await resolveStorageFile(root, approvedImage.relativePath);
+        if ((await fs.stat(file)).size > 20 * 1024 * 1024) throw new BadRequestException('Approved scene reference exceeds 20 MB');
+        const sha = createHash('sha256').update(await fs.readFile(file)).digest('hex');
+        const recorded = (approvedImage.metadata as { sha256?: string })?.sha256;
+        if (recorded && recorded !== sha) throw new ConflictException('Approved scene image changed; regenerate and review it');
+        referenceImage = { referenceImageAssetId: approvedImage.id, referenceImageSha256: sha };
+      }
+    }
+
     const prompt = scene.visualDescription + identity + '. Motion: ' + scene.animationDirection +
       '. Consistent character appearance, natural motion, clear anatomy, cinematic vertical framing.';
     const negativePrompt = 'deformed faces, fused bodies, duplicate limbs, text, watermark, flicker, jitter';
     return this.dispatchMediaJob<VideoJobPayload>({
       ownerId, channelId, scriptId, sceneId, queueName: 'video-generation', jobType: 'scene-video',
-      inputKey: JSON.stringify({ revision, version: script.version, provider }),
+      inputKey: JSON.stringify({ revision, version: script.version, provider, videoPreset, referenceImage }),
       assetData: { ownerId, channelId, scriptId, sceneId, kind: 'SCENE_VIDEO', status: 'PENDING', providerName: provider,
-        metadata: { scriptVersion: script.version, sceneRevision: revision } },
-      payload: assetId => ({ assetId, prompt, initialImagePrompt, negativePrompt, characterReferencePaths, ...(templateShot?{templateShot}:{}), durationSeconds: scene.durationSeconds,
+        metadata: { scriptVersion: script.version, sceneRevision: revision, ...(videoPreset?{videoPreset}:{}), ...referenceImage } },
+      payload: assetId => ({ assetId, prompt, initialImagePrompt, ...(videoPreset?{videoPreset}:{}), ...referenceImage, negativePrompt, characterReferencePaths, ...(templateShot?{templateShot}:{}), durationSeconds: scene.durationSeconds,
         scriptVersion: script.version, sceneRevision: revision }),
       backoff: 30000, workflowClaim, maxAttempts: 2,
     });
@@ -153,7 +180,7 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
 
   async importSceneVideo(ownerId: string, channelId: string, scriptId: string, sceneId: string, buffer?: Buffer) {
     if (!buffer?.length || buffer.length > MAX_SCENE_VIDEO_BYTES) {
-      throw new BadRequestException('Select an MP4 file up to 50 MB');
+      throw new BadRequestException('Select an MP4 or WebM file up to 50 MB');
     }
     const { scene, script } = await this.ensureScene(ownerId, channelId, scriptId, sceneId);
     if (script.productionMode !== 'VISUAL_STORY') throw new BadRequestException('Video clips require a visual story');
@@ -162,14 +189,17 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     const relativePath = 'imports/' + ownerId + '/' + channelId + '/' + randomUUID() + '.mp4';
     const absolutePath = path.join(storageRoot, relativePath);
     await fs.mkdir(path.dirname(absolutePath), { recursive: true });
-    await fs.writeFile(absolutePath, buffer, { flag: 'wx', mode: 0o600 });
+    const webm = buffer.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3]));
+    const input = webm ? absolutePath + '.webm' : absolutePath;
+    await fs.writeFile(input, buffer, { flag: 'wx', mode: 0o600 });
     try {
       let info: Awaited<ReturnType<typeof validateSceneVideo>>;
       try {
-        info = await validateSceneVideo(absolutePath, scene.durationSeconds);
+        info = webm ? await convertGeneratedWebm(input, absolutePath, scene.durationSeconds) : await validateSceneVideo(absolutePath, scene.durationSeconds);
       } catch {
-        throw new BadRequestException('Invalid or corrupt video. Use H.264 MP4, max 50 MB, 60 seconds, up to 4K, at least the scene duration.');
+        throw new BadRequestException('Invalid or corrupt video. Use H.264 MP4 or VP8/VP9/AV1 WebM, max 50 MB, 60 seconds, up to 4K, at least the scene duration.');
       }
+      const sha256 = createHash('sha256').update(await fs.readFile(absolutePath)).digest('hex');
       return await this.prisma.$transaction(async transaction => {
         const currentScript = await requireApprovedScript(transaction, ownerId, channelId, scriptId);
         const current = await transaction.scriptScene.findFirst({ where: { id: sceneId, scriptId, ownerId, channelId } });
@@ -180,13 +210,13 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
           ownerId, channelId, scriptId, sceneId, kind: 'SCENE_VIDEO', status: 'READY',
           relativePath, mimeType: 'video/mp4', providerName: 'manual-import',
           metadata: { ...info, scriptVersion: script.version, sceneRevision: revision,
-            sha256: createHash('sha256').update(buffer).digest('hex') },
+            sourceFormat: webm ? 'webm' : 'mp4', sha256 },
         } });
       }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
     } catch (error) {
       await fs.rm(absolutePath, { force: true });
       throw error;
-    }
+    } finally { if (webm) await fs.rm(input, { force: true }); }
   }
 
   async requestSceneImage(
@@ -632,7 +662,24 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     await this.requireCurrentJobInput(payload, 'SCENE_VIDEO');
     await this.startAsset(id, attempt, payload.assetId);
     const template=payload.templateShot?TemplateShotSchema.parse(payload.templateShot):null;
-    const result=template?await renderCpuShot(template,()=>this.cancellationRequested(id,attempt)):await this.imageProvider.generateVideo(payload,()=>this.cancellationRequested(id,attempt));
+    let referenceImagePath: string | undefined;
+    if (payload.referenceImageAssetId) {
+      const target = await this.prisma.mediaAsset.findUnique({ where: { id: payload.assetId } });
+      if (!target) throw new ConflictException('Queued video asset no longer exists');
+      const reference = await this.prisma.mediaAsset.findFirst({
+        where: { id: payload.referenceImageAssetId, ownerId: target.ownerId, channelId: target.channelId,
+          scriptId: target.scriptId, sceneId: target.sceneId, kind: 'SCENE_IMAGE', status: 'READY' },
+      });
+      if (!reference?.relativePath || !isApprovedAsset(reference.metadata, payload.scriptVersion, payload.sceneRevision)) {
+        throw new ConflictException('Queued scene reference is no longer approved; generate again');
+      }
+      referenceImagePath = await resolveStorageFile(process.env.MEDIA_STORAGE_PATH ?? path.resolve(process.cwd(), '../storage'), reference.relativePath);
+      if ((await fs.stat(referenceImagePath)).size > 20 * 1024 * 1024 ||
+          createHash('sha256').update(await fs.readFile(referenceImagePath)).digest('hex') !== payload.referenceImageSha256) {
+        throw new ConflictException('Queued scene reference changed; approve a new reference and generate again');
+      }
+    }
+    const result=template?await renderCpuShot(template,()=>this.cancellationRequested(id,attempt)):await this.imageProvider.generateVideo({...payload,referenceImagePath},()=>this.cancellationRequested(id,attempt));
     let quality=this.quality ? await this.inspectGenerated(result.relativePath,()=>this.quality!.visual(result.relativePath,payload.prompt,payload.durationSeconds,payload.characterReferencePaths)) : undefined;
     // This authored, bounded template has fixed characters and supported actions; technical checks need not use a VLM.
     if(template&&quality?.decision==='REVIEW_REQUIRED'&&!process.env.OLLAMA_VISION_REVIEW_MODEL?.trim())quality={...quality,decision:'PASS',issues:[],model:'authored-template-v1'};
@@ -640,7 +687,7 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     await this.completeAsset(id, attempt, payload.assetId, {
       status: 'READY', relativePath: result.relativePath, mimeType: 'video/mp4', providerName: template?'cpu-template':'comfyui-video',
       metadata: { ...result.metadata, ...(quality?{quality}:{}), scriptVersion: payload.scriptVersion, sceneRevision: payload.sceneRevision,
-        generationPrompt: payload.prompt } as Prisma.InputJsonObject,
+        generationPrompt: payload.prompt, ...(payload.referenceImageAssetId?{referenceImageAssetId:payload.referenceImageAssetId,referenceImageSha256:payload.referenceImageSha256}:{}) } as Prisma.InputJsonObject,
     });
     return result.relativePath;
   }

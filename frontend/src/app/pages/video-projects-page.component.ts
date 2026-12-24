@@ -207,7 +207,16 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
                     @if (project.script.productionMode === 'VISUAL_STORY') {
                       <small>Clip: {{ scene.videoApproved ? 'Approved' : 'Import / review required' }} · {{ scene.durationSeconds }}s</small>
                       <a routerLink="/media" [queryParams]="{ projectId: project.id }">Import or review clip</a>
-                      @if (project.scriptId && project.stage === 'MEDIA_REVIEW' && !scene.videoApproved) { <button type="button" [disabled]="busy()" (click)="generate(project.scriptId, scene.id, 'video')">Generate local video</button> }
+                      @if (project.scriptId && project.stage === 'MEDIA_REVIEW' && !scene.videoApproved) {
+                        <button type="button" [disabled]="busy()" (click)="generate(project.scriptId, scene.id, 'video')">Generate video (configured mode)</button>
+                        @if (!scene.animationDirection?.startsWith('template:')) {
+                          @if (scene.imageApproved) { <small>Approved scene image will be reused by LTX.</small> }
+                          @else { <button type="button" [disabled]="busy()" (click)="generate(project.scriptId, scene.id, 'image')">Generate reference image for review</button> }
+                          <button type="button" [disabled]="busy()" (click)="generate(project.scriptId, scene.id, 'video', 'fast')">LTX fast · 448 × 800</button>
+                          <button type="button" [disabled]="busy()" (click)="generate(project.scriptId, scene.id, 'video', 'quality')">LTX quality · 640 × 1152</button>
+                          <small>Quality mode needs more GPU time. Use 3-second shots for the tested 6 GB profile.</small>
+                        }
+                      }
                     } @else { <small>Image: {{ scene.imageApproved ? 'Approved' : 'Needs review' }} · Voice: {{ scene.voiceApproved ? 'Approved' : 'Needs review' }}</small> }
                     @if (project.stage === 'MEDIA_REVIEW' && project.script.productionMode !== 'VISUAL_STORY') {
                       @if (!scene.imageApproved) { <button type="button" [disabled]="busy()" (click)="generate(project.script.id, scene.id, 'image')">Generate image</button> }
@@ -317,7 +326,16 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
                   <article><strong>{{ scene.sceneNumber }}. {{ scene.title }}</strong>@if (project.script?.productionMode === 'VISUAL_STORY') {
                       <small>Clip: {{ scene.videoApproved ? 'Approved' : 'Import / review required' }} · {{ scene.durationSeconds }}s</small>
                       <a routerLink="/media" [queryParams]="{ projectId: project.id }">Import or review clip</a>
-                      @if (project.scriptId && project.stage === 'MEDIA_REVIEW' && !scene.videoApproved) { <button type="button" [disabled]="busy()" (click)="generate(project.scriptId, scene.id, 'video')">Generate local video</button> }
+                      @if (project.scriptId && project.stage === 'MEDIA_REVIEW' && !scene.videoApproved) {
+                        <button type="button" [disabled]="busy()" (click)="generate(project.scriptId, scene.id, 'video')">Generate video (configured mode)</button>
+                        @if (!scene.animationDirection?.startsWith('template:')) {
+                          @if (scene.imageApproved) { <small>Approved scene image will be reused by LTX.</small> }
+                          @else { <button type="button" [disabled]="busy()" (click)="generate(project.scriptId, scene.id, 'image')">Generate reference image for review</button> }
+                          <button type="button" [disabled]="busy()" (click)="generate(project.scriptId, scene.id, 'video', 'fast')">LTX fast · 448 × 800</button>
+                          <button type="button" [disabled]="busy()" (click)="generate(project.scriptId, scene.id, 'video', 'quality')">LTX quality · 640 × 1152</button>
+                          <small>Quality mode needs more GPU time. Use 3-second shots for the tested 6 GB profile.</small>
+                        }
+                      }
                     } @else { <small>Image: {{ scene.imageApproved ? 'Approved' : 'Needs review' }} · Voice: {{ scene.voiceApproved ? 'Approved' : 'Needs review' }}</small> }</article>
                 } @empty { <p>Create scenes before generating media.</p> }
                 @if (project.scriptId) { <a routerLink="/media" [queryParams]="{ projectId: project.id }">Open project media</a> }
@@ -741,10 +759,10 @@ export class VideoProjectsPageComponent {
     this.perform(`${this.base(channelId)}/scripts/${scriptId}/scenes/breakdown`, {}, () => this.refresh());
   }
 
-  generate(scriptId: string, sceneId: string, kind: 'image' | 'voice' | 'video'): void {
+  generate(scriptId: string, sceneId: string, kind: 'image' | 'voice' | 'video', videoPreset?: 'fast' | 'quality'): void {
     const channelId = this.context.selectedChannelId();
     if (!channelId || this.busy()) return;
-    this.perform(`${this.base(channelId)}/scripts/${scriptId}/scenes/${sceneId}/generate-${kind}`, {}, () => this.refresh());
+    this.perform(`${this.base(channelId)}/scripts/${scriptId}/scenes/${sceneId}/generate-${kind}`, videoPreset ? { videoPreset } : {}, () => this.refresh());
   }
 
   private perform<T>(url: string, body: object, next: (result: T) => void): void {

@@ -24,6 +24,7 @@ import { MediaService } from './media.service';
 import { ComfyUiImageProvider } from './comfyui-image-provider';
 import { VoiceRegistryService } from './voice-registry.service';
 import { GenerateImageDto } from './dto/generate-image.dto';
+import { GenerateVideoDto } from './dto/generate-video.dto';
 import { GpuSchedulerService } from '../redis/gpu-scheduler.service';
 import { HealthService } from '../health/health.service';
 import { OllamaTextProvider } from '../ai/ollama-text-provider';
@@ -79,8 +80,8 @@ export class MediaController {
   @Post('channels/:channelId/scripts/:scriptId/scenes/:sceneId/generate-video')
   generateVideo(@CurrentUser() user: AuthenticatedUser,
     @Param('channelId', ParseUUIDPipe) channelId: string, @Param('scriptId', ParseUUIDPipe) scriptId: string,
-    @Param('sceneId', ParseUUIDPipe) sceneId: string) {
-    return this.media.requestSceneVideo(user.id, channelId, scriptId, sceneId);
+    @Param('sceneId', ParseUUIDPipe) sceneId: string, @Body() dto: GenerateVideoDto) {
+    return this.media.requestSceneVideo(user.id, channelId, scriptId, sceneId, undefined, dto?.videoPreset);
   }
 
   @Post('channels/:channelId/scripts/:scriptId/scenes/:sceneId/import-video')

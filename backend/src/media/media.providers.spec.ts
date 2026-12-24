@@ -197,6 +197,20 @@ describe('Phase 6 media providers', () => {
     expect(fetch.mock.calls[1][0]).toContain('/queue');
   });
 
+  it('downloads a terminal native SaveWEBM result rather than ignoring it', async () => {
+    const provider = new ComfyUiImageProvider({} as never);
+    const fetch = jest.spyOn(global, 'fetch');
+    fetch.mockResolvedValueOnce(new Response(JSON.stringify({
+      prompt: { status: { status_str: 'success', completed: true },
+        outputs: { node: { images: [{ filename: 'clip.webm', type: 'output' }] } } },
+    })));
+    fetch.mockResolvedValueOnce(new Response(JSON.stringify({ queue_running: [], queue_pending: [] })));
+    fetch.mockResolvedValueOnce(new Response('video-data'));
+    await expect(provider['waitForOutput']('prompt', async () => false, true)).resolves
+      .toEqual({ bytes: Buffer.from('video-data'), filename: 'clip.webm' });
+    expect(fetch.mock.calls[2][0]).toContain('filename=clip.webm');
+  });
+
   it('requires terminal prompt history and an empty ComfyUI queue for recovery', async () => {
     const provider = new ComfyUiImageProvider({} as never);
     const fetch = jest.spyOn(global, 'fetch');
