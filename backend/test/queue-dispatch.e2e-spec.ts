@@ -456,7 +456,7 @@ integration('queue outbox with isolated PostgreSQL and Redis', () => {
       ]);
       expect(await prisma.scriptScene.count({ where: { scriptId: script.id } })).toBe(1);
       expect(await prisma.mediaJob.count({ where: { scriptId: script.id } })).toBe(2);
-      await expect(workflow.resume(owner.id, channel.id, project.id, started.id)).rejects.toThrow('Review and approve');
+      await expect(workflow.resume(owner.id, channel.id, project.id, started.id)).rejects.toThrow(/Review and approve|Media jobs are queued/);
       await prisma.mediaJob.updateMany({
         where: { ownerId: owner.id, channelId: channel.id, scriptId: script.id, status: 'QUEUE_PENDING' },
         data: { status: 'COMPLETED', progress: 100, completedAt: new Date() },
@@ -497,6 +497,7 @@ integration('queue outbox with isolated PostgreSQL and Redis', () => {
           typeof finalStage.output.renderJobId !== 'string' || typeof finalStage.output.renderProjectId !== 'string') {
         throw new Error('Missing final render IDs');
       }
+      expect(finalStage.output.manifest).toEqual(renderStage.output.manifest);
       const finalJobId = finalStage.output.renderJobId;
       const finalProjectId = finalStage.output.renderProjectId;
       expect(await prisma.renderProject.findUniqueOrThrow({ where: { id: finalProjectId } }))
@@ -510,7 +511,7 @@ integration('queue outbox with isolated PostgreSQL and Redis', () => {
         } }),
         prisma.renderQualityCheck.create({ data: { projectId: finalProjectId, passed: true, hasVideo: true, hasAudio: true } }),
       ]);
-      const finalReady = await waitFor('WAITING_MANUAL', 'PUBLISHING_UNAVAILABLE');
+      const finalReady = await waitFor('COMPLETED', 'EXPORT_READY');
       expect(finalReady.message).toContain('Publishing is not yet available');
     } finally {
       await workflow.onModuleDestroy();
@@ -557,13 +558,15 @@ integration('queue outbox with isolated PostgreSQL and Redis', () => {
       stages: { create: {
         name: 'RENDER', status: 'COMPLETED',
         input: { scriptId: script.id, scriptVersion: script.version, scenes: [{ id: scene.id, revision: sceneRevision(scene) }] },
-        output: { renderProjectId: renderProject.id, renderJobId: job.id },
+        output: { renderProjectId: renderProject.id, renderJobId: job.id, aspectRatio: '16:9',
+          manifest: [{ sceneId: scene.id, revision: sceneRevision(scene),
+            assets: [{ id: randomUUID(), kind: 'SCENE_IMAGE' }, { id: randomUUID(), kind: 'VOICE_AUDIO' }] }] },
       } },
     } });
     const workflow = Object.create(ProductionWorkflowService.prototype) as ProductionWorkflowService;
     Object.assign(workflow, { prisma, stopping: true });
     expect(await workflow.resume(owner.id, channel.id, project.id, run.id)).toMatchObject({
-      status: 'WAITING_MANUAL', currentStage: 'INPUT_CHANGED', message: expect.stringContaining('Media approval changed'),
+      status: 'WAITING_MANUAL', currentStage: 'INPUT_CHANGED', message: expect.stringContaining('preview asset is unavailable'),
     });
     expect(await prisma.productionWorkflowStage.count({ where: { workflowId: run.id, name: 'FINAL_RENDER' } })).toBe(0);
     expect(await prisma.renderProject.count({ where: { scriptId: script.id } })).toBe(1);
@@ -1041,9 +1044,15 @@ integration('queue outbox with isolated PostgreSQL and Redis', () => {
     await queued!.remove();
     await prisma.queueDispatch.update({ where: { queueJobId: job.queueJobId }, data: { nextAttemptAt: new Date(0) } });
     await dispatcher['reconcileDispatched']();
+    const recovered = await dispatcher['queues'].get('video-render')!.getJob(job.queueJobId);
+    expect(recovered).toBeDefined();
+    expect((await prisma.renderJob.findUniqueOrThrow({ where: { queueJobId: job.queueJobId } })).attempts).toBe(0);
+    await recovered!.remove();
+    await prisma.renderJob.update({ where: { queueJobId: job.queueJobId }, data: { attempts: 1 } });
+    await prisma.queueDispatch.update({ where: { queueJobId: job.queueJobId }, data: { nextAttemptAt: new Date(0) } });
+    await dispatcher['reconcileDispatched']();
     expect(await dispatcher['queues'].get('video-render')!.getJob(job.queueJobId)).toBeUndefined();
-    expect((await prisma.renderJob.findUniqueOrThrow({ where: { queueJobId: job.queueJobId } })).errorMessage)
-      .toContain('Queue entry is missing');
+    expect((await prisma.renderJob.findUniqueOrThrow({ where: { queueJobId: job.queueJobId } })).errorMessage).toContain('Queue entry is missing');
   });
 
   it('cancels only never-started media while preserving previously approved assets', async () => {

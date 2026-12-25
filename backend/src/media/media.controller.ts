@@ -9,16 +9,22 @@ import {
   Query,
   Res,
   UseGuards,
+  UseInterceptors,
+  UploadedFile,
 } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
+import { MAX_SCENE_VIDEO_BYTES } from './scene-video';
 import { Response } from 'express';
 import { ApiCookieAuth, ApiTags } from '@nestjs/swagger';
 import { AuthenticatedUser } from '../common/auth/auth.types';
 import { CurrentUser } from '../common/auth/current-user.decorator';
 import { SessionGuard } from '../common/auth/session.guard';
+import { cpuAnimationEnabled } from './cpu-animation';
 import { MediaService } from './media.service';
 import { ComfyUiImageProvider } from './comfyui-image-provider';
 import { VoiceRegistryService } from './voice-registry.service';
 import { GenerateImageDto } from './dto/generate-image.dto';
+import { GenerateVideoDto } from './dto/generate-video.dto';
 import { GpuSchedulerService } from '../redis/gpu-scheduler.service';
 import { HealthService } from '../health/health.service';
 import { OllamaTextProvider } from '../ai/ollama-text-provider';
@@ -47,6 +53,7 @@ export class MediaController {
     return {
       image,
       imageConfiguration: await this.comfyui.configurationCheck(image),
+      videoConfiguration: cpuAnimationEnabled()?{state:'checks_passed',detail:'Selected original CPU vector animation template (no diffusion checkpoint); uses local SVG rasterization and FFmpeg.'}:await this.comfyui.videoConfigurationCheck(),
       voice,
       storage,
     };
@@ -68,6 +75,25 @@ export class MediaController {
       await this.comfyui.verifyEmptyQueue();
       await this.ollama.verifyNoLoadedModels();
     });
+  }
+
+  @Post('channels/:channelId/scripts/:scriptId/scenes/:sceneId/generate-video')
+  generateVideo(@CurrentUser() user: AuthenticatedUser,
+    @Param('channelId', ParseUUIDPipe) channelId: string, @Param('scriptId', ParseUUIDPipe) scriptId: string,
+    @Param('sceneId', ParseUUIDPipe) sceneId: string, @Body() dto: GenerateVideoDto) {
+    return this.media.requestSceneVideo(user.id, channelId, scriptId, sceneId, undefined, dto?.videoPreset);
+  }
+
+  @Post('channels/:channelId/scripts/:scriptId/scenes/:sceneId/import-video')
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: MAX_SCENE_VIDEO_BYTES, files: 1, fields: 0, parts: 2 } }))
+  importVideo(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('channelId', ParseUUIDPipe) channelId: string,
+    @Param('scriptId', ParseUUIDPipe) scriptId: string,
+    @Param('sceneId', ParseUUIDPipe) sceneId: string,
+    @UploadedFile() file?: { buffer: Buffer },
+  ) {
+    return this.media.importSceneVideo(user.id, channelId, scriptId, sceneId, file?.buffer);
   }
 
   @Post('channels/:channelId/scripts/:scriptId/scenes/:sceneId/generate-image')

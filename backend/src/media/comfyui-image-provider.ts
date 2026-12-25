@@ -7,6 +7,11 @@ import {
   ImageGenerationRequest,
   ImageGenerationResult,
 } from './providers';
+import { prepareVideoWorkflow, VideoWorkflowRequest } from './video-workflow';
+import { resolveStorageFile } from '../common/storage-path';
+import { MAX_SCENE_VIDEO_BYTES, convertGeneratedWebm, validateSceneVideo } from './scene-video';
+import { resolveVideoPreset, VideoPreset } from './video-preset';
+import { createHash } from 'node:crypto';
 import { GpuExecutionFinishedError, GpuSchedulerService } from '../redis/gpu-scheduler.service';
 
 export interface ComfyUiConfigurationCheck {
@@ -64,7 +69,7 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     let prepared: ReturnType<ComfyUiImageProvider['prepareWorkflow']>;
     try {
       const raw = await fs.readFile(workflowPath, 'utf8');
-      prepared = this.prepareWorkflow(JSON.parse(raw), { prompt: 'Configuration check' });
+      prepared = this.prepareWorkflow(JSON.parse(raw), { prompt: 'Configuration check',referenceFilename:'reference.png' });
     } catch (error) {
       return {
         state: 'blocked',
@@ -226,14 +231,155 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     let settings: Record<string, string | number | boolean>;
     try {
       const raw = await fs.readFile(workflowPath, 'utf8');
-      ({ workflow, settings } = this.prepareWorkflow(JSON.parse(raw), request));
+      const preview=this.prepareWorkflow(JSON.parse(raw),{...request,referenceFilename:'reference.png'});
+      let referenceFilename:string|undefined;
+      if(preview.settings.referenceConditioning){
+        const referencePath=request.characterReferencePaths?.[0];
+        if(!referencePath)throw new Error('Reference-conditioned workflow requires an approved character reference image');
+        const reference=await resolveStorageFile(process.env.MEDIA_STORAGE_PATH??path.resolve(process.cwd(),'../storage'),referencePath);
+        referenceFilename=await this.uploadImage(reference);
+      }
+      ({ workflow, settings } = this.prepareWorkflow(JSON.parse(raw), {...request,referenceFilename}));
     } catch (error) {
       throw new ServiceUnavailableException(
         `Unable to load ComfyUI workflow: ${error instanceof Error ? error.message : 'Unknown error'}`,
       );
     }
 
-    const { submitted, output } = await this.gpu.runExclusive(async (reservation) => {
+    const { submitted, output } = await this.submitWorkflow(workflow, isCancellationRequested);
+    const storageRoot =
+      process.env.MEDIA_STORAGE_PATH ?? path.resolve(process.cwd(), '../storage');
+    const relativePath = `channels/shared/images/${randomUUID()}.png`;
+    const destination = path.resolve(storageRoot, relativePath);
+    await fs.mkdir(path.dirname(destination), { recursive: true });
+    await fs.writeFile(destination, output.bytes);
+
+    return {
+      providerName: this.name,
+      providerModel: String(settings.checkpoint),
+      relativePath,
+      mimeType: 'image/png',
+      metadata: {
+        promptId: submitted.prompt_id,
+        ...settings,
+        referenceConditioning: settings.referenceConditioning === true,
+      },
+    };
+  }
+
+  videoConfigured(requested?: VideoPreset): boolean {
+    try { return resolveVideoPreset(requested) !== null; }
+    catch { return false; }
+  }
+
+  selectedVideoPreset(requested?: VideoPreset): VideoPreset {
+    try {
+      const preset = resolveVideoPreset(requested);
+      if (preset) return preset.mode;
+    } catch (error) {
+      throw new ServiceUnavailableException(error instanceof Error ? error.message : String(error));
+    }
+    throw new ServiceUnavailableException('Configure COMFYUI_VIDEO_PRESET or a custom video workflow first');
+  }
+
+  async videoConfigurationCheck(requested?: VideoPreset) {
+    try {
+      const preset = resolveVideoPreset(requested);
+      if (!preset) throw new Error('Configure COMFYUI_VIDEO_PRESET=fast or quality, or a custom API-format graph');
+      const raw = JSON.parse(await fs.readFile(preset.workflowPath, 'utf8'));
+      const prepared = prepareVideoWorkflow(raw, { prompt: 'Configuration check', durationSeconds: 3, imageFilename: 'reference.png' }, preset.environment);
+      const check = await fetch(this.baseUrl + '/object_info', { signal: AbortSignal.timeout(5000) });
+      if (!check.ok) throw new Error('ComfyUI unavailable');
+      const nodes = await check.json() as Record<string, { input?: { required?: Record<string, unknown> } }>;
+      const missing = prepared.nodeTypes.filter(name => !nodes[name]);
+      if (missing.length) throw new Error('Missing nodes: ' + missing.join(', '));
+      if (preset.mode !== 'custom') {
+        const fields: Record<string, string> = { CheckpointLoaderSimple: 'ckpt_name', CLIPLoader: 'clip_name', LatentUpscaleModelLoader: 'model_name' };
+        for (const node of Object.values(prepared.graph)) {
+          const type = node.class_type as string, field = fields[type];
+          if (!field) continue;
+          const selected = (node.inputs as Record<string, unknown>)[field];
+          const entry = nodes[type]?.input?.required?.[field];
+          const choices = Array.isArray(entry) && Array.isArray(entry[0]) ? entry[0] :
+            Array.isArray(entry) && entry[1] && typeof entry[1] === 'object' ? (entry[1] as { options?: unknown }).options : undefined;
+          if (!Array.isArray(choices) || !choices.includes(selected)) throw new Error('Missing or unverified model: ' + String(selected));
+        }
+      }
+      return { state: 'checks_passed', detail: preset.mode === 'custom' ? 'Workflow structure and node types checked; model execution not verified' : 'Workflow structure, nodes and configured LTX models checked; GPU execution and visual quality not verified here',
+        preset: preset.mode, ...prepared.settings, ...(preset.mode !== 'custom' ? { outputWidth: prepared.settings.width * preset.outputScale, outputHeight: prepared.settings.height * preset.outputScale } : {}) };
+    } catch (error) { return { state: 'blocked', detail: error instanceof Error ? error.message : String(error) }; }
+  }
+
+  async generateVideo(request: VideoWorkflowRequest & { initialImagePrompt: string;characterReferencePaths?:string[];videoPreset?:VideoPreset;referenceImagePath?:string }, cancelled: () => Promise<boolean>) {
+    const preset = resolveVideoPreset(request.videoPreset);
+    if (!preset) throw new ServiceUnavailableException('Local video workflow is not configured; import a clip instead');
+    if (request.durationSeconds > preset.maxDurationSeconds) throw new Error('Selected video preset supports shots of up to ' + preset.maxDurationSeconds + ' seconds');
+    const rawText = await fs.readFile(preset.workflowPath, 'utf8');
+    const raw = JSON.parse(rawText);
+    const check = prepareVideoWorkflow(raw, { ...request, imageFilename: 'reference.png' }, preset.environment);
+    const storageRoot = process.env.MEDIA_STORAGE_PATH ?? path.resolve(process.cwd(), '../storage');
+    let initialImagePath = check.settings.referenceConditioning ? request.referenceImagePath : undefined;
+    let generatedReference = false;
+    let imageFilename: string | undefined;
+    if (check.settings.referenceConditioning && !initialImagePath) {
+      // Keep a higher-resolution reference for pass two rather than encoding a 320px-wide still.
+      const image = await this.generate({ prompt: request.initialImagePrompt, negativePrompt: request.negativePrompt,
+        width: preset.mode === 'quality' ? 448 : check.settings.width,
+        height: preset.mode === 'quality' ? 800 : check.settings.height,
+        seed: request.seed,characterReferencePaths:request.characterReferencePaths }, cancelled);
+      initialImagePath = path.join(storageRoot, image.relativePath);
+      generatedReference = true;
+    }
+    try {
+      if (initialImagePath) imageFilename = await this.uploadImage(initialImagePath);
+      const prepared = prepareVideoWorkflow(raw, { ...request, imageFilename }, preset.environment);
+      const { submitted, output } = await this.submitWorkflow(prepared.graph, cancelled, true);
+      const relativePath = 'generated/videos/' + randomUUID() + '.mp4';
+      const destination = path.join(storageRoot, relativePath);
+      await fs.mkdir(path.dirname(destination), { recursive: true });
+      const webm = output.filename?.toLowerCase().endsWith('.webm') === true;
+      const source = webm ? destination + '.webm' : destination;
+      await fs.writeFile(source, output.bytes, { flag: 'wx' });
+      try {
+        const info = webm ? await convertGeneratedWebm(source, destination, request.durationSeconds)
+          : await validateSceneVideo(destination, request.durationSeconds);
+        if (preset.mode !== 'custom' && (info.width !== prepared.settings.width * preset.outputScale ||
+            info.height !== prepared.settings.height * preset.outputScale || Math.abs(info.fps - prepared.settings.fps) > 0.01)) {
+          throw new Error('LTX video dimensions or frame rate do not match the selected preset');
+        }
+        return { relativePath, metadata: { ...prepared.settings, ...info, promptId: submitted.prompt_id!,
+          videoPreset: preset.mode, sourceFormat: webm ? 'webm' : 'mp4',
+          generationWidth: prepared.settings.width, generationHeight: prepared.settings.height,
+          workflowHash: createHash('sha256').update(rawText).digest('hex'),
+          sha256: createHash('sha256').update(await fs.readFile(destination)).digest('hex') } };
+      } catch (error) {
+        await fs.rm(destination, { force: true });
+        throw error;
+      } finally {
+        if (webm) await fs.rm(source, { force: true });
+      }
+    } finally {
+      if (initialImagePath && generatedReference) await fs.rm(initialImagePath, { force: true });
+    }
+  }
+
+  private async uploadImage(file:string):Promise<string>{
+    const bytes=await fs.readFile(file);
+    if(bytes.length>20*1024*1024)throw new Error('Reference image exceeds 20 MB');
+    const form=new FormData();
+    const ext=path.extname(file).toLowerCase();
+    if(!['.png','.jpg','.jpeg','.webp'].includes(ext))throw new Error('Unsupported reference image format');
+    form.append('image',new Blob([new Uint8Array(bytes)],{type:ext==='.png'?'image/png':ext==='.webp'?'image/webp':'image/jpeg'}),randomUUID()+ext);
+    form.append('type','input');
+    const upload=await fetch(this.baseUrl+'/upload/image',{method:'POST',body:form,signal:AbortSignal.timeout(30_000)});
+    if(!upload.ok)throw new ServiceUnavailableException('ComfyUI reference image upload failed');
+    const result=await upload.json() as {name?:string;subfolder?:string};
+    if(!result.name||/[\\/]/.test(result.name)||result.subfolder)throw new Error('Invalid ComfyUI image upload response');
+    return result.name;
+  }
+
+  private async submitWorkflow(workflow: Record<string, unknown>, isCancellationRequested: () => Promise<boolean>, video = false) {
+    return this.gpu.runExclusive(async (reservation) => {
       if (await isCancellationRequested()) throw new ImageGenerationCancelled();
       const requestedPromptId = randomUUID();
       await reservation.recordProviderJob(requestedPromptId);
@@ -261,27 +407,9 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
         await reservation.recordProviderJob(submitted.prompt_id);
       }
 
-      const output = await this.waitForOutput(submitted.prompt_id, isCancellationRequested);
+      const output = await this.waitForOutput(submitted.prompt_id, isCancellationRequested, video);
       return { submitted, output };
     }, 'comfyui', this.baseUrl);
-    const storageRoot =
-      process.env.MEDIA_STORAGE_PATH ?? path.resolve(process.cwd(), '../storage');
-    const relativePath = `channels/shared/images/${randomUUID()}.png`;
-    const destination = path.resolve(storageRoot, relativePath);
-    await fs.mkdir(path.dirname(destination), { recursive: true });
-    await fs.writeFile(destination, output.bytes);
-
-    return {
-      providerName: this.name,
-      providerModel: String(settings.checkpoint),
-      relativePath,
-      mimeType: 'image/png',
-      metadata: {
-        promptId: submitted.prompt_id,
-        ...settings,
-        referenceConditioning: false,
-      },
-    };
   }
 
   private prepareWorkflow(raw: unknown, request: ImageGenerationRequest): {
@@ -304,6 +432,12 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
       if (matches.length !== 1) throw new Error(`Workflow must contain exactly one ${type} node`);
       return matches[0].inputs;
     };
+    const references=nodes.filter(node=>node.type==='LoadImage' && node.inputs.image==='{{reference_image}}');
+    if(references.length>1)throw new Error('Reference workflow supports one approved character reference');
+    if(references.length){
+      if(!request.referenceFilename)throw new Error('Reference filename required');
+      references[0].inputs.image=request.referenceFilename;
+    }
     const sampler = one('KSampler');
     const latent = one('EmptyLatentImage');
     const checkpoint = one('CheckpointLoaderSimple');
@@ -331,7 +465,7 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     checkpoint.ckpt_name = checkpointName;
     return {
       workflow,
-      settings: { width, height, seed, steps, sampler: samplerName, checkpoint: checkpointName },
+      settings: { width, height, seed, steps, sampler: samplerName, checkpoint: checkpointName, referenceConditioning:references.length===1 },
       nodeTypes: [...new Set(nodes.map((node) => node.type))],
     };
   }
@@ -339,9 +473,10 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
   private async waitForOutput(
     promptId: string,
     isCancellationRequested: () => Promise<boolean> = async () => false,
-  ): Promise<{ bytes: Buffer }> {
+    video = false,
+  ): Promise<{ bytes: Buffer; filename?: string }> {
     let cancellationAccepted = false;
-    for (let attempt = 0; attempt < 120; attempt += 1) {
+    for (let attempt = 0; attempt < (video ? 600 : 120); attempt += 1) {
       if (cancellationAccepted) {
         if (!(await this.isPromptQueued(promptId))) throw new ImageGenerationCancelled();
       } else if (await isCancellationRequested()) {
@@ -372,7 +507,7 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
       }
       if (response.ok) {
         const history = await response.json() as Record<string, {
-          outputs?: Record<string, { images?: Array<{ filename: string; subfolder?: string; type?: string }> }>;
+          outputs?: Record<string, Record<string, Array<{ filename: string; subfolder?: string; type?: string }>>>;
           status?: { status_str?: string; completed?: boolean; messages?: unknown };
         }>;
         const promptHistory = history[promptId];
@@ -382,8 +517,8 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
           throw new ServiceUnavailableException(`${message}; prompt is still queued`);
         }
         const image = Object.values(promptHistory?.outputs ?? {})
-          .flatMap((output) => output.images ?? [])
-          .find((item) => item.filename);
+          .flatMap((output) => (video ? ['videos','gifs','images'] : ['images']).flatMap(key=>Array.isArray(output[key])?output[key]:[]))
+          .find((item) => item && typeof item.filename === 'string' && item.filename && (!video || /\.(mp4|webm)$/i.test(item.filename)));
         if (image && promptHistory?.status?.status_str === 'success' &&
             promptHistory.status.completed === true && !(await this.isPromptQueued(promptId))) {
           const params = new URLSearchParams({
@@ -396,15 +531,34 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
           });
           if (!download.ok) {
             throw new ServiceUnavailableException(
-              `ComfyUI image download failed (${download.status})`,
+              `ComfyUI output download failed (${download.status})`,
             );
           }
-          return { bytes: Buffer.from(await download.arrayBuffer()) };
+          if (!video) return { bytes: Buffer.from(await download.arrayBuffer()) };
+          const reader = download.body?.getReader();
+          if (!reader) throw new GpuExecutionFinishedError('Video output has no body');
+          const chunks: Buffer[] = [];
+          let size = 0;
+          while (true) {
+            const chunk = await reader.read();
+            if (chunk.done) break;
+            size += chunk.value.byteLength;
+            if (size > MAX_SCENE_VIDEO_BYTES) {
+              await reader.cancel();
+              throw new GpuExecutionFinishedError('Generated clip exceeds 50 MB');
+            }
+            chunks.push(Buffer.from(chunk.value));
+          }
+          return { bytes: Buffer.concat(chunks), filename: image.filename };
+        }
+        if (video && promptHistory?.status?.status_str === 'success' && promptHistory.status.completed &&
+            !image && !(await this.isPromptQueued(promptId))) {
+          throw new GpuExecutionFinishedError('Local video workflow completed without an MP4 or WebM output');
         }
       }
       await new Promise((resolve) => setTimeout(resolve, 3000));
     }
-    throw new ServiceUnavailableException('ComfyUI image generation timed out');
+    throw new ServiceUnavailableException('ComfyUI generation timed out; verify provider state');
   }
 
   private async isPromptQueued(promptId: string): Promise<boolean> {

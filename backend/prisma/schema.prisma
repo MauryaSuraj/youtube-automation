@@ -89,6 +89,9 @@ model Channel {
   preferredPublishingTime String?      @map("preferred_publishing_time")
   timezone             String           @default("UTC")
   status               ChannelStatus    @default(ACTIVE)
+  automation           ChannelAutomation?
+  automationRuns       AutomationRun[]
+  youtubeConnection    YoutubeConnection?
   settings             ChannelSettings?
   branding             ChannelBranding?
   schedules            ChannelSchedule[]
@@ -216,6 +219,11 @@ model PromptTemplate {
   @@map("prompt_templates")
 }
 
+enum ProductionMode {
+  NARRATED_STORY
+  VISUAL_STORY
+}
+
 model Script {
   id        String       @id @default(uuid()) @db.Uuid
   ownerId   String       @map("owner_id") @db.Uuid
@@ -223,6 +231,7 @@ model Script {
   title     String
   language  String
   content   Json
+  productionMode ProductionMode @default(NARRATED_STORY) @map("production_mode")
   status    ScriptStatus @default(DRAFT)
   version   Int          @default(1)
   modelName String       @map("model_name")
@@ -258,6 +267,7 @@ enum CalendarStatus {
   IN_PRODUCTION
   PUBLISHED
   CANCELLED
+  SCHEDULED
 }
 
 model ChannelCompetitor {
@@ -397,7 +407,10 @@ model VideoProject {
   calendar   ContentCalendar? @relation(fields: [calendarId], references: [id], onDelete: SetNull)
   scriptId   String?          @unique @map("script_id") @db.Uuid
   script     Script?          @relation(fields: [scriptId], references: [id], onDelete: SetNull)
+  productionMode ProductionMode @default(NARRATED_STORY) @map("production_mode")
   contextVersion Int          @default(0) @map("context_version")
+  automationRun AutomationRun?
+  publication ProjectPublication?
   workflows  ProductionWorkflow[]
   createdAt  DateTime         @default(now()) @map("created_at")
   updatedAt  DateTime         @updatedAt @map("updated_at")
@@ -419,6 +432,7 @@ enum WorkflowStatus {
   WAITING_RENDER
   FAILED
   CANCELLED
+  COMPLETED
 }
 
 enum WorkflowStageName {
@@ -427,6 +441,7 @@ enum WorkflowStageName {
   MEDIA
   RENDER
   FINAL_RENDER
+  SEO
 }
 
 enum WorkflowStageStatus {
@@ -617,6 +632,7 @@ enum MediaAssetKind {
   DIALOGUE_AUDIO
   SFX
   PREVIEW
+  SCENE_VIDEO
 }
 
 enum MediaAssetStatus {
@@ -717,6 +733,7 @@ model RenderProject {
   fps            Int                @default(30)
   status         RenderProjectStatus @default(DRAFT)
   timeline       Json               @default("{}")
+  workflowManaged Boolean           @default(false) @map("workflow_managed")
   errorMessage   String?            @map("error_message")
   createdAt      DateTime           @default(now()) @map("created_at")
   updatedAt      DateTime           @updatedAt @map("updated_at")
@@ -819,4 +836,116 @@ model RenderQualityCheck {
 
   @@index([projectId, passed])
   @@map("render_quality_checks")
+}
+
+enum PublicationStatus {
+  DRAFT
+  READY
+  QUEUED
+  UPLOADING
+  UPLOADED_PRIVATE
+  SCHEDULED
+  PUBLISHED
+  FAILED
+  NEEDS_RECONCILIATION
+}
+
+model YoutubeConnection {
+  channelId String @id @map("channel_id") @db.Uuid
+  channel Channel @relation(fields: [channelId], references: [id], onDelete: Cascade)
+  youtubeChannelId String @unique @map("youtube_channel_id")
+  channelTitle String @map("channel_title")
+  refreshTokenEncrypted String @map("refresh_token_encrypted")
+  updatedAt DateTime @updatedAt @map("updated_at")
+  @@map("youtube_connections")
+}
+
+model YoutubeOAuthState {
+  stateHash String @id @map("state_hash")
+  ownerId String @map("owner_id") @db.Uuid
+  channelId String @map("channel_id") @db.Uuid
+  verifierEncrypted String @map("verifier_encrypted")
+  expiresAt DateTime @map("expires_at")
+  @@index([expiresAt])
+  @@map("youtube_oauth_states")
+}
+
+model ProjectPublication {
+  projectId String @id @map("project_id") @db.Uuid
+  project VideoProject @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  renderProjectId String @map("render_project_id") @db.Uuid
+  scriptVersion Int @map("script_version")
+  metadata Json
+  metadataSource String @map("metadata_source")
+  status PublicationStatus @default(DRAFT)
+  publishAt DateTime? @map("publish_at")
+  madeForKids Boolean? @map("made_for_kids")
+  syntheticContent Boolean @default(true) @map("synthetic_content")
+  youtubeVideoId String? @unique @map("youtube_video_id")
+  uploadSessionEncrypted String? @map("upload_session_encrypted")
+  errorMessage String? @map("error_message")
+  thumbnailStatus String? @map("thumbnail_status")
+  statistics Json @default("{}")
+  lastSyncedAt DateTime? @map("last_synced_at")
+  lastSyncAttemptAt DateTime? @map("last_sync_attempt_at")
+  remotePublishedAt DateTime? @map("remote_published_at")
+  metricSnapshots PublicationMetricSnapshot[]
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+  @@index([status, updatedAt])
+  @@map("project_publications")
+}
+
+model PublicationMetricSnapshot {
+  id String @id @default(uuid()) @db.Uuid
+  projectId String @map("project_id") @db.Uuid
+  publication ProjectPublication @relation(fields: [projectId], references: [projectId], onDelete: Cascade)
+  observedAt DateTime @map("observed_at")
+  statistics Json
+  @@index([projectId, observedAt])
+  @@map("publication_metric_snapshots")
+}
+
+enum AutomationRunStatus {
+  QUEUED
+  PREPARING
+  PRODUCING
+  PUBLISHING
+  COMPLETED
+  FAILED
+}
+
+model ChannelAutomation {
+  channelId String @id @map("channel_id") @db.Uuid
+  channel Channel @relation(fields: [channelId], references: [id], onDelete: Cascade)
+  enabled Boolean @default(false)
+  nextPublishAt DateTime @map("next_publish_at")
+  intervalHours Int @map("interval_hours")
+  leadHours Int @map("lead_hours")
+  config Json
+  lastError String? @map("last_error")
+  updatedAt DateTime @updatedAt @map("updated_at")
+  @@index([enabled, nextPublishAt])
+  @@map("channel_automation")
+}
+
+model AutomationRun {
+  id String @id @default(uuid()) @db.Uuid
+  channelId String @map("channel_id") @db.Uuid
+  channel Channel @relation(fields: [channelId], references: [id], onDelete: Cascade)
+  plannedDate DateTime @map("planned_date")
+  status AutomationRunStatus @default(QUEUED)
+  config Json
+  projectId String? @unique @map("project_id") @db.Uuid
+  project VideoProject? @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  researchRunId String? @map("research_run_id") @db.Uuid
+  preparationToken String? @map("preparation_token")
+  preparationLeaseUntil DateTime? @map("preparation_lease_until")
+  preparationAttempts Int @default(0) @map("preparation_attempts")
+  message String?
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+  @@unique([channelId, plannedDate])
+  @@index([status, updatedAt])
+  @@map("automation_runs")
 }

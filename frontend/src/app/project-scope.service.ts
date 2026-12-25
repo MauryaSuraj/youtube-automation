@@ -7,6 +7,8 @@ interface ProjectScope {
   id: string;
   title: string;
   scriptId: string | null;
+  script?: { productionMode?: string; version: number; status: string } | null;
+  scenes?: Array<{ id: string; revision: string; sceneNumber: number; title: string; durationSeconds: number; animationDirection?: string; videoApproved: boolean }>;
 }
 
 @Injectable({ providedIn: 'root' })

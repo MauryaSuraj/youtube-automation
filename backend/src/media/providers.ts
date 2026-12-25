@@ -4,6 +4,7 @@ export interface ImageGenerationRequest {
   width?: number;
   height?: number;
   characterReferencePaths?: string[];
+  referenceFilename?:string;
   seed?: number;
 }
 

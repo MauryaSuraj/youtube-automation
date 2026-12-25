@@ -3,7 +3,7 @@ import { ApiCookieAuth, ApiTags } from '@nestjs/swagger';
 import { AuthenticatedUser } from '../common/auth/auth.types';
 import { CurrentUser } from '../common/auth/current-user.decorator';
 import { SessionGuard } from '../common/auth/session.guard';
-import { AttachProjectScriptDto, CreateVideoProjectDto, UpdateVideoProjectDto } from './dto/create-video-project.dto';
+import { AttachProjectScriptDto, CreateVisualStoryboardDto, CreateVideoProjectDto, UpdateVideoProjectDto } from './dto/create-video-project.dto';
 import { VideoProjectsService } from './video-projects.service';
 import { ProductionWorkflowService } from './production-workflow.service';
 import { RecoverWorkflowDto, StartWorkflowDto } from './dto/workflow.dto';
@@ -49,6 +49,16 @@ export class VideoProjectsController {
     @Body() dto: UpdateVideoProjectDto,
   ) {
     return this.projects.update(user.id, channelId, projectId, dto);
+  }
+
+  @Post(':projectId/visual-storyboard')
+  createVisualStoryboard(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('channelId', ParseUUIDPipe) channelId: string,
+    @Param('projectId', ParseUUIDPipe) projectId: string,
+    @Body() dto: CreateVisualStoryboardDto,
+  ) {
+    return this.projects.createVisualStoryboard(user.id, channelId, projectId, dto.storyboard);
   }
 
   @Post(':projectId/script')

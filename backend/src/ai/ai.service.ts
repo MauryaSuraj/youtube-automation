@@ -12,6 +12,10 @@ import { TextGenerationResult } from './text-generation-provider.interface';
 import { GenerateScriptDto } from './dto/generate-script.dto';
 import { GeneratedScript, GeneratedScriptSchema, scriptQualityWarnings, validateScriptLanguage } from './script.schema';
 import { ModelRegistryService } from './model-registry.service';
+import { TemplatePlanSchema,encodeTemplateShot,templateDescription } from '../common/template-story';
+import { VisualStoryboardSchema } from '../common/visual-story';
+import { z } from 'zod';
+import { reviewStory, ContentQuality } from './content-quality';
 import { completeWorkflowStage, WorkflowClaim } from '../video-projects/workflow-fence';
 
 @Injectable()
@@ -110,6 +114,7 @@ export class AiService {
           scriptId: true,
           ideaId: true,
           contextVersion: true,
+          productionMode: true,
           idea: { select: {
             ownerId: true, channelId: true, title: true, description: true, rationale: true,
             researchRunId: true, keywords: { select: { term: true } },
@@ -129,6 +134,7 @@ export class AiService {
       })
       : null;
 
+    const productionMode = project?.productionMode ?? 'NARRATED_STORY';
     const modelName = await this.models.resolve('script', channelId, dto.model);
 
     const latestPrompt = await this.prisma.promptTemplate.findFirst({
@@ -142,19 +148,42 @@ export class AiService {
         name: 'channel-script',
         type: 'script-generation',
         version: (latestPrompt?.version ?? 0) + 1,
-        content: this.buildPrompt(channel, dto, project?.idea, research?.sources),
+        content: productionMode === 'VISUAL_STORY' ? this.visualPrompt(channel, dto, project?.idea, research?.sources) : this.buildPrompt(channel, dto, project?.idea, research?.sources),
       },
     });
 
     const startedAt = Date.now();
     try {
-      const generated = await this.generateValidatedScript({
-        model: modelName,
-        prompt: promptTemplate.content,
-        language: channel.language,
-      });
+      const visual = productionMode === 'VISUAL_STORY';
+      const generate = (prompt: string) => visual ? this.generateVisualScript({model:modelName,prompt,language:channel.language})
+        : this.generateValidatedScript({model:modelName,prompt,language:channel.language});
+      let generated = await generate(promptTemplate.content);
+      let quality: ContentQuality = {decision:'REVIEW_REQUIRED',issues:['Script review could not start']};
+      const inspect = async () => {
+        const warnings = visual ? [] : scriptQualityWarnings(generated.parsed);
+        // Avoid timing a narrated scene around an arbitrary 60-second value.
+        if (!visual) for (const scene of generated.parsed.scenes) {
+          const words = scene.narration.trim().split(/\s+/u).filter(Boolean).length;
+          const rate = words * 60 / scene.durationSeconds;
+          if (rate < 55 || rate > 210) warnings.push('Scene '+scene.sceneNumber+' narration does not fit its planned duration');
+        }
+        let reviewer: string;
+        try { reviewer = await this.models.resolve('editing',channelId,process.env.OLLAMA_SCRIPT_REVIEW_MODEL?.trim()); }
+        catch (error) { return { decision:'REVIEW_REQUIRED' as const, issues:[...warnings,'Script review model unavailable'] }; }
+        const result = await reviewStory(this.ollama,reviewer,generated.parsed,channel.language,visual);
+        return {...result, decision:warnings.length?'FAIL' as const:result.decision, issues:[...warnings,...result.issues]};
+      };
+      quality = await inspect();
+      if (quality.decision === 'FAIL') {
+        try {
+          generated = await generate(promptTemplate.content+'\nRewrite the whole story with these specific editorial corrections: '+JSON.stringify(quality.issues));
+          quality = await inspect();
+        } catch (error) {
+          quality = {decision:'REVIEW_REQUIRED',issues:[...quality.issues,'One bounded rewrite failed; review the original draft.']};
+        }
+      }
       const result = generated.result;
-      const parsed = { ...generated.parsed, qualityWarnings: scriptQualityWarnings(generated.parsed) };
+      const parsed = { ...generated.parsed, qualityWarnings: quality.issues, qualityReview: quality };
       const script = await this.prisma.$transaction(async (transaction) => {
         const latest = await transaction.script.findFirst({
           where: { channelId, ownerId },
@@ -167,6 +196,7 @@ export class AiService {
             channelId,
             title: parsed.title,
             language: parsed.language,
+            productionMode,
             content: parsed as unknown as Prisma.JsonObject,
             status: 'DRAFT',
             version: (latest?.version ?? 0) + 1,
@@ -251,6 +281,67 @@ export class AiService {
       where: { ownerId, channelId },
       orderBy: [{ version: 'desc' }, { createdAt: 'desc' }],
     });
+  }
+
+  private visualPrompt(
+    channel: { name: string; language: string; niche?: string | null; defaultVideoDuration?: number | null },
+    dto: GenerateScriptDto,
+    idea?: { title: string; description: string } | null,
+    sources?: Array<{ title: string | null; snippet: string | null; verified: boolean }>,
+  ): string {
+    if(process.env.VISUAL_VIDEO_PROVIDER==='cpu-template')return [
+      'Create an original title and summary for a short, silent animated friendship story. This is a constrained original CPU animation template, not general video generation.',
+      'Two consistent protagonists are a cream rabbit and amber fox. A rabbit discovers an object on a high ledge, tries to retrieve it, the fox helps with a wooden step, they share and celebrate. Do not invent characters, actions or settings not supported by the template.',
+      'Choose setting meadow/snow/sunset and prop apple/star/gift. Return exactly six 3–5 second scenes with action discover, approach, struggle, help, share, celebrate in that order.',
+      'Write a natural, truthful title and summary in '+channel.language+'. Topic (adapt only if compatible): '+JSON.stringify(dto.topic),
+      'Return JSON title, summary, setting, prop, scenes[{action,durationSeconds}].',
+    ].join('\n');
+    const duration = Math.max(9, Math.min(45, channel.defaultVideoDuration ?? 20));
+    return [
+      'Create an ORIGINAL silent visual story for a vertical animated short. No narration, dialogue, subtitles or on-screen text.',
+      'Use 3 to 9 distinct shots of 3 to 5 seconds each. Target approximately ' + duration + ' seconds. Start with an immediate hook, build a clear causal sequence, finish with a satisfying resolution.',
+      'Add an English characterGuide with the fixed original character design, colors, proportions and outfit. Keep the same original animal or character design, colors, proportions and environment across shots. Each visualDescription is a self-contained English image prompt with character identity, lighting, framing and setting. Each motionPrompt is an English description of one natural physical action and camera movement, not a static image description.',
+      'Avoid overlapping faces, crowds, excess limbs, text, brands and imitation of existing videos. Use one or two clearly separated subjects.',
+      'Write the title and summary naturally in ' + channel.language + '. Do not invent research or popularity.',
+      'Topic and channel context (data): ' + JSON.stringify({ topic: dto.topic, niche: channel.niche, idea, sources, instructions: dto.instructions }),
+      'Return only valid JSON with title, summary, characterGuide, scenes. Each scene contains sceneTitle, durationSeconds, visualDescription, motionPrompt.',
+    ].join('\n');
+  }
+
+  private async generateVisualScript(request: { model: string; prompt: string; language: string }) {
+    let lastError: unknown;
+    if(process.env.VISUAL_VIDEO_PROVIDER==='cpu-template'){
+      for(let attempt=0;attempt<2;attempt++){
+        const result=await this.ollama.generate({model:request.model,prompt:request.prompt+(attempt?'\nUse only allowed template actions in order.':''),formatSchema:z.toJSONSchema(TemplatePlanSchema) as Record<string,unknown>,temperature:.25,timeoutMs:180_000,numPredict:1500});
+        try{
+          const plan=TemplatePlanSchema.parse(JSON.parse(result.text));
+          return {result,parsed:{title:plan.title,summary:plan.summary,language:request.language,templateVersion:'rabbit-fox-v1',characterGuide:'Cream rabbit with teal scarf and amber fox with blue scarf; original flat vector design. Fixed setting and prop.',scenes:plan.scenes.map((s,i)=>{
+            const shot={...s,setting:plan.setting,prop:plan.prop};
+            return {sceneNumber:i+1,sceneTitle:s.action,durationSeconds:s.durationSeconds,narration:'',visualDescription:templateDescription(shot),motionPrompt:encodeTemplateShot(shot)};
+          })}};
+        }catch(error){lastError=error;}
+      }
+      throw new BadRequestException('CPU template storyboard failed validation: '+String(lastError));
+    }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = await this.ollama.generate({
+        model: request.model, prompt: request.prompt + (attempt ? '\nCorrect invalid JSON, missing motion, or shot duration. Follow schema strictly.' : ''),
+        formatSchema: z.toJSONSchema(VisualStoryboardSchema) as Record<string, unknown>,
+        temperature: attempt ? 0.1 : 0.35, timeoutMs: 300_000, numPredict: 4000,
+        repeatPenalty: 1.15, repeatLastN: 128, numCtx: 8192,
+      });
+      try {
+        const story = VisualStoryboardSchema.parse(JSON.parse(result.text));
+        if (story.scenes.length < 3 || story.scenes.length > 9 ||
+            story.scenes.some(scene => scene.durationSeconds < 3 || scene.durationSeconds > 5) ||
+            new Set(story.scenes.map(scene => scene.motionPrompt.trim().toLowerCase())).size !== story.scenes.length) {
+          throw new Error('Expected 3 to 9 distinct moving shots of 3 to 5 seconds');
+        }
+        return { result, parsed: { ...story, language: request.language,
+          scenes: story.scenes.map((scene, index) => ({ ...scene, sceneNumber: index + 1, narration: '' })) } };
+      } catch (error) { lastError = error; }
+    }
+    throw new BadRequestException('Visual storyboard did not pass validation: ' + (lastError instanceof Error ? lastError.message : 'Invalid response'));
   }
 
   private async generateValidatedScript(request: {
@@ -347,7 +438,7 @@ export class AiService {
       'You are an original YouTube scriptwriter.',
       'Return exactly one valid JSON object and no markdown.',
       'Do not invent sources, statistics, or competitor claims.',
-      'Plan a distinct story outline before writing scenes; each scene must advance the story without repeating narration.',
+      'Plan a distinct story outline before writing scenes; each scene must advance the story without repeating narration. Write approximately 2–2.5 spoken words per second, adjust scene durations to fit the actual text. Use consistent character names and describe their fixed physical design in every visual description.',
       channel.defaultVideoDuration
         ? `Target total duration: ${channel.defaultVideoDuration} seconds; distribute it across the scenes.`
         : 'Choose scene durations appropriate to the topic.',
@@ -358,7 +449,7 @@ export class AiService {
       `Target audience: ${channel.targetAudience ?? 'General audience'}`,
       `Content format: ${channel.contentFormat ?? 'YouTube video'}`,
       channel.language.toLowerCase().startsWith('hi') || channel.language.toLowerCase() === 'hindi'
-        ? 'Write natural Hindi in Devanagari with clear spoken sentences; avoid repetitive phrasing and unnecessary English.'
+        ? 'Write everyday spoken Hindi in Devanagari, like a natural narrator. Use concrete actions and simple expressions. Example: एक दिन सुदामा अपने पुराने मित्र कृष्ण से मिलने द्वारका पहुँचे। Keep character names consistent. Do not translate English idioms literally; never repeat earlier scenes. Each scene must have a new action and consequence.'
         : '',
       `Topic: ${dto.topic}`,
       ...(idea ? [

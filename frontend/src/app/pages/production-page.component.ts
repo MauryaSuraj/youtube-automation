@@ -27,6 +27,9 @@ interface RenderProject {
   scriptId: string;
   title: string;
   format: string;
+  width: number;
+  height: number;
+  workflowManaged: boolean;
   status: 'DRAFT' | 'QUEUE_PENDING' | 'RENDERING' | 'READY' | 'FAILED' | 'CANCELLED';
   errorMessage: string | null;
   outputs: RenderOutput[];
@@ -39,7 +42,7 @@ interface RenderProject {
   imports: [ReactiveFormsModule, RouterLink],
   template: `
     <div class="page">
-      <header><p>VIDEO PRODUCTION</p><h1>Render Studio</h1></header>
+      <header><p>VIDEO PRODUCTION</p><h1>Render Studio</h1><a routerLink="/render-settings">Channel editing preferences</a></header>
       @if (selectedProject(); as selected) {
         <p>Project: <a routerLink="/video-projects" [queryParams]="{ projectId: selected.id }">{{ selected.title }}</a></p>
         @if (!selected.scriptId) { <p>This project has no script to render.</p> }
@@ -62,7 +65,7 @@ interface RenderProject {
             <span>Format</span>
             <select formControlName="format">
               <option value="landscape">Landscape 1920×1080</option>
-              <option value="preview">Preview 1280×720</option>
+              <option value="preview">Preview (story aspect ratio)</option>
               <option value="portrait">Short 1080×1920</option>
             </select>
           </label>
@@ -75,13 +78,16 @@ interface RenderProject {
               <div class="project-heading">
                 <div>
                   <strong>{{ project.title }}</strong>
-                  <small>{{ project.format }} · {{ project.status }}</small>
+                  <small>{{ project.format }} · {{ project.width }}×{{ project.height }} · {{ project.status }}</small>
                 </div>
-                @if (project.status === 'DRAFT' || project.status === 'FAILED' || project.status === 'CANCELLED') {
+                @if (!project.workflowManaged && (project.status === 'DRAFT' || project.status === 'FAILED' || project.status === 'CANCELLED')) {
                   <button type="button" (click)="enqueue(project.id)">Render</button>
                 }
               </div>
 
+              @if (project.workflowManaged && (project.status === 'FAILED' || project.status === 'CANCELLED')) {
+                <p>Restart production from the video project to retry this workflow render.</p>
+              }
               @if (project.errorMessage) {
                 <p class="error">{{ project.errorMessage }}</p>
               }
@@ -103,6 +109,9 @@ interface RenderProject {
               @if (project.status === 'READY') {
                 <div class="outputs">
                   @for (output of project.outputs; track output.id) {
+                    @if (output.type === 'MP4') {
+                      <video controls preload="metadata" crossorigin="use-credentials" [src]="outputUrl(project.id, output)"></video>
+                    }
                     <a [href]="outputUrl(project.id, output)"
                        [download]="output.relativePath.split('/').pop()"
                        target="_blank">
@@ -114,7 +123,7 @@ interface RenderProject {
                   <div class="quality">
                     Quality: {{ quality.passed ? 'Passed' : 'Failed' }}
                     · Video: {{ quality.hasVideo ? 'Yes' : 'No' }}
-                    · Audio: {{ quality.hasAudio ? 'Yes' : 'No' }}
+                    · Audio: {{ quality.hasAudio ? 'Yes' : 'No track (silent output)' }}
                   </div>
                 }
               }
@@ -127,6 +136,7 @@ interface RenderProject {
     </div>
   `,
   styles: [`
+    video{display:block;max-width:100%;max-height:440px;background:#111827;margin:8px 0}
     .page{padding:28px 32px}.page header p{color:#929bab;font-size:10px;letter-spacing:1.4px;font-weight:800;margin:0 0 5px}
     h1{margin:0 0 20px}form{display:grid;grid-template-columns:2fr 1fr auto;gap:8px;margin-bottom:14px}
     label{display:grid;gap:5px;font-size:11px;color:#738096}select,button{padding:10px;border:1px solid #e7ebf2;border-radius:8px}

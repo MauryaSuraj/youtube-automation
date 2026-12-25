@@ -118,6 +118,7 @@ export class OllamaTextProvider implements TextGenerationProvider {
           model: request.model,
           prompt: request.prompt,
           stream: false,
+          ...(request.images?.length ? { images: request.images } : {}),
           keep_alive: 0,
           format: request.formatSchema ?? scriptSchema,
           options: {

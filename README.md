@@ -1,7 +1,18 @@
-# AI Creator - Docker foundation
+# AI Creator OS — personal YouTube automation
 
 This local stack provides the Angular dashboard, NestJS API, PostgreSQL, Redis,
-Ollama and optional ComfyUI image generation for a private multi-channel project.
+Ollama, optional ComfyUI, CPU vector animation and neural narration for a
+private multi-channel project. Channel automation connects research, idea
+selection, scripting, scene production, approvals, editing, final render,
+SEO, YouTube scheduling and measured analytics feedback.
+
+**Integration / manual acceptance candidate:** start with
+[AutomationGuide.md](docs/AutomationGuide.md) for installation, local provider
+setup, a private test channel and the end-to-end acceptance checklist. The
+historical phases below describe how the application was built, not how to
+manually operate each module in isolation. A configured provider is not proof
+of artistic quality; validate a real video on the target laptop before
+unattended or public publishing.
 
 ## Requirements
 
@@ -273,6 +284,8 @@ call; it does not yet generate each scene in a separate call. Near-duplicate
 warnings are heuristic and require manual review.
 
 ## Video projects
+
+For a narration-free Shorts workflow with imported moving clips, see [Visual Story Workflow](docs/VisualStoryWorkflow.md).
 
 The Video Projects workspace creates a channel-owned project before a script
 exists. An existing idea, calendar entry and script can be linked; a calendar

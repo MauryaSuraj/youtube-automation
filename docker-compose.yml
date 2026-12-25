@@ -9,6 +9,11 @@ services:
     restart: unless-stopped
     environment:
       PORT: "3000"
+      YOUTUBE_CLIENT_ID: ${YOUTUBE_CLIENT_ID:-}
+      YOUTUBE_CLIENT_SECRET: ${YOUTUBE_CLIENT_SECRET:-}
+      YOUTUBE_TOKEN_KEY: ${YOUTUBE_TOKEN_KEY:-}
+      YOUTUBE_REDIRECT_URI: ${YOUTUBE_REDIRECT_URI:-http://localhost:3000/api/v1/youtube/oauth/callback}
+      YOUTUBE_API_KEY: ${YOUTUBE_API_KEY:-}
       DATABASE_URL: postgresql://${POSTGRES_USER:-ai_creator}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-ai_creator}?schema=public
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
@@ -22,10 +27,21 @@ services:
       OLLAMA_TEXT_MODEL: ${OLLAMA_TEXT_MODEL:-}
       OLLAMA_RESEARCH_MODEL: ${OLLAMA_RESEARCH_MODEL:-}
       OLLAMA_SCRIPT_MODEL: ${OLLAMA_SCRIPT_MODEL:-}
+      OLLAMA_SCRIPT_REVIEW_MODEL: ${OLLAMA_SCRIPT_REVIEW_MODEL:-}
+      OLLAMA_VISION_REVIEW_MODEL: ${OLLAMA_VISION_REVIEW_MODEL:-}
+      SPEECH_REVIEW_URL: ${SPEECH_REVIEW_URL:-}
       OLLAMA_EDITING_MODEL: ${OLLAMA_EDITING_MODEL:-}
       OLLAMA_VISUAL_PROMPT_MODEL: ${OLLAMA_VISUAL_PROMPT_MODEL:-}
+      VISUAL_VIDEO_PROVIDER: ${VISUAL_VIDEO_PROVIDER:-comfyui}
       COMFYUI_ENABLED: ${COMFYUI_ENABLED:-false}
       COMFYUI_BASE_URL: http://comfyui:8188
+      COMFYUI_VIDEO_PRESET: ${COMFYUI_VIDEO_PRESET:-}
+      COMFYUI_VIDEO_PRESET_DIR: /data/comfyui/workflows
+      COMFYUI_VIDEO_WORKFLOW_PATH: ${COMFYUI_VIDEO_WORKFLOW_PATH:-}
+      COMFYUI_VIDEO_WIDTH: ${COMFYUI_VIDEO_WIDTH:-384}
+      COMFYUI_VIDEO_HEIGHT: ${COMFYUI_VIDEO_HEIGHT:-640}
+      COMFYUI_VIDEO_FPS: ${COMFYUI_VIDEO_FPS:-16}
+      COMFYUI_VIDEO_FRAME_MULTIPLE: ${COMFYUI_VIDEO_FRAME_MULTIPLE:-8}
       COMFYUI_WORKFLOW_PATH: ${COMFYUI_WORKFLOW_PATH:-}
       COMFYUI_CHECKPOINT: ${COMFYUI_CHECKPOINT:-}
       COMFYUI_SAMPLER: ${COMFYUI_SAMPLER:-}
@@ -33,8 +49,10 @@ services:
       ESPEAK_EXECUTABLE_PATH: ${ESPEAK_EXECUTABLE_PATH:-espeak-ng}
       ESPEAK_WORDS_PER_MINUTE: ${ESPEAK_WORDS_PER_MINUTE:-150}
       VOICE_PROVIDER: ${VOICE_PROVIDER:-espeak-ng}
+      PIPER_HTTP_URL: ${PIPER_HTTP_URL:-}
       PIPER_EXECUTABLE_PATH: ${PIPER_EXECUTABLE_PATH:-}
       PIPER_VOICE_MODEL_PATH: ${PIPER_VOICE_MODEL_PATH:-}
+      EDITING_AUDIO_PATH: /data/editing-audio
       MEDIA_STORAGE_PATH: /data/storage
       CORS_ORIGIN: ${CORS_ORIGIN:-http://127.0.0.1:4200,http://localhost:4200}
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
@@ -45,6 +63,7 @@ services:
       - "127.0.0.1:${BACKEND_PORT:-3000}:3000"
     volumes:
       - media_storage:/data/storage
+      - ./editing-audio:/data/editing-audio:ro
       - ./comfyui-workflows:/data/comfyui/workflows:ro
     depends_on:
       postgres:
@@ -123,6 +142,7 @@ services:
     environment:
       OLLAMA_KEEP_ALIVE: ${OLLAMA_KEEP_ALIVE:-5m}
       OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_MAX_LOADED_MODELS: "1"
     healthcheck:
       test: ["CMD-SHELL", "ollama list >/dev/null 2>&1"]
       interval: 20s
@@ -145,6 +165,32 @@ services:
     gpus: all
     networks: [creator-net]
 
+  # Optional free neural Hindi TTS, CPU only; no public port.
+  piper:
+    build: ./services/piper
+    profiles: ["neural-voice"]
+    restart: unless-stopped
+    environment:
+      PIPER_MODEL: ${PIPER_MODEL:-/voices/hindi.onnx}
+    volumes:
+      - ./voices:/voices:ro
+    networks: [creator-net]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health',timeout=3)"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 90s
+
+  speech-review:
+    build: ./services/speech-review
+    profiles: ["speech-review"]
+    environment:
+      WHISPER_MODEL: ${WHISPER_MODEL:-small}
+    volumes:
+      - whisper_models:/models
+    networks: [creator-net]
+
 networks:
   creator-net:
     name: ai-creator-net
@@ -156,3 +202,4 @@ volumes:
   ollama_data:
   comfyui_data:
   media_storage:
+  whisper_models:

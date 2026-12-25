@@ -1,5 +1,17 @@
 # Development audit and status
 
+## Integration candidate — 21 December 2026
+
+The implementation branch now connects research → idea → calendar → project → script → scene media → approvals → preview → final MP4 → SEO → YouTube publishing → analytics → future research. Includes hybrid/automatic modes, local provider selection, encrypted OAuth/resumable upload handling, channel schedules, bounded preparation recovery, outbox recovery of never-started jobs, editorial and decoded-media quality checks, a limited CPU animation template, and licensed local music/cue mixing. Use [AutomationGuide.md](AutomationGuide.md) for configuration and manual acceptance.
+
+Verified during this integration increment: backend and frontend builds, 141 unit tests across 28 suites, health API smoke test, fresh disposable PostgreSQL deployment of all 22 migrations, CPU-rendered six-shot animated sample and genuine FFmpeg editing/audio-mix checks. The opt-in PostgreSQL/Redis queue integration suite was not executed in this environment (18 skipped); older foreign-key differences already present in the migration history are deliberately preserved. No live Google OAuth/uploader, target-laptop GPU model inference, or neural Hindi voice quality was verified in this increment. CPU vector animation is limited to an authored rabbit-and-fox plot; arbitrary generative animation requires a working local graph and model.
+
+The material below is a **historical development audit** from before this candidate, not the current feature inventory or a claim of deployment to the owner’s machine.
+
+---
+
+## Historical audit
+
 This is a working audit against [MasterDevelopment.md](MasterDevelopment.md),
 not a claim that the entire specification has been verified. Baseline revision:
 `45a4846`; this document also covers the current uncommitted Phase A changes.

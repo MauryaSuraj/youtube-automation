@@ -2,6 +2,7 @@ import { BadRequestException, ConflictException, Injectable, NotFoundException }
 import { Prisma } from '@prisma/client';
 import { isUUID } from 'class-validator';
 import { isApprovedAsset, sceneRevision } from '../common/production-prerequisites';
+import { VisualStoryboardSchema, mediaRequirement } from '../common/visual-story';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateVideoProjectDto, UpdateVideoProjectDto } from './dto/create-video-project.dto';
 
@@ -16,7 +17,7 @@ export class VideoProjectsService {
       include: {
         idea: { select: { id: true, title: true, ownerId: true, channelId: true } },
         calendar: { select: { id: true, title: true, plannedDate: true, timezone: true, ownerId: true, channelId: true } },
-        script: { select: { id: true, title: true, status: true, version: true, ownerId: true, channelId: true } },
+        script: { select: { id: true, title: true, status: true, version: true, productionMode: true, ownerId: true, channelId: true } },
       },
       orderBy: { createdAt: 'desc' },
     });
@@ -26,7 +27,7 @@ export class VideoProjectsService {
       calendar: calendar?.ownerId === ownerId && calendar.channelId === channelId
         ? { id: calendar.id, title: calendar.title, plannedDate: calendar.plannedDate, timezone: calendar.timezone } : null,
       script: script?.ownerId === ownerId && script.channelId === channelId
-        ? { id: script.id, title: script.title, status: script.status, version: script.version } : null,
+        ? { id: script.id, title: script.title, status: script.status, version: script.version, productionMode: script.productionMode } : null,
     }));
   }
 
@@ -49,18 +50,59 @@ export class VideoProjectsService {
           const idea = await transaction.contentIdea.findFirst({ where: { id: ideaId, ownerId, channelId }, select: { id: true } });
           if (!idea) throw new NotFoundException('Content idea not found');
         }
+        let productionMode = dto.productionMode ?? 'NARRATED_STORY';
         if (dto.scriptId) {
-          const script = await transaction.script.findFirst({ where: { id: dto.scriptId, ownerId, channelId }, select: { id: true } });
+          const script = await transaction.script.findFirst({ where: { id: dto.scriptId, ownerId, channelId }, select: { id: true, productionMode: true } });
           if (!script) throw new NotFoundException('Script not found');
+          productionMode = script.productionMode;
         }
         return transaction.videoProject.create({
-          data: { ownerId, channelId, title, ideaId, calendarId: dto.calendarId, scriptId: dto.scriptId },
+          data: { ownerId, channelId, title, ideaId, calendarId: dto.calendarId, scriptId: dto.scriptId, productionMode },
         });
       });
     } catch (error) {
       this.throwConflict(error);
       throw error;
     }
+  }
+
+  async createVisualStoryboard(ownerId: string, channelId: string, projectId: string, storyboard: unknown) {
+    const validation = VisualStoryboardSchema.safeParse(storyboard);
+    if (!validation.success) throw new BadRequestException(validation.error.issues.map(issue =>
+      issue.path.join('.') + ': ' + issue.message).join('; '));
+    const story = validation.data;
+    return this.prisma.$transaction(async transaction => {
+      const locked = await transaction.videoProject.updateMany({
+        where: { id: projectId, ownerId, channelId, scriptId: null },
+        data: { updatedAt: new Date() },
+      });
+      if (!locked.count) throw new ConflictException('Project is unavailable or already has a script');
+      const active = await transaction.productionWorkflow.findFirst({
+        where: { projectId, status: { in: ['ACTIVE', 'WAITING_APPROVAL', 'WAITING_MANUAL', 'WAITING_RENDER'] } },
+      });
+      if (active) throw new ConflictException('Cancel the active workflow before importing a storyboard');
+      const channel = await transaction.channel.findFirst({ where: { id: channelId, ownerId } });
+      if (!channel) throw new NotFoundException('Channel not found');
+      const content = {
+        title: story.title, summary: story.summary, language: channel.language,
+        scenes: story.scenes.map((scene, index) => ({ ...scene, sceneNumber: index + 1, narration: '' })),
+      };
+      const script = await transaction.script.create({
+        data: {
+          ownerId, channelId, title: story.title, language: channel.language,
+          productionMode: 'VISUAL_STORY', status: 'DRAFT', version: 1,
+          modelName: 'manual-storyboard', content,
+        },
+      });
+      await transaction.scriptVersion.create({ data: {
+        scriptId: script.id, version: 1, modelName: 'manual-storyboard', content,
+      } });
+      await transaction.approval.create({ data: {
+        ownerId, entityId: script.id, entityType: 'SCRIPT', status: 'PENDING', version: 1,
+      } });
+      await transaction.videoProject.update({ where: { id: projectId }, data: { scriptId: script.id, productionMode: 'VISUAL_STORY' } });
+      return script;
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   }
 
   async attachScript(ownerId: string, channelId: string, projectId: string, scriptId: string) {
@@ -70,11 +112,11 @@ export class VideoProjectsService {
         if (!project) throw new NotFoundException('Video project not found');
         if (project.scriptId === scriptId) return project;
         if (project.scriptId) throw new ConflictException('This project already has a script');
-        const script = await transaction.script.findFirst({ where: { id: scriptId, ownerId, channelId }, select: { id: true } });
+        const script = await transaction.script.findFirst({ where: { id: scriptId, ownerId, channelId }, select: { id: true, productionMode: true } });
         if (!script) throw new NotFoundException('Script not found');
         const updated = await transaction.videoProject.updateMany({
           where: { id: projectId, ownerId, channelId, scriptId: null },
-          data: { scriptId },
+          data: { scriptId, productionMode: script.productionMode },
         });
         if (!updated.count) {
           const current = await transaction.videoProject.findFirst({ where: { id: projectId, ownerId, channelId } });
@@ -176,7 +218,7 @@ export class VideoProjectsService {
     }
     const script = await this.prisma.script.findFirst({
       where: { id: project.scriptId, ownerId, channelId },
-      select: { id: true, title: true, status: true, version: true, language: true, content: true },
+      select: { id: true, title: true, status: true, version: true, language: true, content: true, productionMode: true },
     });
     if (!script) throw new ConflictException('Project script is unavailable in this channel');
     const [approval, scenes, assets, mediaJobs, renders] = await Promise.all([
@@ -186,7 +228,7 @@ export class VideoProjectsService {
       }),
       this.prisma.scriptScene.findMany({ where: { ownerId, channelId, scriptId: script.id }, orderBy: { sceneNumber: 'asc' } }),
       this.prisma.mediaAsset.findMany({
-        where: { ownerId, channelId, scriptId: script.id, status: 'READY', kind: { in: ['SCENE_IMAGE', 'VOICE_AUDIO'] } },
+        where: { ownerId, channelId, scriptId: script.id, status: 'READY', kind: { in: ['SCENE_IMAGE', 'VOICE_AUDIO', 'SCENE_VIDEO'] } },
         select: { sceneId: true, kind: true, metadata: true, relativePath: true },
       }),
       this.prisma.mediaJob.findMany({
@@ -210,15 +252,15 @@ export class VideoProjectsService {
     ]);
     const sceneStates = scenes.map((scene) => {
       const revision = sceneRevision(scene);
-      const approved = (kind: 'SCENE_IMAGE' | 'VOICE_AUDIO') => assets.some(
+      const approved = (kind: 'SCENE_IMAGE' | 'VOICE_AUDIO' | 'SCENE_VIDEO') => assets.some(
         (asset) => asset.sceneId === scene.id && asset.kind === kind && Boolean(asset.relativePath) &&
           isApprovedAsset(asset.metadata, script.version, revision),
       );
       return {
-        id: scene.id, sceneNumber: scene.sceneNumber, title: scene.sceneTitle,
+        id: scene.id, revision, sceneNumber: scene.sceneNumber, title: scene.sceneTitle,
         narration: scene.narration, visualDescription: scene.visualDescription, durationSeconds: scene.durationSeconds,
-        characterIds: scene.characterIds,
-        imageApproved: approved('SCENE_IMAGE'), voiceApproved: approved('VOICE_AUDIO'),
+        characterIds: scene.characterIds, animationDirection: scene.animationDirection,
+        imageApproved: approved('SCENE_IMAGE'), voiceApproved: approved('VOICE_AUDIO'), videoApproved: approved('SCENE_VIDEO'),
       };
     });
     const characterIds = [...new Set(scenes.flatMap(scene => scene.characterIds))];
@@ -239,9 +281,9 @@ export class VideoProjectsService {
     } else if (!sceneStates.length) {
       stage = 'STORYBOARD';
       blocker = 'Create scenes from the approved script.';
-    } else if (sceneStates.some((scene) => !scene.imageApproved || !scene.voiceApproved)) {
+    } else if (sceneStates.some((scene) => script.productionMode === 'VISUAL_STORY' ? !scene.videoApproved : !scene.imageApproved || !scene.voiceApproved)) {
       stage = 'MEDIA_REVIEW';
-      blocker = 'Generate and approve current image and voice assets for every scene.';
+      blocker = 'Provide and approve the current ' + mediaRequirement(script.productionMode) + ' for every scene.';
     }
     return { ...project, calendar, idea, research, script, stage, blocker, scenes: sceneStates, characters, missingCharacterReferences, mediaJobs, renders };
   }

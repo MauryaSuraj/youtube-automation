@@ -1,3 +1,4 @@
+import { AutomationModule } from './automation/automation.module';
 import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { HealthModule } from './health/health.module';
@@ -29,6 +30,7 @@ import { VideoProjectsModule } from './video-projects/video-projects.module';
     MediaModule,
     RenderModule,
     VideoProjectsModule,
+    AutomationModule,
     HealthModule,
   ],
 })

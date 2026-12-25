@@ -149,6 +149,7 @@ export class CreativeService {
         durationSeconds: number;
         narration: string;
         visualDescription: string;
+        motionPrompt?: string;
       }>;
     };
     if (!content.scenes?.length) {
@@ -188,6 +189,7 @@ export class CreativeService {
             soundEffects: [],
             subtitleText: scene.narration,
             imagePrompt: scene.visualDescription,
+            animationDirection: scene.motionPrompt,
           },
         });
         existingNumbers.add(scene.sceneNumber);
@@ -253,6 +255,20 @@ export class CreativeService {
         if (expectedScriptVersion !== undefined && script.version !== expectedScriptVersion) {
           throw new ConflictException('The script changed while editing; refresh the project and try again');
         }
+        if (script.productionMode === 'VISUAL_STORY') {
+          if ((changes.narration !== undefined && changes.narration !== '') ||
+              (changes.subtitleText !== undefined && changes.subtitleText !== '') ||
+              (changes.dialogues?.length ?? 0) > 0) {
+            throw new BadRequestException('Visual story scenes must not contain narration, dialogue or subtitles');
+          }
+          if (changes.durationSeconds !== undefined && (!Number.isInteger(changes.durationSeconds) || changes.durationSeconds < 1 || changes.durationSeconds > 15)) {
+            throw new BadRequestException('Visual story shots must be between 1 and 15 seconds');
+          }
+          if (changes.visualDescription !== undefined && (changes.visualDescription?.trim().length ?? 0) < 10 ||
+              changes.animationDirection !== undefined && (changes.animationDirection?.trim().length ?? 0) < 10) {
+            throw new BadRequestException('Visual description and motion direction must contain at least 10 characters');
+          }
+        }
         const updated = await transaction.scriptScene.update({
           where: { id: sceneId },
           data: {
@@ -265,6 +281,9 @@ export class CreativeService {
           where: { scriptId, ownerId, channelId },
           orderBy: { sceneNumber: 'asc' },
         });
+        if (script.productionMode === 'VISUAL_STORY' && scenes.reduce((total, item) => total + item.durationSeconds, 0) > 180) {
+          throw new BadRequestException('Visual stories must be at most 180 seconds');
+        }
         const previous = script.content && typeof script.content === 'object' && !Array.isArray(script.content)
           ? script.content : {};
         const snapshot: Prisma.InputJsonObject = {

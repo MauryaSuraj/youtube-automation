@@ -1,0 +1,67 @@
+{
+  "title": "आधी रात का दरवाज़ा",
+  "summary": "एक काल्पनिक डरावनी कहानी: सुनसान हवेली में आधी रात की दस्तक, अपने आप जलती लालटेन और रहस्यमय पदचिह्न।",
+  "characterGuide": "No visible human characters. The watchman is implied through a first-person viewpoint. A single persistent Indian haveli, carved weathered stone archways, dark antique wooden double door, iron ring handles, cool indigo moonlight and warm amber lantern light. Cinematic stylized realistic 3D animation; vertical framing; no words, logos or watermarks.",
+  "scenes": [
+    {
+      "sceneTitle": "The haveli at midnight",
+      "durationSeconds": 3,
+      "visualDescription": "The exterior of an abandoned old Indian haveli at midnight, viewed from beneath a carved stone archway. A moon above the courtyard illuminates a slightly ajar dark antique wooden door, amber lantern on the right and fog across wet stone pavement. No people, no text.",
+      "motionPrompt": "Very slow forward cinematic camera movement. Thin fog drifts at ground level. The doorway and stonework remain stable."
+    },
+    {
+      "sceneTitle": "Twelfth hour",
+      "durationSeconds": 3,
+      "visualDescription": "Close framing of an antique brass pendulum clock inside the same haveli's ruined entrance hall. Its hands point to twelve; cool moonlight grazes its cracked wooden frame. No people.",
+      "motionPrompt": "The camera holds almost still. The pendulum barely swings, and soft dust hangs in the moonbeam."
+    },
+    {
+      "sceneTitle": "A knock from inside",
+      "durationSeconds": 3,
+      "visualDescription": "Close angled view of the same wooden door from the courtyard, showing the antique iron ring handles and worn wooden panels in warm lantern light.",
+      "motionPrompt": "A restrained slow approach toward the iron ring. A faint vibration in the door, no new objects or deformation."
+    },
+    {
+      "sceneTitle": "The lantern",
+      "durationSeconds": 3,
+      "visualDescription": "Close view of an old wall-mounted amber oil lantern in the deserted entrance hall, cracked plaster, cool shadows, no characters or visible source of the flame.",
+      "motionPrompt": "The amber light gently increases and flickers. Camera fixed. Keep the lantern's shape coherent."
+    },
+    {
+      "sceneTitle": "The empty corridor",
+      "durationSeconds": 3,
+      "visualDescription": "A long vacant corridor inside the old haveli, carved pillars, weathered plaster, thin dusty floor, one amber light beyond an arch, deep blue moonlight.",
+      "motionPrompt": "Slow forward tracking, a little dust suspended in the air. Preserve vanishing point and all architecture."
+    },
+    {
+      "sceneTitle": "Footprints",
+      "durationSeconds": 3,
+      "visualDescription": "Low eye-level close view of dusty stone flooring in the corridor. A trail of human footprints leads into darkness; the hall is empty, no legs or bodies visible.",
+      "motionPrompt": "Slow controlled camera slide along the trail of footprints. Subtle dust drifts, no new shapes appear."
+    },
+    {
+      "sceneTitle": "The open doorway",
+      "durationSeconds": 3,
+      "visualDescription": "From the inner hall, look toward the same old wooden door, slightly more open, framing an empty moonlit courtyard. All surfaces retain the same weathered stone and wood.",
+      "motionPrompt": "Gentle camera push in; the open door stays coherent and moves only a little on its hinges."
+    },
+    {
+      "sceneTitle": "Nobody there",
+      "durationSeconds": 3,
+      "visualDescription": "Wide view from the doorway into an empty courtyard. Dark windows, potted plants, the moon, a silent carved stone arch and faint haze. No people or ghost bodies.",
+      "motionPrompt": "A slow lateral camera drift reveals the deserted courtyard. Haze moves subtly."
+    },
+    {
+      "sceneTitle": "The light goes out",
+      "durationSeconds": 3,
+      "visualDescription": "Return to the lantern on the interior wall. The amber glow is faint; beyond the lamp the corridor is nearly black but recognizable.",
+      "motionPrompt": "The light gradually dims while the architecture stays fixed. The camera pauses."
+    },
+    {
+      "sceneTitle": "Behind you",
+      "durationSeconds": 3,
+      "visualDescription": "Point-of-view shot turning back toward the dark courtyard entrance. The shadowed doorway is open, a trace of moonlight reveals steps; no person is shown.",
+      "motionPrompt": "A tiny backward camera move and steady hold on the dark doorway. Finish without a hard flash or any appearance of a monster."
+    }
+  ]
+}

@@ -48,7 +48,7 @@ interface Channel {
             <a routerLink="/publishing" routerLinkActive="active"><span>↗</span>Publishing</a>
             <a routerLink="/analytics" routerLinkActive="active"><span>▥</span>Analytics</a>
             <a routerLink="/providers" routerLinkActive="active"><span>⚙</span>AI Models</a>
-            <a routerLink="/settings" routerLinkActive="active"><span>⚙</span>System Settings</a>
+            <a routerLink="/automation" routerLinkActive="active"><span>⚙</span>Channel Automation</a>
           </nav>
         </aside>
 

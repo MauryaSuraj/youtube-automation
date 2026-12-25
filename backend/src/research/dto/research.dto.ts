@@ -1,4 +1,4 @@
-import { IsArray, IsOptional, IsString, MaxLength, MinLength, ValidateNested } from 'class-validator';
+import { IsArray, IsBoolean, IsOptional, IsString, MaxLength, MinLength, ValidateNested } from 'class-validator';
 import { Type } from 'class-transformer';
 
 export class ResearchSourceDto {
@@ -16,6 +16,10 @@ export class ResearchSourceDto {
 }
 
 export class CreateResearchDto {
+  @IsOptional()
+  @IsBoolean()
+  useYoutubeEvidence?: boolean;
+
   @IsString()
   @MinLength(3)
   @MaxLength(2000)

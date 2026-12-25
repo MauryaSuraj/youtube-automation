@@ -15,6 +15,10 @@ import { ChannelContextService } from '../channel-context.service';
         <div class="notice">Select or create a channel to begin.</div>
       }
       <div class="cards">
+        <a routerLink="/automation" class="card"><small>Start here</small><strong>Channel Automation</strong><span>Schedule complete production →</span></a>
+        <a routerLink="/video-projects" class="card"><small>Production</small><strong>Video projects</strong><span>Follow each video →</span></a>
+        <a routerLink="/publishing" class="card"><small>Publishing</small><strong>SEO &amp; uploads</strong><span>Review or connect YouTube →</span></a>
+        <a routerLink="/analytics" class="card"><small>Performance</small><strong>Analytics</strong><span>Refresh YouTube statistics →</span></a>
         <a routerLink="/research" class="card"><small>Research</small><strong>Ideas</strong><span>Discover topics →</span></a>
         <a routerLink="/studio" class="card"><small>AI Studio</small><strong>Scripts</strong><span>Generate content →</span></a>
         <a routerLink="/characters" class="card"><small>Characters</small><strong>Studio</strong><span>Maintain identity →</span></a>

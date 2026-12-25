@@ -77,3 +77,10 @@ uploads/
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+# Local model weights and config (never commit)
+voices/*
+!voices/.gitkeep
+
+editing-audio/*
+!editing-audio/.gitkeep

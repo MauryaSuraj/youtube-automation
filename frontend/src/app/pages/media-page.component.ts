@@ -1,8 +1,8 @@
 import { Component, DestroyRef, effect, inject, signal, untracked } from '@angular/core';
 import { HttpClient, HttpHeaders, HttpParams } from '@angular/common/http';
-import { toSignal } from '@angular/core/rxjs-interop';
+import { takeUntilDestroyed, toSignal } from '@angular/core/rxjs-interop';
 import { ActivatedRoute, RouterLink } from '@angular/router';
-import { finalize } from 'rxjs';
+import { finalize, interval } from 'rxjs';
 import { ChannelContextService } from '../channel-context.service';
 import { ProjectScopeService } from '../project-scope.service';
 
@@ -18,11 +18,12 @@ interface Job {
 
 interface Asset {
   id: string;
-  kind: 'SCENE_IMAGE' | 'VOICE_AUDIO' | 'CHARACTER_REFERENCE';
+  kind: 'SCENE_IMAGE' | 'VOICE_AUDIO' | 'CHARACTER_REFERENCE' | 'SCENE_VIDEO';
+  sceneId: string | null;
   status: 'PENDING' | 'PROCESSING' | 'READY' | 'FAILED' | 'CANCELLED' | 'ARCHIVED';
   relativePath: string | null;
   mimeType: string | null;
-  metadata: { review?: { status?: string } } | null;
+  metadata: { quality?:{decision:string;issues:string[]};scriptVersion?: number; sceneRevision?: string; durationSeconds?: number; review?: { status?: string } } | null;
 }
 
 @Component({
@@ -30,7 +31,7 @@ interface Asset {
   imports: [RouterLink],
   template: `
     <div class="page">
-      <header><p>CHANNEL MEDIA</p><h1>Media Library</h1></header>
+      <header><p>CHANNEL MEDIA</p><h1>Media Library</h1><button type="button" (click)="load()">Refresh media</button></header>
       @if (project(); as selected) {
         <p>Project: <a routerLink="/video-projects" [queryParams]="{ projectId: selected.id }">{{ selected.title }}</a></p>
         @if (!selected.scriptId) { <p>This project has no script or media yet.</p> }
@@ -39,6 +40,25 @@ interface Asset {
       @if (!context.selectedChannel()) {
         <div class="empty">Select a channel first.</div>
       } @else {
+        @if (project()?.script?.productionMode === 'VISUAL_STORY') {
+          <section class="import-panel">
+            <h2>Import scene clips</h2>
+            <p>Choose an original or authorized H.264 MP4 or WebM (max 50 MB, 60 seconds). WebM is converted to MP4. Each clip must be at least as long as its shot. Visual-story export is silent and preserves framing.</p>
+            @if (project()?.script?.status !== 'APPROVED') {
+              <p>Approve the storyboard before importing media.</p>
+              <a routerLink="/approvals" [queryParams]="{projectId: project()?.id}">Review storyboard</a>
+            } @else {
+              @for (scene of project()?.scenes ?? []; track scene.id) {
+                <article>
+                  <strong>{{scene.sceneNumber}}. {{scene.title}} · {{scene.durationSeconds}}s</strong>
+                  @if (scene.animationDirection) { <p>{{scene.animationDirection}}</p> }
+                  <label>Video clip (MP4 or WebM) <input type="file" accept="video/mp4,video/webm,.mp4,.webm" [disabled]="uploading()" (change)="importVideo(scene.id, $event)"></label>
+                </article>
+              } @empty { <p>Create storyboard scenes in the project first.</p> }
+              @if (uploading()) { <p>Uploading and validating video…</p> }
+            }
+          </section>
+        }
         <div class="grid">
           <section>
             <h2>Jobs</h2>
@@ -52,12 +72,12 @@ interface Asset {
                     Cancel queued job
                   </button>
                 }
-                @if (job.status === 'RUNNING' && job.queueName === 'image-generation') {
+                @if (job.status === 'RUNNING' && (job.queueName === 'image-generation' || job.queueName === 'video-generation')) {
                   @if (job.cancelRequestedAt) {
                     <p>Cancellation requested; waiting for ComfyUI to stop this job.</p>
                   } @else {
                     <button type="button" [disabled]="cancelling().has(job.id)" (click)="cancelJob(job)">
-                      Request image cancellation
+                      Request generation cancellation
                     </button>
                   }
                 }
@@ -77,18 +97,23 @@ interface Asset {
             @for (asset of assets(); track asset.id) {
               <article class="asset-card">
                 <div class="asset-heading">
-                  <div><strong>{{ asset.kind }}</strong><small>{{ asset.status }} · {{ asset.metadata?.review?.status === 'APPROVED' ? 'Approved' : 'Not approved' }}</small></div>
+                  <div><strong>{{ assetLabel(asset) }}</strong><small>{{ asset.status }} · {{ !isCurrent(asset) ? 'Previous revision' : asset.metadata?.review?.status === 'APPROVED' ? 'Approved' : 'Not approved' }}</small></div>
                   @if (asset.status === 'READY') {
-                    @if ((asset.kind === 'SCENE_IMAGE' || asset.kind === 'VOICE_AUDIO') && asset.metadata?.review?.status !== 'APPROVED') {
+                    @if ((asset.kind === 'SCENE_IMAGE' || asset.kind === 'VOICE_AUDIO' || asset.kind === 'SCENE_VIDEO') && isCurrent(asset) && asset.metadata?.review?.status !== 'APPROVED') {
                       <button type="button" (click)="approveAsset(asset)">Approve</button>
                     }
                     <button type="button" (click)="downloadAsset(asset)">Download</button>
                   }
                 </div>
+                @if(asset.metadata?.quality;as quality){<p><strong>Quality review: {{quality.decision.replaceAll('_',' ')}}</strong></p>@for(issue of quality.issues;track $index){<small>{{issue}}</small>}}
                 @if (asset.relativePath) {
                   <code>{{ asset.relativePath }}</code>
                 } @else {
                   <p>Not generated.</p>
+                }
+                @if (asset.status === 'READY' && asset.kind === 'SCENE_VIDEO') {
+                  <video controls preload="metadata" crossorigin="use-credentials" [src]="assetUrl(asset)"></video>
+                  @if (asset.metadata?.durationSeconds; as duration) { <small>{{duration}} seconds</small> }
                 }
                 @if (asset.status === 'READY' && previewUrls()[asset.id]; as preview) {
                   @if (asset.kind === 'SCENE_IMAGE') {
@@ -114,6 +139,7 @@ interface Asset {
     strong,small{display:block}.asset-card small{color:#738096;margin-top:3px}
     code{display:block;overflow-wrap:anywhere;margin:8px 0;font-size:10px;color:#59647a}
     img{width:100%;max-height:360px;object-fit:contain;border-radius:8px;background:#111827}
+    video{display:block;width:100%;max-height:420px;background:#111827;margin:8px 0}.import-panel{background:white;border:1px solid #e7ebf2;border-radius:10px;padding:14px;margin:14px 0}.import-panel article{margin:10px 0}
     audio{width:100%;margin-top:8px}.asset-heading{display:flex;justify-content:space-between}
     .asset-heading button{border:1px solid #ddd6fb;border-radius:8px;background:#f8f7ff;color:#6258c9;padding:7px 9px}
     .empty{background:#fff;border:1px solid #e7ebf2;border-radius:10px;padding:18px}
@@ -125,7 +151,11 @@ export class MediaPageComponent {
   private readonly params = toSignal(this.route.queryParamMap, { initialValue: this.route.snapshot.queryParamMap });
   private readonly scope = inject(ProjectScopeService);
   readonly context = inject(ChannelContextService);
-  readonly project = signal<{ id: string; title: string; scriptId: string | null } | null>(null);
+  readonly project = signal<{ id: string; title: string; scriptId: string | null;
+    script?: { productionMode?: string; version: number; status: string } | null;
+    scenes?: Array<{id: string; revision: string; title: string; sceneNumber: number; durationSeconds: number; animationDirection?: string; videoApproved: boolean}>;
+  } | null>(null);
+  readonly uploading = signal(false);
   readonly jobs = signal<Job[]>([]);
   readonly assets = signal<Asset[]>([]);
   readonly previewUrls = signal<Record<string, string>>({});
@@ -137,6 +167,9 @@ export class MediaPageComponent {
 
   constructor() {
     inject(DestroyRef).onDestroy(() => this.clearPreviews());
+    interval(5000).pipe(takeUntilDestroyed()).subscribe(() => {
+      if (this.jobs().some(job => job.status === 'QUEUE_PENDING' || job.status === 'RUNNING')) this.load();
+    });
     effect(onCleanup => {
       this.context.channelVersion();
       const channelId = this.context.selectedChannelId();
@@ -170,7 +203,7 @@ export class MediaPageComponent {
     this.previewUrls.set({});
   }
 
-  private load(): void {
+  load(): void {
     const channelId = this.context.selectedChannelId();
     if (!channelId || !this.scopeReady) {
       this.jobs.set([]);
@@ -199,7 +232,7 @@ export class MediaPageComponent {
         if (this.context.selectedChannelId() !== channelId || this.scopeVersion !== version) return;
         this.assets.set(assets);
         for (const asset of assets) {
-          if (asset.status === 'READY' && !this.previewUrls()[asset.id]) {
+          if (asset.status === 'READY' && asset.kind !== 'SCENE_VIDEO' && !this.previewUrls()[asset.id]) {
             this.loadPreview(channelId, asset, version);
           }
         }
@@ -207,6 +240,50 @@ export class MediaPageComponent {
       error: () => {
         if (this.context.selectedChannelId() === channelId && this.scopeVersion === version) this.error.set('Could not load media assets.');
       },
+    });
+  }
+
+  assetLabel(asset: Asset): string {
+    const scene = this.project()?.scenes?.find(item => item.id === asset.sceneId);
+    const label = asset.kind === 'SCENE_VIDEO' ? 'Video clip' : asset.kind === 'SCENE_IMAGE' ? 'Scene image' :
+      asset.kind === 'VOICE_AUDIO' ? 'Voice audio' : 'Character reference';
+    return scene ? 'Scene ' + scene.sceneNumber + ' · ' + label : label;
+  }
+
+  assetUrl(asset: Asset): string {
+    return `http://localhost:3000/api/v1/channels/${this.context.selectedChannelId()}/media/assets/${asset.id}/file`;
+  }
+
+  isCurrent(asset: Asset): boolean {
+    const project = this.project();
+    if (!project?.script) return true;
+    const scene = project.scenes?.find(item => item.id === asset.sceneId);
+    return Boolean(scene && asset.metadata?.scriptVersion === project.script.version &&
+      asset.metadata?.sceneRevision === scene.revision);
+  }
+
+  importVideo(sceneId: string, event: Event): void {
+    const input = event.target as HTMLInputElement;
+    const file = input.files?.[0];
+    const channelId = this.context.selectedChannelId();
+    const scriptId = this.scriptId;
+    const version = this.scopeVersion;
+    if (!file || !channelId || !scriptId || this.uploading() || !this.scopeReady) return;
+    if (file.size > 50 * 1024 * 1024) {
+      this.error.set('The selected file exceeds 50 MB.');
+      input.value = '';
+      return;
+    }
+    const body = new FormData();
+    body.append('file', file);
+    this.error.set('');
+    this.uploading.set(true);
+    this.http.post(
+      `http://localhost:3000/api/v1/channels/${channelId}/scripts/${scriptId}/scenes/${sceneId}/import-video`, body,
+      { withCredentials: true, headers: new HttpHeaders({ 'X-CSRF-Token': this.context.csrfToken() }) },
+    ).pipe(finalize(() => { this.uploading.set(false); input.value = ''; })).subscribe({
+      next: () => { if (this.scopeVersion === version) this.load(); },
+      error: error => { if (this.scopeVersion === version) this.error.set(error.error?.message ?? 'Video import failed.'); },
     });
   }
 
