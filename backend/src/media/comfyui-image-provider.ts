@@ -1,4 +1,4 @@
-import { ConflictException, Injectable, ServiceUnavailableException } from '@nestjs/common';
+import { ConflictException, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 import { randomInt, randomUUID } from 'node:crypto';
@@ -31,6 +31,50 @@ export class ImageGenerationCancelled extends GpuExecutionFinishedError {
 @Injectable()
 export class ComfyUiImageProvider implements ImageGenerationProvider {
   readonly name = 'comfyui';
+  private readonly logger = new Logger(ComfyUiImageProvider.name);
+
+  private positiveTimeout(name: string, fallback: number, minimum: number, maximum: number): number {
+    const raw = process.env[name]?.trim();
+    if (!raw) return fallback;
+    const value = Number(raw);
+    if (!Number.isInteger(value) || value < minimum || value > maximum) {
+      throw new ServiceUnavailableException(name + ' must be an integer between ' + minimum + ' and ' + maximum + ' milliseconds');
+    }
+    return value;
+  }
+
+  /**
+   * Retry only idempotent monitoring GETs after an ambiguous network failure.
+   * Never retry a prompt submission or cancellation; the original POST may
+   * already have reached ComfyUI. Keep the scheduler reservation throughout.
+   */
+  private async monitorJson<T>(endpoint: string, label: string, deadline: number): Promise<T> {
+    const timeout = this.positiveTimeout('COMFYUI_MONITOR_REQUEST_TIMEOUT_MS', 30_000, 1000, 120_000);
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new ServiceUnavailableException('ComfyUI ' + label + ': generation monitoring deadline reached; verify provider state');
+      try {
+        const response = await fetch(this.baseUrl + endpoint, { signal: AbortSignal.timeout(Math.min(timeout, remaining)) });
+        if (!response.ok) {
+          // An explicit HTTP failure does not establish terminal execution.
+          throw new ServiceUnavailableException('ComfyUI ' + label + ' failed (' + response.status + '): ' + await response.text());
+        }
+        return await response.json() as T;
+      } catch (error) {
+        if (error instanceof ServiceUnavailableException) throw error;
+        // DOMException may come from a different JS realm (fetch/Undici or tests).
+        const name = error && typeof error === 'object' && 'name' in error ? String(error.name) : '';
+        const reason = error && typeof error === 'object' && 'message' in error ? String(error.message) : String(error);
+        const transient = ['TimeoutError', 'AbortError', 'TypeError'].includes(name);
+        if (!transient || attempt === 3 || deadline <= Date.now()) {
+          throw new ServiceUnavailableException('ComfyUI GET ' + endpoint + ' (' + label + ') failed after ' + attempt + ' attempt(s): ' + reason);
+        }
+        this.logger.warn('ComfyUI GET ' + endpoint + ' (' + label + ') attempt ' + attempt + ' failed: ' + reason + '; retrying same prompt');
+        await new Promise(resolve => setTimeout(resolve, Math.min(attempt * 1000, Math.max(0, deadline - Date.now()))));
+      }
+    }
+    throw new ServiceUnavailableException('ComfyUI ' + label + ' monitoring failed');
+  }
 
   constructor(private readonly gpu: GpuSchedulerService) {}
 
@@ -399,18 +443,27 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
   }
 
   private async submitWorkflow(workflow: Record<string, unknown>, isCancellationRequested: () => Promise<boolean>, video = false) {
+    const submitTimeout = this.positiveTimeout('COMFYUI_SUBMIT_TIMEOUT_MS', 90_000, 1000, 180_000);
+    const generationTimeout = this.generationTimeout(video);
+    this.positiveTimeout('COMFYUI_MONITOR_REQUEST_TIMEOUT_MS', 30_000, 1000, 120_000);
     return this.gpu.runExclusive(async (reservation) => {
       if (await isCancellationRequested()) throw new ImageGenerationCancelled();
       const requestedPromptId = randomUUID();
       await reservation.recordProviderJob(requestedPromptId);
-      const submit = await fetch(`${this.baseUrl}/prompt`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prompt: workflow, prompt_id: requestedPromptId }),
-        signal: AbortSignal.timeout(30_000),
-      });
+      let submit: Response;
+      try {
+        submit = await fetch(`${this.baseUrl}/prompt`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ prompt: workflow, prompt_id: requestedPromptId }),
+          signal: AbortSignal.timeout(submitTimeout),
+        });
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        throw new ServiceUnavailableException('ComfyUI POST /prompt submission for ' + requestedPromptId + ' failed: ' + reason + '; submission outcome unknown, no automatic resubmission');
+      }
       if (!submit.ok) {
-        const detail = await submit.text();
+        const detail = await submit.text().catch(error => 'Could not read submission response: ' + String(error));
         if ([400, 404, 422].includes(submit.status)) {
           throw new GpuExecutionFinishedError(`ComfyUI rejected prompt (${submit.status}): ${detail}`);
         }
@@ -419,15 +472,19 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
         );
       }
 
-      const submitted = await submit.json() as { prompt_id?: string };
-      if (!submitted.prompt_id) {
+      let submitted: { prompt_id?: string };
+      try { submitted = await submit.json() as { prompt_id?: string }; }
+      catch (error) {
+        throw new ServiceUnavailableException('ComfyUI POST /prompt response for ' + requestedPromptId + ' could not be read: ' + String(error) + '; no automatic resubmission');
+      }
+      if (!submitted || typeof submitted.prompt_id !== 'string' || !submitted.prompt_id.trim()) {
         throw new ServiceUnavailableException('ComfyUI did not return a prompt ID');
       }
       if (submitted.prompt_id !== requestedPromptId) {
         await reservation.recordProviderJob(submitted.prompt_id);
       }
 
-      const output = await this.waitForOutput(submitted.prompt_id, isCancellationRequested, video);
+      const output = await this.waitForOutput(submitted.prompt_id, isCancellationRequested, video, generationTimeout);
       return { submitted, output };
     }, 'comfyui', this.baseUrl);
   }
@@ -511,15 +568,22 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     };
   }
 
+  private generationTimeout(video: boolean): number {
+    return this.positiveTimeout(video ? 'COMFYUI_VIDEO_GENERATION_TIMEOUT_MS' : 'COMFYUI_IMAGE_GENERATION_TIMEOUT_MS',
+      video ? 1_800_000 : 600_000, 1000, 3_600_000);
+  }
+
   private async waitForOutput(
     promptId: string,
     isCancellationRequested: () => Promise<boolean> = async () => false,
     video = false,
+    timeout = this.generationTimeout(video),
   ): Promise<{ bytes: Buffer; filename?: string }> {
     let cancellationAccepted = false;
-    for (let attempt = 0; attempt < (video ? 600 : 120); attempt += 1) {
+    const deadline = Date.now() + timeout;
+    while (Date.now() < deadline) {
       if (cancellationAccepted) {
-        if (!(await this.isPromptQueued(promptId))) throw new ImageGenerationCancelled();
+        if (!(await this.isPromptQueued(promptId, deadline))) throw new ImageGenerationCancelled();
       } else if (await isCancellationRequested()) {
         const cancel = await fetch(`${this.baseUrl}/api/jobs/${encodeURIComponent(promptId)}/cancel`, {
           method: 'POST',
@@ -535,26 +599,20 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
         }
         cancellationAccepted = (result as { cancelled: boolean }).cancelled;
         if (cancellationAccepted) {
-          if (!(await this.isPromptQueued(promptId))) throw new ImageGenerationCancelled();
+          if (!(await this.isPromptQueued(promptId, deadline))) throw new ImageGenerationCancelled();
           await new Promise((resolve) => setTimeout(resolve, 3000));
           continue;
         }
       }
-      const response = await fetch(`${this.baseUrl}/history/${promptId}`, {
-        signal: AbortSignal.timeout(10_000),
-      });
-      if (!response.ok) {
-        throw new ServiceUnavailableException(`ComfyUI history request failed (${response.status}): ${await response.text()}`);
-      }
-      if (response.ok) {
-        const history = await response.json() as Record<string, {
+      {
+        const history = await this.monitorJson<Record<string, {
           outputs?: Record<string, Record<string, Array<{ filename: string; subfolder?: string; type?: string }>>>;
           status?: { status_str?: string; completed?: boolean; messages?: unknown };
-        }>;
+        }>>('/history/' + encodeURIComponent(promptId), 'history request for prompt ' + promptId, deadline);
         const promptHistory = history[promptId];
         if (promptHistory?.status?.status_str === 'error') {
           const message = `ComfyUI execution failed: ${JSON.stringify(promptHistory.status.messages ?? [])}`;
-          if (!(await this.isPromptQueued(promptId))) throw new GpuExecutionFinishedError(message);
+          if (!(await this.isPromptQueued(promptId, deadline))) throw new GpuExecutionFinishedError(message);
           // ComfyUI can publish error history just before removing the running prompt.
           // Keep monitoring it rather than abandoning a still-active reservation.
           await new Promise((resolve) => setTimeout(resolve, 3000));
@@ -564,7 +622,7 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
           .flatMap((output) => (video ? ['videos','gifs','images'] : ['images']).flatMap(key=>Array.isArray(output[key])?output[key]:[]))
           .find((item) => item && typeof item.filename === 'string' && item.filename && (!video || /\.(mp4|webm)$/i.test(item.filename)));
         if (promptHistory?.status?.status_str === 'success' &&
-            promptHistory.status.completed === true && !(await this.isPromptQueued(promptId))) {
+            promptHistory.status.completed === true && !(await this.isPromptQueued(promptId, deadline))) {
           // The execution is already terminal and the tracked prompt is no longer in the queue.
           // Missing or failed output downloads cannot make that execution active again.
           if (!image) {
@@ -606,15 +664,12 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
       }
       await new Promise((resolve) => setTimeout(resolve, 3000));
     }
-    throw new ServiceUnavailableException('ComfyUI generation timed out; verify provider state');
+    throw new ServiceUnavailableException('ComfyUI generation monitoring timed out after ' + timeout + ' ms for prompt ' + promptId + '; verify provider state');
   }
 
-  private async isPromptQueued(promptId: string): Promise<boolean> {
-    const response = await fetch(`${this.baseUrl}/queue`, { signal: AbortSignal.timeout(10_000) });
-    if (!response.ok) {
-      throw new ServiceUnavailableException(`ComfyUI queue check failed (${response.status})`);
-    }
-    const queue = await response.json() as { queue_running?: unknown; queue_pending?: unknown };
+  private async isPromptQueued(promptId: string, deadline: number): Promise<boolean> {
+    const queue = await this.monitorJson<{ queue_running?: unknown; queue_pending?: unknown }>(
+      '/queue', 'queue check for prompt ' + promptId, deadline);
     const valid = (value: unknown): value is Array<[unknown, string, ...unknown[]]> =>
       Array.isArray(value) && value.every((item) => Array.isArray(item) && typeof item[1] === 'string');
     if (!valid(queue.queue_running) || !valid(queue.queue_pending)) {

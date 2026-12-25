@@ -348,6 +348,70 @@ describe('Phase 6 media providers', () => {
     }
   });
 
+  it('retries transient history and queue timeouts on the same prompt, then releases normally', async () => {
+    jest.useFakeTimers();
+    const client = { set: jest.fn().mockResolvedValue('OK'), eval: jest.fn().mockResolvedValue(1) };
+    const scheduler = new GpuSchedulerService({ client } as never, prisma as never);
+    const provider = new ComfyUiImageProvider(scheduler);
+    const fetch = jest.spyOn(global, 'fetch');
+    fetch.mockRejectedValueOnce(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
+    fetch.mockResolvedValueOnce(new Response(JSON.stringify({ prompt: {
+      status: { status_str: 'success', completed: true }, outputs: { save: { images: [{ filename: 'portrait.png' }] } },
+    } })));
+    fetch.mockRejectedValueOnce(new TypeError('fetch failed'));
+    fetch.mockResolvedValueOnce(new Response(JSON.stringify({ queue_running: [], queue_pending: [] })));
+    fetch.mockResolvedValueOnce(new Response('portrait-image'));
+    try {
+      const result = scheduler.runExclusive(() => provider['waitForOutput']('prompt'));
+      const assertion = expect(result).resolves.toMatchObject({ bytes: Buffer.from('portrait-image') });
+      await jest.advanceTimersByTimeAsync(2000);
+      await assertion;
+      expect(fetch.mock.calls.map(([url]) => { const parsed = new URL(String(url)); return parsed.pathname + parsed.search; })).toEqual([
+        '/history/prompt', '/history/prompt', '/queue', '/queue', '/view?filename=portrait.png&subfolder=&type=output',
+      ]);
+      expect(fetch.mock.calls.every(([, init]) => init?.method !== 'POST')).toBe(true);
+      expect(client.eval).toHaveBeenCalledTimes(1);
+    } finally { jest.useRealTimers(); }
+  });
+
+  it('retains the reservation after all bounded monitoring retries fail and identifies the endpoint', async () => {
+    jest.useFakeTimers();
+    const client = { set: jest.fn().mockResolvedValue('OK'), eval: jest.fn().mockResolvedValue(1) };
+    const scheduler = new GpuSchedulerService({ client } as never, prisma as never);
+    const provider = new ComfyUiImageProvider(scheduler);
+    const fetch = jest.spyOn(global, 'fetch').mockRejectedValue(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
+    try {
+      const work = scheduler.runExclusive(() => provider['waitForOutput']('prompt'));
+      const assertion = expect(work).rejects.toThrow('ComfyUI GET /history/prompt (history request for prompt prompt) failed after 3 attempt(s)');
+      await jest.advanceTimersByTimeAsync(3000);
+      await assertion;
+      expect(fetch).toHaveBeenCalledTimes(3);
+      expect(client.eval).not.toHaveBeenCalled();
+    } finally { jest.useRealTimers(); }
+  });
+
+  it('does not retry ambiguous POST submission when it times out', async () => {
+    const provider = new ComfyUiImageProvider(new GpuSchedulerService(
+      { client: { set: jest.fn().mockResolvedValue('OK'), eval: jest.fn() } } as never, prisma as never));
+    const fetch = jest.spyOn(global, 'fetch').mockRejectedValue(new DOMException('timed out', 'TimeoutError'));
+    await expect(provider['submitWorkflow']({}, async () => false)).rejects.toThrow('ComfyUI POST /prompt submission for');
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.calls[0][1]?.method).toBe('POST');
+  });
+
+  it('stops monitoring at its deadline without treating the prompt as completed', async () => {
+    jest.useFakeTimers();
+    const provider = new ComfyUiImageProvider({} as never);
+    const fetch = jest.spyOn(global, 'fetch').mockResolvedValue(new Response('{}'));
+    try {
+      const work = provider['waitForOutput']('prompt', async () => false, false, 1000);
+      const assertion = expect(work).rejects.toThrow('monitoring timed out after 1000 ms for prompt prompt');
+      await jest.advanceTimersByTimeAsync(3000);
+      await assertion;
+      expect(fetch).toHaveBeenCalledTimes(1);
+    } finally { jest.useRealTimers(); }
+  });
+
   it('records a caller-assigned prompt ID before submitting to ComfyUI', async () => {
     const oldEnabled = process.env.COMFYUI_ENABLED;
     const oldWorkflow = process.env.COMFYUI_WORKFLOW_PATH;

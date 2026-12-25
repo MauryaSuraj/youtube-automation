@@ -58,3 +58,41 @@ The response contains a structured `profile`, optimistic `sheetRevision`, versio
 ## Test results and limits
 
 Run `npm run build --workspace=backend`, `npm run build --workspace=frontend` and `npm run test --workspace=backend`. On systems with FFmpeg and FFprobe: `TEST_FFMPEG=1 npm run test --workspace=backend -- character-sheet.spec.ts` (Bash syntax). This exercises actual image decode, PNG persistence, sheet assembly and integrity verification using test images and a mocked image provider, not actual neural inference. Test GPU quality separately on the laptop before generating a full episode.
+
+## Portrait generation timeout / GPU reservation recovery
+
+A timeout in the character portrait endpoint may come from a slow ComfyUI
+API response, not necessarily a failed render. The provider now gives the prompt
+submission 90 seconds and history/queue monitoring GET requests 30 seconds each,
+with up to three attempts on transient transport errors. It keeps the same prompt
+ID and reservation; it never automatically repeats an ambiguous POST. Overall
+image monitoring defaults to 10 minutes, video monitoring to 30 minutes. Explicit
+HTTP errors or exhausted transport retries retain the reservation until terminal
+execution can be verified. The error identifies the relevant operation and prompt.
+
+The defaults can be overridden in the local .env via
+`COMFYUI_SUBMIT_TIMEOUT_MS`, `COMFYUI_MONITOR_REQUEST_TIMEOUT_MS`,
+`COMFYUI_IMAGE_GENERATION_TIMEOUT_MS`, and
+`COMFYUI_VIDEO_GENERATION_TIMEOUT_MS`. They are monitoring limits, not extra
+VRAM or a fix for a hung GPU driver.
+
+From Windows CMD, gather the following before restarting or clearing anything:
+
+```bat
+docker logs --since 10m --tail 160 ai-creator-backend
+docker logs --since 10m --tail 200 ai-creator-comfyui
+curl.exe --max-time 30 -sS http://localhost:8188/queue
+nvidia-smi
+docker stats --no-stream ai-creator-comfyui ai-creator-ollama ai-creator-backend
+```
+
+Use the ComfyUI prompt ID from AI Models > GPU reservation or the backend log,
+not the character or application job UUID, to check
+`http://localhost:8188/history/<prompt-id>`. If the prompt is still running,
+wait; don't submit again. For a terminal job and an empty queue, use
+**Recover completed ComfyUI job**. That releases the reservation but does not
+automatically import a previous failed request's result; if available, download
+the correct image from ComfyUI and upload it in Character Studio. If there is no
+terminal history, use the verified shutdown recovery procedure only after
+independently stopping all original workers and relevant provider processes.
+Never delete the Redis lock by hand.
