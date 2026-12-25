@@ -1,3 +1,4 @@
+import { CHARACTER_VIEW_SETTINGS, CharacterDerivedView, characterPosePng } from './character-view';
 import { ConflictException, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
@@ -101,21 +102,31 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     }
   }
 
+  private imageWorkflowPath(episodeReference:boolean,view?:CharacterDerivedView):string|undefined{
+    const base=process.env.COMFYUI_WORKFLOW_PATH;
+    if(view){
+      const pose=CHARACTER_VIEW_SETTINGS[view].pose;
+      const override=pose?process.env.COMFYUI_CHARACTER_POSE_WORKFLOW_PATH:process.env.COMFYUI_CHARACTER_VIEW_WORKFLOW_PATH;
+      return override?.trim()||(base?path.join(path.dirname(base),pose?'character-view-pose.json':'character-view-ipadapter.json'):undefined);
+    }
+    return episodeReference&&base?(process.env.COMFYUI_EPISODE_REFERENCE_WORKFLOW_PATH?.trim()||path.join(path.dirname(base),'episode-reference-img2img.json')):base;
+  }
+
   async configurationCheck(
     connectivity: { status: 'healthy' | 'unhealthy'; detail?: string },
     episodeReference=false,
+    characterView?:CharacterDerivedView,
   ): Promise<ComfyUiConfigurationCheck> {
     if ((process.env.COMFYUI_ENABLED ?? 'false').toLowerCase() !== 'true') {
       return { state: 'blocked', detail: 'ComfyUI is disabled' };
     }
-    const basePath=process.env.COMFYUI_WORKFLOW_PATH;
-    const workflowPath=episodeReference&&basePath?(process.env.COMFYUI_EPISODE_REFERENCE_WORKFLOW_PATH?.trim()||path.join(path.dirname(basePath),'episode-reference-img2img.json')):basePath;
+    const workflowPath=this.imageWorkflowPath(episodeReference,characterView);
     if (!workflowPath) return { state: 'blocked', detail: 'COMFYUI_WORKFLOW_PATH is not configured' };
 
     let prepared: ReturnType<ComfyUiImageProvider['prepareWorkflow']>;
     try {
       const raw = await fs.readFile(workflowPath, 'utf8');
-      prepared = this.prepareWorkflow(JSON.parse(raw), { prompt: 'Configuration check',referenceFilename:'reference.png',requireReference:episodeReference });
+      prepared = this.prepareWorkflow(JSON.parse(raw), { prompt: 'Configuration check',referenceFilename:'reference.png',poseFilename:'pose.png',requireReference:episodeReference||!!characterView,characterView });
       if(episodeReference&&!prepared.settings.referenceConditioning)throw new Error('Episode reference graph does not connect the image to the sampler');
     } catch (error) {
       return {
@@ -171,7 +182,7 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     }
     for(const value of Object.values(prepared.workflow)){
       const node=value as {class_type:string;inputs:Record<string,unknown>};
-      const name=node.class_type==='CLIPVisionLoader'?'clip_name':node.class_type==='IPAdapterModelLoader'?'ipadapter_file':undefined;
+      const name=node.class_type==='CLIPVisionLoader'?'clip_name':node.class_type==='IPAdapterModelLoader'?'ipadapter_file':node.class_type==='ControlNetLoader'?'control_net_name':undefined;
       if(name&&!this.nodeChoices(nodes[node.class_type],name)?.includes(String(node.inputs[name])))return {...settings,state:'blocked',detail:'Missing or unavailable model: '+String(node.inputs[name])};
     }
     return {
@@ -274,10 +285,7 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
       throw new ServiceUnavailableException(health.detail ?? 'ComfyUI unavailable');
     }
 
-    const baseWorkflowPath = process.env.COMFYUI_WORKFLOW_PATH;
-    const workflowPath = request.requireReference && baseWorkflowPath
-      ? (process.env.COMFYUI_EPISODE_REFERENCE_WORKFLOW_PATH?.trim() || path.join(path.dirname(baseWorkflowPath),'episode-reference-img2img.json'))
-      : baseWorkflowPath;
+    const workflowPath = this.imageWorkflowPath(!!request.requireReference, request.characterView);
     if (!workflowPath) {
       throw new ServiceUnavailableException(
         'COMFYUI_WORKFLOW_PATH is required to submit a scene image workflow',
@@ -288,7 +296,7 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     let settings: Record<string, string | number | boolean>;
     try {
       const raw = await fs.readFile(workflowPath, 'utf8');
-      const preview=this.prepareWorkflow(JSON.parse(raw),{...request,referenceFilename:'reference.png'});
+      const preview=this.prepareWorkflow(JSON.parse(raw),{...request,referenceFilename:'reference.png',poseFilename:'pose.png'});
       let referenceFilename:string|undefined;
       if(request.requireReference&&!preview.settings.referenceConditioning)throw new Error('Episode image workflow must consume the approved reference image');
       if(preview.settings.referenceConditioning){
@@ -297,7 +305,10 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
         const reference=await resolveStorageFile(process.env.MEDIA_STORAGE_PATH??path.resolve(process.cwd(),'../storage'),referencePath);
         referenceFilename=await this.uploadImage(reference);
       }
-      ({ workflow, settings } = this.prepareWorkflow(JSON.parse(raw), {...request,referenceFilename}));
+      let poseFilename:string|undefined;
+      const pose=request.characterView?CHARACTER_VIEW_SETTINGS[request.characterView].pose:undefined;
+      if(pose)poseFilename=await this.uploadImageBytes(characterPosePng(pose,request.width??448,request.height??672),'.png');
+      ({ workflow, settings } = this.prepareWorkflow(JSON.parse(raw), {...request,referenceFilename,poseFilename}));
     } catch (error) {
       throw new ServiceUnavailableException(
         `Unable to load ComfyUI workflow: ${error instanceof Error ? error.message : 'Unknown error'}`,
@@ -428,10 +439,11 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
   }
 
   private async uploadImage(file:string):Promise<string>{
-    const bytes=await fs.readFile(file);
+    return this.uploadImageBytes(await fs.readFile(file),path.extname(file).toLowerCase());
+  }
+  private async uploadImageBytes(bytes:Buffer,ext:string):Promise<string>{
     if(bytes.length>20*1024*1024)throw new Error('Reference image exceeds 20 MB');
     const form=new FormData();
-    const ext=path.extname(file).toLowerCase();
     if(!['.png','.jpg','.jpeg','.webp'].includes(ext))throw new Error('Unsupported reference image format');
     form.append('image',new Blob([new Uint8Array(bytes)],{type:ext==='.png'?'image/png':ext==='.webp'?'image/webp':'image/jpeg'}),randomUUID()+ext);
     form.append('type','input');
@@ -538,6 +550,35 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     if (encoded && (references.length!==1 || scales.length!==1 || latentNodes.length!==0)) throw new Error('Invalid img2img reference workflow');
     const latent = encoded ? scales[0].inputs : one('EmptyLatentImage');
     if(encoded && (typeof sampler.denoise!=='number' || sampler.denoise<=0 || sampler.denoise>.65))throw new Error('Reference img2img denoise must be >0 and <=0.65');
+    let poseGuided=false;
+    let characterReferenceWeight:number|undefined;
+    if(request.characterView){
+      const view=CHARACTER_VIEW_SETTINGS[request.characterView];
+      const adapterNodes=nodes.filter(n=>n.type==='IPAdapterAdvanced');
+      const adapter=adapterNodes[0];
+      const link=(value:unknown,id:string,index=0)=>Array.isArray(value)&&value.length===2&&value[0]===id&&value[1]===index;
+      if(encoded||sampler.denoise!==1||latentNodes.length!==1||!link(sampler.latent_image,latentNodes[0].id)||
+        references.length!==1||adapterNodes.length!==1||!adapter||
+        !link(sampler.model,adapter.id)||!link(adapter.inputs.image,references[0].id)){
+        throw new Error('Character views require a fresh EmptyLatentImage and a connected IPAdapterAdvanced identity reference; img2img cannot change framing reliably');
+      }
+      // The face-focused adapter avoids treating the entire portrait as the composition target.
+      const loader=nodes.find(n=>n.type==='IPAdapterModelLoader');
+      const vision=nodes.find(n=>n.type==='CLIPVisionLoader');
+      if(!loader||!vision||!link(adapter.inputs.ipadapter,loader.id)||!link(adapter.inputs.clip_vision,vision.id))throw new Error('Character identity adapter model/vision encoder is disconnected');
+      Object.assign(adapter.inputs,{weight:view.weight,start_at:0,end_at:view.endAt});
+      characterReferenceWeight=view.weight;
+      const poses=nodes.filter(n=>n.type==='LoadImage'&&n.inputs.image==='{{pose_image}}');
+      if(view.pose){
+        const control=nodes.find(n=>n.type==='ControlNetApplyAdvanced'),controlLoader=nodes.find(n=>n.type==='ControlNetLoader');
+        if(poses.length!==1||!request.poseFilename||!control||!controlLoader||
+          !link(control.inputs.control_net,controlLoader.id)||!link(control.inputs.image,poses[0].id)||
+          !link(sampler.positive,control.id)||!link(sampler.negative,control.id,1))throw new Error('Character body-view pose guide must be connected through ControlNet to both sampler conditionings');
+        poses[0].inputs.image=request.poseFilename;
+        Object.assign(control.inputs,{strength:view.controlStrength,start_percent:0,end_percent:0.8});
+        poseGuided=true;
+      }else if(poses.length)throw new Error('Expression/angle graph must not use a body pose placeholder');
+    }
     const checkpoint = one('CheckpointLoaderSimple');
     const positive = nodes.filter((node) => node.type === 'CLIPTextEncode' && node.inputs.text === '{{prompt}}');
     const negative = nodes.filter((node) => node.type === 'CLIPTextEncode' && node.inputs.text === '{{negative_prompt}}');
@@ -563,7 +604,7 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     checkpoint.ckpt_name = checkpointName;
     return {
       workflow,
-      settings: { width, height, seed, steps, sampler: samplerName, checkpoint: checkpointName, referenceConditioning:references.length===1, referenceMethod:encoded?'img2img':references.length?'adapter':'none' },
+      settings: { width, height, seed, steps, sampler: samplerName, checkpoint: checkpointName, referenceConditioning:references.length===1, referenceMethod:encoded?'img2img':references.length?'adapter':'none',...(request.characterView?{characterView:request.characterView,poseGuided,characterReferenceWeight:characterReferenceWeight!}: {}) },
       nodeTypes: [...new Set(nodes.map((node) => node.type))],
     };
   }

@@ -19,14 +19,14 @@ export const CharacterProfileSchema=z.object({
 export type CharacterProfile=z.infer<typeof CharacterProfileSchema>;
 
 export const CHARACTER_VIEWS=[
-  {key:'reference',label:'Identity portrait',prompt:'Head and shoulders, straight-on camera, neutral expression, centered head, clear facial features'},
-  {key:'front',label:'Full body front',prompt:'Full-length front view, standing naturally, entire body visible head to shoes, both hands relaxed at sides'},
-  {key:'three-quarter',label:'Three-quarter view',prompt:'Three-quarter face and upper-body angle, shoulders gently turned, neutral expression'},
-  {key:'profile',label:'Side profile',prompt:'True side-profile view of the same character face and body, looking to camera left, neutral expression'},
-  {key:'back',label:'Full body back',prompt:'Full-length rear view, facing away, same haircut, clothing, shoes and accessories, no visible front face'},
-  {key:'fear',label:'Fear expression',prompt:'Head and shoulders, subtle frightened facial expression, worried eyes, lips natural, no exaggerated deformation'},
-  {key:'anger',label:'Anger expression',prompt:'Head and shoulders, controlled tense expression with furrowed eyebrows, closed mouth, same face'},
-  {key:'pose',label:'Seated pose',prompt:'Full body seated naturally on a plain chair, same wardrobe, hands resting naturally, anatomically accurate limbs'},
+  {key:'reference',label:'Identity portrait',prompt:'Straight-on head-and-shoulders reference portrait, centered face, neutral expression, eye-level camera',negative:'full body, side profile, back view, exaggerated expression'},
+  {key:'front',label:'Full body front',prompt:'Wide full-length FRONT view, entire standing person visible from crown to soles, shoes fully inside frame, hands at sides, generous space above head and below feet',negative:'close-up, headshot, chest-up, waist-up, cropped body, cropped feet, cropped hands, facing away, side view'},
+  {key:'three-quarter',label:'Three-quarter view',prompt:'Three-quarter angle portrait, face turned forty-five degrees toward camera left, both eyes visible with far eye narrower, head and shoulders',negative:'straight-on symmetric frontal portrait, pure side profile, rear view, full body'},
+  {key:'profile',label:'Side profile',prompt:'Ninety-degree left-facing side profile, nose and chin silhouette, only one eye visible, head and shoulders perpendicular to camera',negative:'frontal portrait, looking into camera, both eyes visible, three-quarter angle, rear view'},
+  {key:'back',label:'Full body back',prompt:'Wide full-length rear view, back of head and jacket facing camera, person faces away, entire body from crown to soles visible with shoes, relaxed arms down',negative:'visible face, front facing, looking at camera, looking over shoulder, close-up, headshot, cropped feet, waist-up'},
+  {key:'fear',label:'Fear expression',prompt:'Tight head and shoulders, genuine fear, widened worried eyes, raised inner brows, tense slightly parted lips, natural human expression',negative:'blank neutral face, smile, anger, exaggerated horror face, monster, full body'},
+  {key:'anger',label:'Anger expression',prompt:'Tight head and shoulders, controlled anger, narrowed intense eyes, brows drawn down, tight jaw, closed lips, natural expression',negative:'blank neutral face, smiling, fear expression, screaming, exaggerated expression, full body'},
+  {key:'pose',label:'Seated pose',prompt:'Wide full-length seated person on a simple chair, hips on seat, knees bent and both shoes visible on floor, hands relaxed on thighs, whole chair and body in frame',negative:'standing, headshot, waist-up, cropped legs, cropped shoes, floating chair, kneeling'},
 ] as const;
 export type CharacterView=typeof CHARACTER_VIEWS[number]['key'];
 export const CharacterViewSchema=z.enum(['reference','front','three-quarter','profile','back','fear','anger','pose']);
@@ -46,12 +46,22 @@ export function characterFields(profile:CharacterProfile){
     hairstyle:p.hair||'Not specified',skinTone:p.skinTone||'Not specified',personality:p.personality||'Not specified',
     voiceProfile:{direction:p.voiceDirection,model:p.voiceModel,dialect:p.dialect},expressions:p.expressions,poses:p.poses};
 }
-export function characterPrompt(name:string,p:CharacterProfile,view:CharacterView){
+export function characterPrompt(_name:string,p:CharacterProfile,view:CharacterView,correction=''){
   const descriptor=CHARACTER_VIEWS.find(v=>v.key===view)!;
-  return [p.visualStyle,'original fictional character, one person, consistent character identity',name,
-    p.age,p.gender,p.region,p.height,p.build,p.face,p.skinTone,p.eyes,p.eyebrows,p.hair,p.facialHair,p.identifyingFeatures,p.posture,p.hands,
-    p.upperClothing,p.lowerClothing,p.footwear,p.accessories,p.continuity,descriptor.prompt,
-    'plain neutral grey studio backdrop, consistent soft diffuse lighting, crisp anatomy, realistic proportions, no labels or watermark'].filter(Boolean).join('. ').slice(0,5000);
+  const rear=view==='back',body=['front','back','pose'].includes(view);
+  const face=rear?[]:[p.face,p.skinTone,p.eyes,p.eyebrows,p.facialHair,p.identifyingFeatures];
+  const wardrobe=body?[p.upperClothing,p.lowerClothing,p.footwear,p.accessories]:[p.upperClothing,p.accessories];
+  // Framing and posture go first; never let a portrait or face-description override a rear view.
+  const parts=[descriptor.prompt, 'single original fictional character, one person', p.age,p.gender,p.region,
+    ...(body?[p.height,p.build,...wardrobe]:[]),p.hair,...face,...(!body?wardrobe:[]),
+    ...(body?[p.hands]:[]),p.visualStyle,
+    // A specific view takes precedence over generic neutral/standing/face direction.
+    ...(correction.trim()?[('Correction note: '+correction.trim()).slice(0,1000)]:[]),
+    'plain neutral grey studio backdrop, soft diffuse studio lighting, sharp focus, realistic anatomy, no labels or watermark'];
+  return parts.filter(Boolean).join('. ').slice(0,5000);
+}
+export function characterNegativePrompt(view:CharacterView){
+  return CHARACTER_VIEWS.find(v=>v.key===view)!.negative+', two people, duplicate face, collage, distorted face, malformed hands, extra limbs, watermark, text, cropped head, low detail';
 }
 type SheetAsset={id:string;kind:string;relativePath:string;mimeType:string;metadata:unknown};
 export function assetMeta(asset:Pick<SheetAsset,'metadata'>):{sha256?:string;review?:string;sourceReferenceId?:string;sourceViewIds?:string[]}{

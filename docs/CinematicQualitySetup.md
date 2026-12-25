@@ -73,6 +73,8 @@ intentionally blocked rather than silently conditioning the first face. Prefer
 shot/reverse-shot, or import an authorized PNG/JPEG for group shots in Media.
 The upload remains pending human approval; LTX cannot bypass its review.
 
+Character Studio now uses separate fresh-latent face-conditioning and OpenPose guides for its multi-view sheets. See [Character Studio setup](CharacterStudio.md#correcting-portrait-like-derivative-views); these models are required for generated derived views, while episode references keep the separately configured workflow.
+
 ## 3. Stable animation and selective regeneration
 
 - Guided LTX generation uses restrained atmospheric/camera motion and the

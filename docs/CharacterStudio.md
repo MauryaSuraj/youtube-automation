@@ -22,19 +22,89 @@ The backend entrypoint deploys the additive Prisma migration. Existing character
 2. Keep the original character description, and click **Generate profile from brief with AI** or enter the data manually. Review the fields; especially check that clothing is not the same text as appearance, age is 32, and the mole is on the right cheekbone. You can use the example in `docs/examples/arvind-mishra-character-profile.json` as a reference; story role, personality and voice direction are example suggestions, not approved story canon.
 3. **Save profile & continue**. Required fields must be filled before visual generation. Drafts can be saved even if incomplete. The next screen shows the portrait and seven additional views.
 4. **Generate** the identity portrait, or upload a PNG/JPEG. View it at full resolution. Approve only when the face, skin, hairstyle and identifying marks match the profile.
-5. **Generate missing views** sequentially, or generate/upload them one by one. The approved identity image is passed into the configured reference-conditioning ComfyUI workflow. Approve each view separately. Use Regenerate or Request changes for incorrect views. Replacing or rejecting the master archives its dependent views.
+5. **Generate missing views** sequentially, or generate/upload them one by one. Complete the new character-view setup below first. The approved identity image is passed as a face embedding; full-body and seated views additionally use a target pose map. Approve each view separately. Use Regenerate or Request changes for incorrect views. Replacing or rejecting the master archives its dependent views.
 6. Once all eight views are approved, click **Compile character sheet**. FFmpeg assembles a labeled 1280 × 960 PNG contact sheet; the original full-resolution individual images are retained. Inspect the sheet, then **Approve complete character**. Approval fails if a view is missing, stale, not reviewed, or its file has changed.
 7. To correct a rejected or previously approved profile, use **Edit / new revision**. The latest revision is editable; prior approved versions remain available and earlier production pins are unchanged. The new revision receives a new review and starts with an empty sheet.
 8. Open Guided Episode Studio, approve the story, draft/save the cast. In the character reference cards, choose the approved library revision and click **Link character sheet**. This copies the reviewed appearance, clothing, voice and portrait into that cast slot and pins the approved library version for production. Downstream creative drafts/approvals are reset when changing an approved cast. Earlier manually uploaded single-reference episode characters remain supported. When the episode is sent to production, linked cast members use the existing character version rather than duplicate records.
 
 ## Local image quality and hardware
 
-- Initial images use the configured ComfyUI image workflow at 512 × 768; other views use the approved master as actual reference input. The standard sheet includes identity portrait, full front, three-quarter, side, full back, fear, anger and seated pose.
-- The existing SD1.5 image checkpoint can be used. The default reference workflow is img2img; with the relatively low denoise setting, a side/back or full-body shot may remain too close to the portrait pose. This does not guarantee consistent faces or anatomy. The optional IPAdapter workflow from the cinematic quality setup is a better identity-conditioning experiment when its nodes/models are installed. If a required view is wrong, upload an approved external or manually corrected image rather than approving a bad image.
+- Initial images use the configured ComfyUI image workflow at 512 × 768. Derived views use their own fresh-latent graph and the approved master as an identity embedding, not the starting latent. Body views use 448 × 672 and OpenPose guidance to reduce memory pressure. The standard sheet includes identity portrait, full front, three-quarter, side, full back, fear, anger and seated pose.
+- The existing SD1.5 checkpoint can be used, but character sheet regeneration now requires the face-IPAdapter and body-pose models below. Episode scene generation remains separately configured. This does not guarantee consistent faces or correct anatomy. If a required view is wrong, upload an approved external or manually corrected image rather than approving a bad image.
 - Character metadata and shot prompts can be more complete than the local model can follow; expressions/poses entered in the profile are creative direction, while the sheet has the fixed eight views above. Scene conditioning currently uses the single master portrait, not the whole contact sheet, and does not support reliable multi-character identity conditioning.
 - Generation is synchronous per view, uses the existing GPU scheduler, and the batch button submits one view at a time from the open page, not a durable background pipeline. Each completed image is persisted immediately and can be resumed. A failed inference stops the batch, retains completed views and reports the provider error; do not clear a GPU lock while inference is running.
 - The profile draft uses the configured Ollama script model. Review all AI-derived human details rather than assuming correctness. A natural Hindi voice still depends on the configured Piper provider and downloaded voice model; selecting a voice direction on a profile does not generate audio.
 - Legacy records with empty assets cannot be used as valid image references. New guided episodes can link a complete sheet; older single-reference episode workflow is preserved for compatibility.
+
+## Correcting portrait-like derivative views
+
+The old shared episode img2img graph used denoise 0.38: the source portrait was
+encoded to the starting latent, so a new seed or prompt could still produce a
+slightly altered headshot. The new character-only graphs select fresh latents
+with denoise 1, a face-focused SD1.5 IPAdapter embedding at view-specific
+weights and a separate negative prompt for each angle or expression. Front,
+back and seated frames additionally receive original schematic OpenPose maps
+through ControlNet. The rear map omits face keypoints and the rear prompt
+excludes face details; the front and seated maps guide complete body framing.
+The backend verifies that the graphs actually connect these inputs to the
+sampler; no silent img2img or text-only fallback is allowed.
+
+1. Ensure the current generation queue is empty and the existing scheduler
+   reservation is idle. Pull the updated branch and rebuild backend/frontend.
+   When using your Ollama CPU override, include it or use `--no-deps` so it is not
+   recreated.
+2. In ComfyUI Manager install the compatible
+   [ComfyUI_IPAdapter_plus](https://github.com/cubiq/ComfyUI_IPAdapter_plus)
+   custom node package if it is not already available. The upstream package is
+   maintenance-only; check compatibility with your installed ComfyUI.
+3. Run from the repository on the Windows Docker host:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\scripts\setup-character-views.ps1
+   docker restart ai-creator-comfyui
+   ```
+
+   The script downloads and checks SHA-256 for the following models directly in
+   persisted container storage, skipping already-verified files and resuming
+   incomplete downloads. It does not install custom node code or overwrite an
+   existing file with a mismatched hash.
+
+   | Model | Folder | Approximate size |
+   |---|---|---:|
+   | [CLIP ViT-H](https://huggingface.co/h94/IP-Adapter/blob/main/models/image_encoder/model.safetensors) | clip_vision | 2.53 GB |
+   | [IPAdapter Plus Face SD1.5](https://huggingface.co/h94/IP-Adapter/blob/main/models/ip-adapter-plus-face_sd15.safetensors) | ipadapter | 98 MB |
+   | [OpenPose SD1.5 FP16](https://huggingface.co/comfyanonymous/ControlNet-v1-1_fp16_safetensors/blob/main/control_v11p_sd15_openpose_fp16.safetensors) | controlnet | 723 MB |
+
+   Roughly 3.35 GB in total if none are present. If you only want to test angle
+   and expression views first, pass `-AnglesOnly`; full-body views still need
+   the OpenPose model. No new diffusion checkpoint or paid provider is required.
+   Verify the licensed model terms before publication.
+4. Refresh **AI Models**. Both **Character angles & expressions** and
+   **Character full-body & seated views** must show checks passed for the
+   complete sheet. These checks inspect graphs and required node/model names,
+   not GPU inference. The old episode img2img check is separate.
+5. Keep a good approved master portrait. Regenerate **Full body front** first.
+   Confirm that the result includes the whole head, both shoes and hands.
+   Then test **Side profile** (one visible eye) and **Full body back** (no face
+   facing the camera). Use Request changes with specific feedback and then
+   Regenerate any wrong existing view; the feedback is included in the prompt.
+   Use **Regenerate old portrait-based views** to replace old img2img derivatives in a batch only after the pilot views look correct. A pending revision can regenerate individual assets without
+   replacing the master. For an immutable fully approved character revision,
+   create a new revision and re-upload the accepted master.
+6. After the first test views are acceptable, generate/review the remaining
+   views and compile. Existing images are not automatically replaced or
+   assumed defective.
+
+The graphs use SD1.5 and the named compatible adapter and ControlNet. Setting
+an SDXL or incompatible global checkpoint requires a compatible separate
+workflow; the setup checks cannot infer checkpoint architecture from filenames.
+Defaults can be customized with `COMFYUI_CHARACTER_VIEW_WORKFLOW_PATH` and
+`COMFYUI_CHARACTER_POSE_WORKFLOW_PATH`. The full-body guide constrains body
+landmarks, not the direction of the visible surface: rear/side orientation,
+face identity, wardrobe, expressions and fingers still require human review.
+A 6 GB GPU may need model offloading; actual runtime/quality is not verified.
+If the new graph cannot fit, upload approved images rather than silently
+switching to the incorrect portrait-based graph.
 
 ## API endpoints
 

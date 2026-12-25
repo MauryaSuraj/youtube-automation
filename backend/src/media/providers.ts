@@ -1,3 +1,5 @@
+import type { CharacterDerivedView } from './character-view';
+
 export interface ImageGenerationRequest {
   prompt: string;
   negativePrompt?: string;
@@ -5,6 +7,8 @@ export interface ImageGenerationRequest {
   height?: number;
   characterReferencePaths?: string[];
   referenceFilename?:string;
+  characterView?: CharacterDerivedView;
+  poseFilename?: string;
   requireReference?: boolean;
   seed?: number;
 }

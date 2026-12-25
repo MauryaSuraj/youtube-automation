@@ -14,6 +14,8 @@ interface ProviderHealth {
     sampler?: string;
   };
   episodeReferenceConfiguration?:{state:string; detail:string;workflow?:string};
+  characterViewConfiguration?:{state:string; detail:string;workflow?:string};
+  characterPoseConfiguration?:{state:string; detail:string;workflow?:string};
   videoConfiguration?: {state:string;detail:string;preset?:string;outputWidth?:number;outputHeight?:number};
   voice: { status: 'healthy' | 'unhealthy'; provider: string; detail?: string };
   storage?: {
@@ -58,6 +60,15 @@ interface GpuStatus {
             @if (status.episodeReferenceConfiguration; as ref) {
               <small>Episode identity workflow: {{ref.state==='checks_passed'?'checks passed':ref.state}} · {{ref.workflow||'not configured'}}</small>
               <small>{{ref.detail}}</small>
+            }
+            @if (status.characterViewConfiguration; as cv) {
+              <small>Character angles &amp; expressions: {{cv.state==='checks_passed'?'checks passed':cv.state}} · {{cv.workflow||'not configured'}}</small><small>{{cv.detail}}</small>
+            }
+            @if (status.characterPoseConfiguration; as cp) {
+              <small>Character full-body &amp; seated views: {{cp.state==='checks_passed'?'checks passed':cp.state}} · {{cp.workflow||'not configured'}}</small><small>{{cp.detail}}</small>
+            }
+            @if (status.characterViewConfiguration?.state==='blocked'||status.characterPoseConfiguration?.state==='blocked') {
+              <small>Install the compatible IPAdapter Plus node package, then run scripts/setup-character-views.ps1 on your Docker host to download the required models.</small>
             }
             @if (status.imageConfiguration; as configuration) {
               <small>Configuration: {{ configuration.state === 'checks_passed' ? 'checks passed' : configuration.state }}</small>

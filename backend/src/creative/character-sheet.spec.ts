@@ -1,7 +1,7 @@
 import { CharacterStudioService } from './character-studio.service';
 import { EpisodeService } from '../episode/episode.service';
 import { CreativeService } from './creative.service';
-import { characterFields, characterPrompt, CHARACTER_VIEWS, parseCharacterProfile, missingCharacterFields, requireApprovedViews, requireCompleteSheet } from './character-sheet';
+import { characterFields, characterPrompt, characterNegativePrompt, CHARACTER_VIEWS, parseCharacterProfile, missingCharacterFields, requireApprovedViews, requireCompleteSheet } from './character-sheet';
 import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
@@ -23,6 +23,18 @@ describe('character sheet',()=>{
     expect(characterPrompt('Arvind',profile,'back')).toContain('rear view');
     expect(characterPrompt('Arvind',profile,'fear')).toContain('Small mole below right cheekbone');
     expect(missingCharacterFields(parseCharacterProfile({}))).toContain('age');
+  });
+  it('prioritizes the view framing, avoids facial prompts on the rear view, and includes review feedback',()=>{
+    const front=characterPrompt('Arvind',profile,'front');
+    expect(front.toLowerCase().startsWith('wide full-length front view')).toBe(true);
+    expect(front).toContain('Brown lace-up shoes');
+    const back=characterPrompt('Arvind',profile,'back');
+    expect(back).not.toContain('Small mole below right cheekbone');
+    expect(back).not.toContain('Dark brown');
+    expect(characterNegativePrompt('back')).toContain('visible face');
+    expect(characterNegativePrompt('front')).toContain('cropped feet');
+    expect(characterNegativePrompt('profile')).toContain('both eyes visible');
+    expect(characterPrompt('Arvind',profile,'pose','Show both shoes')).toContain('Correction note: Show both shoes');
   });
   it('rejects empty, unapproved or stale dependent views',()=>{
     expect(()=>requireApprovedViews([])).toThrow('Approve the identity portrait');

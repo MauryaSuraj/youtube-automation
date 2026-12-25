@@ -59,6 +59,8 @@ export class MediaController {
       image,
       imageConfiguration: await this.comfyui.configurationCheck(image),
       episodeReferenceConfiguration: await this.comfyui.configurationCheck(image,true),
+      characterViewConfiguration: await this.comfyui.configurationCheck(image,true,'profile'),
+      characterPoseConfiguration: await this.comfyui.configurationCheck(image,true,'front'),
       videoConfiguration: cpuAnimationEnabled()?{state:'checks_passed',detail:'Selected original CPU vector animation template (no diffusion checkpoint); uses local SVG rasterization and FFmpeg.'}:await this.comfyui.videoConfigurationCheck(),
       voice,
       storage,

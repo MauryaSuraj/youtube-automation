@@ -1,3 +1,4 @@
+import { CHARACTER_VIEW_SETTINGS, CharacterDerivedView } from '../media/character-view';
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { createHash, randomUUID } from 'node:crypto';
@@ -11,7 +12,7 @@ import { ComfyUiImageProvider } from '../media/comfyui-image-provider';
 import { OllamaTextProvider } from '../ai/ollama-text-provider';
 import { ModelRegistryService } from '../ai/model-registry.service';
 import { resolveStorageFile } from '../common/storage-path';
-import { CHARACTER_VIEWS, CharacterViewSchema, CharacterView, CharacterProfileSchema, parseCharacterProfile, missingCharacterFields, characterPrompt, approvedView, assetMeta, verifyAsset, requireApprovedViews } from './character-sheet';
+import { CHARACTER_VIEWS, CharacterViewSchema, CharacterView, CharacterProfileSchema, parseCharacterProfile, missingCharacterFields, characterPrompt, characterNegativePrompt, approvedView, assetMeta, verifyAsset, requireApprovedViews } from './character-sheet';
 
 const root=()=>process.env.MEDIA_STORAGE_PATH??path.resolve(process.cwd(),'../storage');
 const rev=z.number().int().nonnegative();
@@ -99,11 +100,16 @@ export class CharacterStudioService {
   async generate(ownerId:string,channelId:string,id:string,version:number,rawView:string,body:unknown){
     const view=parse(CharacterViewSchema,rawView),{revision}=parse(z.object({revision:rev}).strict(),body);
     const {character,current,profile,master}=await this.prepare(ownerId,channelId,id,version,view,revision);
-    const check=await this.images.configurationCheck(await this.images.healthCheck(),!!master);
-    if(check.state!=='checks_passed')throw new BadRequestException('ComfyUI setup: '+check.detail);
-    const prompt=characterPrompt(character.name,profile,view);
-    const result=await this.images.generate({prompt,negativePrompt:'two people, duplicate face, collage, distorted face, malformed hands, extra limbs, watermark, text, cropped head, low detail',width:512,height:768,
-      ...(master?{requireReference:true,characterReferencePaths:[master.relativePath]}:{})});
+    const derived=view==='reference'?undefined:view as CharacterDerivedView;
+    const pose=derived?CHARACTER_VIEW_SETTINGS[derived].pose:undefined;
+    const check=await this.images.configurationCheck(await this.images.healthCheck(),!!master,derived);
+    if(check.state!=='checks_passed')throw new BadRequestException('ComfyUI '+(derived?'character view':'portrait')+' setup: '+check.detail+(derived?'. Open AI Models for character-view setup, or upload a correct image.':''));
+    const old=current.assets.find(a=>a.kind===view);
+    const oldMeta=old?.metadata as {review?:string;comments?:string}|undefined;
+    const correction=oldMeta?.review==='CHANGES_REQUESTED'&&typeof oldMeta.comments==='string'?oldMeta.comments:'';
+    const prompt=characterPrompt(character.name,profile,view,correction);
+    const result=await this.images.generate({prompt,negativePrompt:characterNegativePrompt(view),width:pose?448:512,height:pose?672:768,
+      ...(master?{requireReference:true,characterReferencePaths:[master.relativePath],characterView:derived}:{})});
     const filename=await resolveStorageFile(root(),result.relativePath);
     try{return await this.attach(current,revision,view,await fs.readFile(filename),master?.id,result.providerName,{prompt,...result.metadata})}
     finally{await fs.rm(filename,{force:true})}

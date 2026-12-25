@@ -1,7 +1,7 @@
 import { Component, computed, effect, inject, signal, untracked } from '@angular/core';
 import { HttpClient, HttpHeaders } from '@angular/common/http';
 import { FormsModule } from '@angular/forms';
-import { ActivatedRoute } from '@angular/router';
+import { ActivatedRoute, RouterLink } from '@angular/router';
 import { firstValueFrom } from 'rxjs';
 import { ChannelContextService } from '../channel-context.service';
 
@@ -22,13 +22,13 @@ const views = [
   {key:'anger',label:'Anger expression',note:'Controlled tense expression'},
   {key:'pose',label:'Seated pose',note:'Full body, relaxed hands'}
 ];
-interface Asset {id:string;kind:string;metadata:{review?:string;sourceReferenceId?:string;sourceViewIds?:string[];provider?:string;comments?:string}}
+interface Asset {id:string;kind:string;metadata:{review?:string;sourceReferenceId?:string;sourceViewIds?:string[];provider?:string;comments?:string;referenceMethod?:string;poseGuided?:boolean;characterView?:string}}
 interface Version {id:string;version:number;sheetRevision:number;profile?:Record<string,any>;approved:boolean;assets:Asset[];review?:{id:string;status:string;comments?:string}|null;ageDescription?:string;hairstyle?:string;skinTone?:string;personality?:string}
 interface Character {id:string;name:string;description:string;status:string;versions:Version[]}
 const API='http://localhost:3000/api/v1';
 const emptyProfile=():Record<string,any>=>({...Object.fromEntries(groups.flatMap(g=>g.fields.map(([key])=>[key,'']))),voiceModel:'default',expressions:[],poses:[]});
 @Component({
-  standalone:true,imports:[FormsModule],
+  standalone:true,imports:[FormsModule,RouterLink],
   template:`
   <main class="page">
     <header><div><h1>Character Studio</h1><p>Build a reusable character profile, review eight consistent views, then approve the character sheet.</p></div><button class="primary" [disabled]="busy()||!channel()" (click)="startNew()">+ New character</button></header>
@@ -85,16 +85,18 @@ const emptyProfile=():Record<string,any>=>({...Object.fromEntries(groups.flatMap
                 </details>
               </section>
               <section class="panel">
-                <h2>Visual references</h2><p>Step 1: Generate or upload a clean identity portrait. Approve it before creating the other views.</p>
+                <h2>Visual references</h2><p>Step 1: Generate or upload a clean identity portrait. Approve it before creating the other views. Angles and expressions use fresh composition with face conditioning; standing and seated views use pose guidance.</p><p class="help">Check <a routerLink="/providers">AI Models</a> for character-view and pose model setup before running the batch. Do not approve a view that does not match its label.</p>
                 @if(missing(v).length){<div class="alert error">Missing required profile fields: {{missing(v).join(', ')}}. Edit the profile before generating images.</div>}
                 <div class="progress"><strong>{{approvedCount(v)}} of 8 views approved</strong><progress [value]="approvedCount(v)" max="8"></progress></div>
-                <div class="actions"><button class="primary" [disabled]="!canChange()||!masterApproved(v)||!hasMissing(v)" (click)="generateRemaining()">Generate missing views</button><span class="help">One image at a time on your local GPU.</span></div>
+                <div class="actions"><button class="primary" [disabled]="!canChange()||!masterApproved(v)||!hasMissing(v)" (click)="generateRemaining()">Generate missing views</button>@if(hasLegacy(v)){<button class="secondary" [disabled]="!canChange()||!masterApproved(v)" (click)="generateRemaining(true)">Regenerate old portrait-based views</button>}<span class="help">One image at a time on your local GPU.</span></div>
                 <div class="views">
                   @for(view of views;track view.key){
                     <article class="view">
                       <div class="row"><h3>{{view.label}}</h3><small>{{view.key==='reference'?'Master':''}}</small></div>
                       @if(assetFor(v,view.key);as a){
                         <a [href]="assetUrl(c.id,a)" target="_blank" rel="noopener"><img [src]="assetUrl(c.id,a)" crossorigin="use-credentials" [alt]="view.label+' of '+c.name"></a>
+                        @if(view.key!=='reference'&&a.metadata.referenceMethod==='img2img'){<p class="help">Old portrait-based image. Regenerate with the new view workflow if framing is incorrect.</p>}
+                        @if(a.metadata.characterView){<small>{{a.metadata.poseGuided?'Pose-guided · face reference':'Fresh composition · face reference'}}</small>}
                         <div class="asset-state" [class.good]="a.metadata.review==='APPROVED'">{{a.metadata.review==='APPROVED'?'Approved':a.metadata.review==='CHANGES_REQUESTED'?'Changes requested':'Awaiting review'}} · {{a.metadata.provider||'Image'}}</div>
                         @if(a.metadata.comments){<small>{{a.metadata.comments}}</small>}
                       }@else{<div class="placeholder">{{view.note}}<small>{{view.key!=='reference'&&!masterApproved(v)?'Approve the master first':'No image yet'}}</small></div>}
@@ -103,7 +105,7 @@ const emptyProfile=():Record<string,any>=>({...Object.fromEntries(groups.flatMap
                     </article>
                   }
                 </div>
-                <p class="help">Compare face, clothes, identifying marks and anatomy against the master. If a view is wrong, regenerate or upload a corrected image. Replacing the master invalidates dependent views and the compiled sheet.</p>
+                <p class="help">Compare the label, camera angle, body framing, pose, face, clothing and anatomy against the master. A rear view must not show a front face. Full-body views must show shoes. Feedback on rejected views is included when regenerating. If a view is wrong, regenerate or upload a corrected image. Replacing the master invalidates dependent views and the compiled sheet.</p>
               </section>
               <section class="panel">
                 <h2>Complete character sheet</h2><p>Step 2: Assemble the approved views into one labeled sheet. This does not require another AI generation.</p>
@@ -153,6 +155,7 @@ export class CharactersPageComponent {
   status(v:Version|undefined){if(!v)return 'No revision';if(v.approved)return this.complete(v)?'Approved':'Legacy approval · sheet missing';return v.review?.status==='CHANGES_REQUESTED'?'Changes requested':v.review?.status==='REJECTED'?'Rejected':'Draft · needs review'}
   canChange(){let v=this.version();return !!v&&!this.busy()&&!v.approved&&v.review?.status==='PENDING'&&this.selected()?.versions[0]?.id===v.id&&this.missing(v).length===0}
   hasMissing(v:Version){return views.some(view=>!this.assetFor(v,view.key)||this.assetFor(v,view.key)?.metadata.review==='CHANGES_REQUESTED')}
+  hasLegacy(v:Version){return v.assets.some(a=>a.kind!=='reference'&&a.metadata.referenceMethod==='img2img')}
   private async refresh(channel:string,e:number,id=this.selectedId(),version?:number){const data=await firstValueFrom(this.http.get<Character[]>(this.endpoint(channel),{withCredentials:true}));if(e!==this.epoch)return;this.characters.set(data);const c=data.find(x=>x.id===id)||data[0];this.selectedId.set(c?.id||'');this.versionNumber.set(version&&c?.versions.some(v=>v.version===version)?version:c?.versions[0]?.version||0)}
   select(id:string){this.selectedId.set(id);this.versionNumber.set(this.selected()?.versions[0]?.version||0);this.editing.set(false);this.comments='';this.error.set('');this.message.set('')}
   startNew(){this.selectedId.set('');this.name='';this.description='';this.profile=emptyProfile();this.expressionText='';this.poseText='';this.editing.set(true);this.error.set('');this.message.set('')}
@@ -167,7 +170,7 @@ export class CharactersPageComponent {
   private versionBase(ch:string,c:Character,v:Version){return this.endpoint(ch)+'/'+c.id+'/versions/'+v.version}
   private current(){const c=this.selected(),v=this.version();if(!c||!v)throw new Error('Select a character revision');return {c,v}}
   generateView(key:string){if(!this.canChange())return; if(key==='reference'&&this.assetFor(this.version(),key)&&!window.confirm('Replacing the master removes all active dependent views and the compiled sheet. Continue?'))return;return this.run(async(ch,e)=>{const {c,v}=this.current();this.message.set('Generating '+views.find(x=>x.key===key)?.label+'…');await firstValueFrom(this.http.post(this.versionBase(ch,c,v)+'/views/'+key+'/generate',{revision:v.sheetRevision},this.options()));await this.refresh(ch,e,c.id,v.version);if(e===this.epoch)this.message.set('Image generated. Review it before approval.')})}
-  generateRemaining(){if(!this.canChange())return;return this.run(async(ch,e)=>{for(const view of views.filter(x=>x.key!=='reference')){if(e!==this.epoch)return;const {c,v}=this.current(),a=this.assetFor(v,view.key);if(a&&a.metadata.review!=='CHANGES_REQUESTED')continue;this.message.set('Generating '+view.label+'…');await firstValueFrom(this.http.post(this.versionBase(ch,c,v)+'/views/'+view.key+'/generate',{revision:v.sheetRevision},this.options()));await this.refresh(ch,e,c.id,v.version)}if(e===this.epoch)this.message.set('Available views are ready for review. No images were automatically approved.')})}
+  generateRemaining(legacy=false){if(!this.canChange()||(legacy&&!window.confirm('Regenerate old portrait-based views? Their individual approvals and compiled sheet will need review again. The master stays unchanged.')))return;return this.run(async(ch,e)=>{for(const view of views.filter(x=>x.key!=='reference')){if(e!==this.epoch)return;const {c,v}=this.current(),a=this.assetFor(v,view.key);if(legacy?a?.metadata.referenceMethod!=='img2img':!!a&&a.metadata.review!=='CHANGES_REQUESTED')continue;this.message.set('Generating '+view.label+'…');await firstValueFrom(this.http.post(this.versionBase(ch,c,v)+'/views/'+view.key+'/generate',{revision:v.sheetRevision},this.options()));await this.refresh(ch,e,c.id,v.version)}if(e===this.epoch)this.message.set('Available views are ready for review. No images were automatically approved.')})}
   upload(key:string,event:Event){const input=event.target as HTMLInputElement,file=input.files?.[0];input.value='';if(!file||!this.canChange())return;if(key==='reference'&&this.assetFor(this.version(),key)&&!window.confirm('Replacing the master removes dependent views. Continue?'))return;return this.run(async(ch,e)=>{const {c,v}=this.current();const data=new FormData();data.append('file',file);data.append('revision',String(v.sheetRevision));await firstValueFrom(this.http.post(this.versionBase(ch,c,v)+'/views/'+key+'/upload',data,this.options()));await this.refresh(ch,e,c.id,v.version);if(e===this.epoch)this.message.set('Image uploaded. Review it before approval.')})}
   reviewView(key:string,a:Asset,approved:boolean){if(!this.canChange())return;const comments=approved?'':window.prompt('What needs correction?', '') ;if(comments===null)return;if(!approved&&key==='reference'&&!window.confirm('Requesting changes to the master invalidates all dependent views. Continue?'))return;return this.run(async(ch,e)=>{const {c,v}=this.current();await firstValueFrom(this.http.post(this.versionBase(ch,c,v)+'/views/'+key+'/review',{revision:v.sheetRevision,assetId:a.id,approved,comments},this.options()));await this.refresh(ch,e,c.id,v.version);if(e===this.epoch)this.message.set(approved?'Image approved.':'Changes requested. Regenerate or upload a corrected image.')})}
   compile(){if(!this.canChange())return;return this.run(async(ch,e)=>{const {c,v}=this.current();await firstValueFrom(this.http.post(this.versionBase(ch,c,v)+'/compile-sheet',{revision:v.sheetRevision},this.options()));await this.refresh(ch,e,c.id,v.version);if(e===this.epoch)this.message.set('Character sheet compiled. Inspect the complete sheet before approving.')})}
