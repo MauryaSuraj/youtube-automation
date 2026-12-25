@@ -1,8 +1,10 @@
 import { z } from 'zod';
+import { SpeechSchema } from './speech';
 const Meta = z.object({
   id:z.string(),plotSceneId:z.string(),engine:z.enum(['still-motion','ltx']),
   environmentId:z.string(),reference:z.object({path:z.string(),sha256:z.string(),approved:z.boolean(),mimeType:z.string()}),
   characterVersionIds:z.array(z.string().uuid()),
+  speech:SpeechSchema.optional(),
 });
 export type EpisodeShotMeta=z.infer<typeof Meta>;
 /** Only metadata written by the approved episode handoff is consumed. */

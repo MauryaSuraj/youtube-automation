@@ -20,6 +20,8 @@ The backend startup automatically applies the additive Prisma migration. Do **no
 delete volumes or run database reset. Keep the existing ComfyUI profile running if
 you use image/video generation. Go to http://localhost:4200 (or your configured port).
 
+See [Cinematic quality setup](CinematicQualitySetup.md) for the new reference-conditioned workflow, CPU neural voices, safer animation, image imports and selective regeneration. Complete that setup before generating production media.
+
 ## Your first pilot
 
 1. Select a channel whose language and aspect ratio match the intended episode.
@@ -68,23 +70,20 @@ manual fields are also available without JSON.
   its dependent drafts, approvals and outdated references. Concurrent edits are
   rejected. Handoff is transactional and idempotent; the approved plan becomes
   read-only. New episodes can be created independently per channel.
-- A shot's image prompt includes its approved environment and cast descriptions.
-  Character version IDs are carried into existing image production. Actual image
-  conditioning requires a compatible ComfyUI reference workflow; existing plain
-  SD 1.5 text-to-image does not guarantee face consistency. The existing
-  single-reference workflow uses one reference, not multi-character conditioning.
-- LTX shots require a validated image-to-video model and approved source image.
-  Still-motion uses camera pans/push/pull. The renderer combines approved narrated
-  audio and visuals; imported/generated clips are muted. Narration may extend shot
-  duration beyond the creative timing, with a hold on the last clip frame.
-- Voice descriptions and dialogue are captured, but current TTS records the spoken
-  text with the configured narrator rather than performing separate character
-  voices. eSpeak is preview quality; this branch does not install a new neural TTS.
-  Simple original cue effects (wind, hum, footstep, clock tick, phone vibration)
-  are rendered when selected; other written cues describe editorial intent.
-- The existing script-version review applies to post-handoff shot edits; a changed
-  script can require regeneration and review of other assets. Regenerating individual
-  media without changing the approved script remains available.
+- Episode single-character and empty-location shots now require actual connected
+  reference image conditioning. Multi-character shots require an imported image;
+  use separate shots for reliable automatic generation. The optional IP-Adapter
+  graph can offer broader composition variation than the built-in img2img graph.
+- LTX uses restrained motion from an approved source image; switch to stable
+  camera motion if the generated clip deforms the subject. The renderer combines
+  approved visuals and voice, muting original clip audio. Narration may extend
+  shot duration with a held last frame.
+- Hindi Piper models provide local neural narrator and character voices.
+  Each speaker segment is recorded separately and concatenated without changing
+  words. eSpeak is disabled for guided production by default; it remains a legacy
+  or explicitly opted-in preview provider. Timed cue effects are supported.
+- Approved media for unchanged episode shots is carried into the next script
+  version after a shot edit; reapprove the script and regenerate changed assets.
 - Creative requests run through the configured local Ollama provider. Schema errors
   are bounded/retryable and can be corrected manually. Generated text is not
   guaranteed to be fluent or original merely because structural validation passes.

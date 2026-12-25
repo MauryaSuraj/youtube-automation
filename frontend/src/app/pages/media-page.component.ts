@@ -59,6 +59,13 @@ interface Asset {
             }
           </section>
         }
+        @if (project()?.script?.status === 'APPROVED' && episodeShots().length) {
+          <section class="import-panel"><h2>Import approved shot images</h2><p>Use this for group shots or when generated faces do not match. Imported images must be reviewed before rendering.</p>
+            @for (scene of episodeShots(); track scene.id) {
+              <article><strong>{{scene.sceneNumber}}. {{scene.title}}</strong><label>PNG or JPEG (max 10 MB) <input type="file" accept="image/png,image/jpeg" [disabled]="uploading()" (change)="importVideo(scene.id,$event,'image')"></label></article>
+            }
+          </section>
+        }
         <div class="grid">
           <section>
             <h2>Jobs</h2>
@@ -243,6 +250,7 @@ export class MediaPageComponent {
     });
   }
 
+  episodeShots(){return (this.project()?.scenes??[]).filter(s=>s.shotEngine)}
   hasCinematicShots(){return this.project()?.scenes?.some(s=>s.shotEngine==='ltx')??false}
   videoShots(){return (this.project()?.scenes??[]).filter(s=>this.project()?.script?.productionMode==='VISUAL_STORY'||s.shotEngine==='ltx')}
   assetLabel(asset: Asset): string {
@@ -264,15 +272,15 @@ export class MediaPageComponent {
       asset.metadata?.sceneRevision === scene.revision);
   }
 
-  importVideo(sceneId: string, event: Event): void {
+  importVideo(sceneId: string, event: Event, kind:'image'|'video'='video'): void {
     const input = event.target as HTMLInputElement;
     const file = input.files?.[0];
     const channelId = this.context.selectedChannelId();
     const scriptId = this.scriptId;
     const version = this.scopeVersion;
     if (!file || !channelId || !scriptId || this.uploading() || !this.scopeReady) return;
-    if (file.size > 50 * 1024 * 1024) {
-      this.error.set('The selected file exceeds 50 MB.');
+    if (file.size > (kind==='image'?10:50) * 1024 * 1024) {
+      this.error.set(kind==='image'?'The selected image exceeds 10 MB.':'The selected video exceeds 50 MB.');
       input.value = '';
       return;
     }
@@ -281,11 +289,11 @@ export class MediaPageComponent {
     this.error.set('');
     this.uploading.set(true);
     this.http.post(
-      `http://localhost:3000/api/v1/channels/${channelId}/scripts/${scriptId}/scenes/${sceneId}/import-video`, body,
+      `http://localhost:3000/api/v1/channels/${channelId}/scripts/${scriptId}/scenes/${sceneId}/import-${kind}`, body,
       { withCredentials: true, headers: new HttpHeaders({ 'X-CSRF-Token': this.context.csrfToken() }) },
     ).pipe(finalize(() => { this.uploading.set(false); input.value = ''; })).subscribe({
       next: () => { if (this.scopeVersion === version) this.load(); },
-      error: error => { if (this.scopeVersion === version) this.error.set(error.error?.message ?? 'Video import failed.'); },
+      error: error => { if (this.scopeVersion === version) this.error.set(error.error?.message ?? 'Media import failed.'); },
     });
   }
 

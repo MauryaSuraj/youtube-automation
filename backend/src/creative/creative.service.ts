@@ -1,3 +1,5 @@
+import { sceneRevision } from '../common/production-prerequisites';
+import { reusedAssetMetadata } from '../episode/asset-reuse';
 import { episodeShot } from '../episode/episode-shot';
 import {
   BadRequestException,
@@ -247,8 +249,8 @@ export class CreativeService {
     if (dto.characterIds?.length) {
       await this.validateCharacterIds(ownerId, channelId, dto.characterIds);
     }
-    const { expectedScriptVersion, ...changes } = dto;
-    if (!Object.keys(changes).length) return scene;
+    const { expectedScriptVersion, shotEngine, ...changes } = dto;
+    if (!Object.keys(changes).length && !shotEngine) return scene;
     try {
       return await this.prisma.$transaction(async (transaction) => {
         const script = await transaction.script.findFirst({ where: { id: scriptId, ownerId, channelId } });
@@ -257,12 +259,20 @@ export class CreativeService {
           throw new ConflictException('The script changed while editing; refresh the project and try again');
         }
         const cinematic = episodeShot(script.content, sceneId);
+        if(shotEngine&&!cinematic)throw new BadRequestException('Still-motion fallback is only available for guided episode shots');
+        const currentScene=cinematic?await transaction.scriptScene.findFirst({where:{id:sceneId,scriptId,ownerId,channelId}}):scene;
+        if(!currentScene)throw new NotFoundException('Scene not found');
+        if(cinematic && changes.narration!==undefined && cinematic.speech?.some(s=>s.speaker!=='narrator') && changes.narration!==currentScene.narration)
+          throw new BadRequestException('Dialogue is speaker-locked; change the creative plan in a new episode rather than losing speaker assignment.');
         if (cinematic) {
-          if (changes.characterIds !== undefined && JSON.stringify(changes.characterIds) !== JSON.stringify(scene.characterIds)) {
+          if(changes.dialogues!==undefined)throw new BadRequestException('Dialogue and speaker assignments are locked to the approved screenplay.');
+          if(changes.visualDescription!==undefined&&changes.imagePrompt===undefined)changes.imagePrompt=changes.visualDescription;
+          if(changes.narration!==undefined&&changes.subtitleText===undefined)changes.subtitleText=changes.narration;
+          if (changes.characterIds !== undefined && JSON.stringify(changes.characterIds) !== JSON.stringify(currentScene.characterIds)) {
             throw new BadRequestException('The cast is pinned to the approved episode. Develop a new episode to change it.');
           }
           if (changes.durationSeconds !== undefined && (!Number.isInteger(changes.durationSeconds) || changes.durationSeconds < 1 ||
-              changes.durationSeconds > (cinematic.engine === 'ltx' ? 5 : 30))) {
+              changes.durationSeconds > ((shotEngine??cinematic.engine) === 'ltx' ? 5 : 30))) {
             throw new BadRequestException('Shot duration must fit its approved animation engine (1–5s LTX, 1–30s still motion).');
           }
         }
@@ -280,6 +290,7 @@ export class CreativeService {
             throw new BadRequestException('Visual description and motion direction must contain at least 10 characters');
           }
         }
+        const beforeScenes=cinematic?await transaction.scriptScene.findMany({where:{scriptId,ownerId,channelId}}):[];
         const updated = await transaction.scriptScene.update({
           where: { id: sceneId },
           data: {
@@ -303,7 +314,11 @@ export class CreativeService {
             dialogues, characterIds, backgroundDescription, visualDescription, cameraDirection,
             animationDirection, soundEffects, subtitleText, imagePrompt, continuityNotes }) => ({
             id, sceneNumber, sceneTitle, durationSeconds, narration,
-            ...(episodeShot(previous,id)?{episodeShot:episodeShot(previous,id) as unknown as Prisma.InputJsonObject}:{}),
+            ...(episodeShot(previous,id)?{episodeShot:{
+              ...episodeShot(previous,id),
+              ...(id===sceneId&&shotEngine?{engine:shotEngine}:{}),
+              ...(id===sceneId&&changes.narration!==undefined&&changes.narration!==currentScene.narration?{speech:changes.narration.trim()?[{speaker:'narrator',text:changes.narration}]:[]}:{}),
+            } as unknown as Prisma.InputJsonObject}:{}),
             dialogues: dialogues as Prisma.InputJsonValue, characterIds, backgroundDescription,
             visualDescription, cameraDirection, animationDirection,
             soundEffects: soundEffects as Prisma.InputJsonValue, subtitleText, imagePrompt, continuityNotes,
@@ -314,6 +329,17 @@ export class CreativeService {
           where: { id: scriptId },
           data: { version, status: 'DRAFT', content: snapshot },
         });
+        if(cinematic){
+          const oldRevisions=new Map(beforeScenes.map(s=>[s.id,sceneRevision(s)]));
+          const newRevisions=new Map(scenes.map(s=>[s.id,sceneRevision(s)]));
+          const assets=await transaction.mediaAsset.findMany({where:{ownerId,channelId,scriptId,status:'READY',kind:{in:['SCENE_IMAGE','VOICE_AUDIO','SCENE_VIDEO']}}});
+          for(const asset of assets){
+            if(!asset.sceneId||!asset.relativePath||!oldRevisions.has(asset.sceneId)||!newRevisions.has(asset.sceneId))continue;
+            if(shotEngine&&asset.sceneId===sceneId&&asset.kind==='SCENE_VIDEO')continue;
+            const metadata=reusedAssetMetadata(asset.metadata,script.version,version,oldRevisions.get(asset.sceneId)!,newRevisions.get(asset.sceneId)!);
+            if(metadata)await transaction.mediaAsset.update({where:{id:asset.id},data:{metadata}});
+          }
+        }
         await transaction.scriptVersion.create({
           data: { scriptId, version, content: snapshot, modelName: script.modelName, promptId: script.promptId },
         });

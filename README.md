@@ -16,7 +16,7 @@ unattended or public publishing.
 
 ## Guided cinematic episode studio
 
-For narrated stories, start a new narrated project and follow the [Guided cinematic episode studio](docs/CinematicEpisodeStudio.md): story, character and environment bibles, screenplay, shot storyboard, approved references, and connected production.
+For narrated stories, start a new narrated project and follow the [Guided cinematic episode studio](docs/CinematicEpisodeStudio.md): story, character and environment bibles, screenplay, shot storyboard, approved references, and connected production. Before starting an episode, follow the [cinematic quality setup](docs/CinematicQualitySetup.md) for Hindi voices and reference conditioning.
 
 ## Requirements
 

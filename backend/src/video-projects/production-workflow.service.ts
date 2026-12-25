@@ -650,10 +650,10 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
         const job = await this.media.requestSceneVoice(ownerId, channelId, input.scriptId, scene.id, mediaClaim);
         jobs.push(job.id);
       }
-      if(episodeShot(initial.content,scene.id)?.engine==='ltx'&&!hasCurrent('SCENE_VIDEO')&&this.media.videoConfigured()&&assets.some(a=>a.kind==='SCENE_IMAGE'&&isApprovedAsset(a.metadata,input.scriptVersion,scene.revision))){
+      if(episodeShot(initial.content,scene.id)?.engine==='ltx'&&current.characterIds.length<=1&&!hasCurrent('SCENE_VIDEO')&&this.media.videoConfigured()&&assets.some(a=>a.kind==='SCENE_IMAGE'&&isApprovedAsset(a.metadata,input.scriptVersion,scene.revision))){
         const job=await this.media.requestSceneVideo(ownerId,channelId,input.scriptId,scene.id,mediaClaim);jobs.push(job.id);
       }
-      if (!hasCurrent('SCENE_IMAGE')) {
+      if (!hasCurrent('SCENE_IMAGE') && !(episodeShot(initial.content,scene.id)&&current.characterIds.length>1)) {
         const job = await this.media.requestSceneImage(ownerId, channelId, input.scriptId, scene.id, undefined, mediaClaim);
         jobs.push(job.id);
       }
@@ -681,7 +681,7 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
         status: 'WAITING_APPROVAL', stage: 'MEDIA_REVIEW',
         message: script.productionMode === 'VISUAL_STORY'
           ? 'Local video requests submitted where configured. Review or import scene clips.'
-          : 'Media requests submitted. Review and approve the results when ready.',
+          : 'Media requests submitted. Review and approve results. For multi-character episode shots, import an approved group image in Media; individual shots can generate automatically.',
       });
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   }

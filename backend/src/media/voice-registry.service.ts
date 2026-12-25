@@ -20,11 +20,22 @@ export class VoiceRegistryService {
     return provider;
   }
 
+  async requireSpeakers(providerName:string,voices:string[]){
+    if(providerName!=='piper')return;
+    if(!process.env.PIPER_HTTP_URL?.trim()){
+      if(voices.some(v=>v!=='default'))throw new ServiceUnavailableException('Separate character voices require the local Piper HTTP service.');
+      return;
+    }
+    const model=await this.piper.remoteModel();
+    const missing=[...new Set(voices)].filter(v=>!model.voices.includes(v));
+    if(missing.length)throw new ServiceUnavailableException('Missing Hindi Piper voices: '+missing.join(', ')+'. Run scripts/setup-hindi-voices.ps1 and restart Piper.');
+  }
+
   async health(language: string): Promise<{ status: 'healthy' | 'unhealthy'; provider: string; detail?: string }> {
     const name = process.env.VOICE_PROVIDER?.trim() || 'espeak-ng';
     try {
       await this.select(language, name);
-      return { status: 'healthy', provider: name, ...(name === 'espeak-ng' ? { detail: 'Preview-quality voice' } : {}) };
+      return { status: 'healthy', provider: name, detail:name==='espeak-ng'?'Preview-quality voice':(await this.piper.healthCheck()).detail };
     } catch (error) {
       if (!(error instanceof ServiceUnavailableException) && !(error instanceof BadRequestException)) throw error;
       return { status: 'unhealthy', provider: name, detail: error.message };

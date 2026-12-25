@@ -220,7 +220,7 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
                         }
                       }
                     } @else { <small>Image: {{ scene.imageApproved ? 'Approved' : 'Needs review' }} · Voice: {{ scene.voiceApproved ? 'Approved' : 'Needs review' }}</small>
-                      @if(scene.shotEngine==='ltx'){<small>Cinematic clip: {{scene.videoApproved?'Approved':'Needs review'}}</small>
+                      @if(scene.shotEngine==='ltx'){<small>Cinematic clip: {{scene.videoApproved?'Approved':'Needs review'}}</small><button type="button" [disabled]="busy()" (click)="useStillMotion(project,scene)">Use stable camera motion instead</button>
                         @if(project.scriptId && !scene.videoApproved){<button type="button" [disabled]="busy()||!scene.imageApproved" (click)="generate(project.scriptId,scene.id,'video')">Generate cinematic clip</button><a routerLink="/media" [queryParams]="{projectId:project.id}">Import or review clip</a>}}
                     }
                     @if (project.stage === 'MEDIA_REVIEW' && project.script.productionMode !== 'VISUAL_STORY') {
@@ -342,7 +342,7 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
                         }
                       }
                     } @else { <small>Image: {{ scene.imageApproved ? 'Approved' : 'Needs review' }} · Voice: {{ scene.voiceApproved ? 'Approved' : 'Needs review' }}</small>
-                      @if(scene.shotEngine==='ltx'){<small>Cinematic clip: {{scene.videoApproved?'Approved':'Needs review'}}</small>
+                      @if(scene.shotEngine==='ltx'){<small>Cinematic clip: {{scene.videoApproved?'Approved':'Needs review'}}</small><button type="button" [disabled]="busy()" (click)="useStillMotion(project,scene)">Use stable camera motion instead</button>
                         @if(project.scriptId && !scene.videoApproved){<button type="button" [disabled]="busy()||!scene.imageApproved" (click)="generate(project.scriptId,scene.id,'video')">Generate cinematic clip</button><a routerLink="/media" [queryParams]="{projectId:project.id}">Import or review clip</a>}}
                     }</article>
                 } @empty { <p>Create scenes before generating media.</p> }
@@ -715,6 +715,15 @@ export class VideoProjectsPageComponent {
   removeUnavailableSceneCharacters(): void {
     const available = new Set(this.channelCharacters().map(character => character.id));
     this.sceneForm.controls.characterIds.setValue(this.sceneForm.controls.characterIds.value.filter(id => available.has(id)));
+  }
+
+  useStillMotion(project: ProjectDetail, scene: Scene): void {
+    const channelId=this.context.selectedChannelId(),scriptId=project.scriptId;
+    if(!channelId||!scriptId||!project.script||this.busy()||!window.confirm('Use the approved image and narration instead of LTX for this shot? The script will require approval again; unchanged approved assets are retained.'))return;
+    this.error.set('');this.busy.set(true);
+    this.http.patch(`${this.base(channelId)}/scripts/${scriptId}/scenes/${scene.id}`,{shotEngine:'still-motion',expectedScriptVersion:project.script.version},
+      {withCredentials:true,headers:new HttpHeaders({'X-CSRF-Token':this.context.csrfToken()})})
+      .pipe(finalize(()=>this.busy.set(false))).subscribe({next:()=>this.load(channelId,false,project.id),error:e=>this.error.set(e.error?.message??'Could not switch shot engine')});
   }
 
   saveScene(): void {

@@ -1,3 +1,4 @@
+import { assignSpeech, VoiceModel } from './speech';
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { EpisodePlan, Prisma } from '@prisma/client';
 import { execFile } from 'node:child_process';
@@ -76,6 +77,12 @@ export class EpisodeService {
     };
     return tx?execute(tx):this.prisma.$transaction(execute);
   }
+  private fillVoiceDefaults(stage:Stage,content:Content,brief:Brief){
+    if(stage==='characters'&&content.characters){
+      const voices:VoiceModel[]=['hi_IN-pratham-medium','hi_IN-priyamvada-medium','hi_IN-rohan-medium'];
+      content.characters.forEach((c,i)=>{if(!c.voiceModel)c.voiceModel=brief.language.toLowerCase().startsWith('hi')?voices[i%voices.length]:'default'});
+    }
+  }
   private checked(stage:Stage,content:Content,brief:Brief,complete=false){
     try{validateStage(stage,content,brief,complete)}catch(e){throw new BadRequestException(errorMessage(e))}
   }
@@ -89,6 +96,7 @@ export class EpisodeService {
     if(plan.approvedStages.includes(stage)&&!input.resetLater)throw new ConflictException('Editing this approved step will remove dependent drafts and approvals. Confirm before continuing.');
     const value=parse(StageSchemas[stage] as z.ZodType<unknown>,input.data);
     const changed=parse(ContentSchema,{...content,[stage]:value});
+    this.fillVoiceDefaults(stage,changed,brief);
     this.checked(stage,changed,brief);
     const pruned=pruneAfter(stage,changed,plan.approvedStages);
     const references=parse(ReferenceSchema,plan.references);
@@ -125,7 +133,7 @@ export class EpisodeService {
       instruction='Develop an original complete story, decide the ending first, then treatment, rules, meaningful clues and payoff, and ordered plot beats. Use SC001 etc. Scene durations must total the exact target. Make the story specific and coherent, not repetitive.';
       context={brief};
     }else if(stage==='characters'){
-      instruction='Identify all distinct speaking and relevant recurring characters in the story. Use CHAR001 etc. Describe visually distinct fixed appearances, clothing, voice, personality, poses and emotions. Do not add characters without a narrative reason. Visual descriptions in English.';
+      instruction='Identify all distinct speaking and relevant recurring characters in the story. Use CHAR001 etc. Describe visually distinct fixed appearances, clothing, voice, personality, poses and emotions. Do not add characters without a narrative reason. Visual descriptions in English. For Hindi, select a voiceModel from the provided choices for each speaking character, with distinct choices when available.';
       context={brief,story:content.story};
       schema=z.object({items:StageSchemas.characters});
     }else if(stage==='environments'){
@@ -141,7 +149,7 @@ export class EpisodeService {
     }else{
       if(!scene)throw new BadRequestException('Select a scene to storyboard');
       schema=ShotGroupSchema;
-      instruction='Break the selected scene into cinematic shots. IDs must be unique across episode (SC001-SH01 etc). Total duration exactly matches plot scene. Set narration to an empty string; the application will distribute the approved spoken text across shots without rewriting it. Use only the screenplay IDs. Use still-motion by default; LTX shots <=5 seconds. English visual and motion prompts. Use an optional effect from the provided sound effect enum for timed audio; none means a suggestion only. Never output filenames.';
+      instruction='Break the selected scene into cinematic shots. IDs must be unique across episode (SC001-SH01 etc). Total duration exactly matches plot scene. Set narration to an empty string; the application will distribute the approved spoken text across shots without rewriting it. Use only the screenplay IDs. Use still-motion by default; LTX shots <=5 seconds only when no complex body/hand action is required. Frame each shot with one visible character or no character: use shot/reverse-shot instead of group shots. Group shots require imported images in production. English visual and motion prompts. Use an optional effect from the provided sound effect enum for timed audio; none means a suggestion only. Never output filenames.';
       context={brief,scene,screenplay:content.screenplay?.find(s=>s.sceneId===scene.id),characters:content.characters,environments:content.environments};
     }
     let result:unknown,lastError='';
@@ -167,6 +175,7 @@ export class EpisodeService {
           data=[...(content[stage]??[]).filter(s=>s.sceneId!==scene.id),result];
         }
         const next=ContentSchema.parse({...content,[stage]:data});
+        this.fillVoiceDefaults(stage,next,brief);
         validateStage(stage,next,brief);
         const pruned=pruneAfter(stage,next,plan.approvedStages);
         const refs=parse(ReferenceSchema,plan.references);
@@ -270,14 +279,19 @@ export class EpisodeService {
         const character=await tx.character.create({data:{ownerId,channelId,name:`${c.name} [${projectId.slice(0,8)}:${c.id}]`,description:c.role,status:'ACTIVE'}});
         const version=await tx.characterVersion.create({data:{characterId:character.id,version:1,approved:true,ageDescription:c.age,appearance:c.appearance,
           clothing:c.clothing,hairstyle:c.hairstyle,skinTone:c.skinTone,personality:c.personality,
-          voiceProfile:json({direction:c.voice}),expressions:json(c.expressions),poses:json(c.poses)}});
+          voiceProfile:json({direction:c.voice,model:c.voiceModel??'default'}),expressions:json(c.expressions),poses:json(c.poses)}});
         mapping.set(c.id,{id:character.id,versionId:version.id});
         const ref=refs['character:'+c.id];
         if(ref?.approved)await tx.characterAsset.create({data:{characterVersionId:version.id,kind:'reference',relativePath:ref.path,mimeType:ref.mimeType,metadata:json({sha256:ref.sha256,episodeId:projectId})}});
         await tx.approval.create({data:{ownerId,entityId:character.id,entityType:'CHARACTER',status:'APPROVED',version:1,reviewerId:ownerId,reviewedAt:new Date()}});
       }
       const scriptId=randomUUID();
-      const rows=shotGroups.flatMap(g=>g.shots.map(s=>{
+      const availableVoices:VoiceModel[]=['hi_IN-pratham-medium','hi_IN-priyamvada-medium','hi_IN-rohan-medium'];
+      const voiceModels=new Map(content.characters!.map((c,i)=>[c.id,c.voiceModel??(brief.language.toLowerCase().startsWith('hi')?availableVoices[i%availableVoices.length]:'default' as VoiceModel)]));
+      const rows=shotGroups.flatMap(g=>{
+        const screenplay=content.screenplay!.find(s=>s.sceneId===g.sceneId)!;
+        const speech=assignSpeech([{speaker:'narrator',text:screenplay.narration,voiceModel:'default'},...screenplay.dialogues.map(d=>({speaker:d.characterId,text:d.text,voiceModel:voiceModels.get(d.characterId)??'default'}))],g.shots.map(s=>s.narration));
+        return g.shots.map((s,shotIndex)=>{
         const env=content.environments!.find(e=>e.id===s.environmentId)!;
         const cast=content.characters!.filter(c=>s.characterIds.includes(c.id));
         const prompt=[brief.style,env.description,env.lighting,env.palette,env.timeOfDay,env.props.join(', '),
@@ -287,8 +301,8 @@ export class EpisodeService {
           characterIds:s.characterIds.map(id=>mapping.get(id)!.id),backgroundDescription:env.description,
           visualDescription:prompt,cameraDirection:s.camera,animationDirection:s.motionPrompt,
           soundEffects:json(s.soundCues),subtitleText:s.narration,imagePrompt:prompt,continuityNotes:s.continuity,
-          episodeShot:{id:s.id,plotSceneId:g.sceneId,engine:s.engine,environmentId:s.environmentId,reference:refs['environment:'+s.environmentId],characterVersionIds:s.characterIds.map(id=>mapping.get(id)!.versionId)}};
-      })).map((r,index)=>({...r,sceneNumber:index+1}));
+          episodeShot:{id:s.id,plotSceneId:g.sceneId,engine:s.engine,environmentId:s.environmentId,reference:refs['environment:'+s.environmentId],characterVersionIds:s.characterIds.map(id=>mapping.get(id)!.versionId),speech:speech[shotIndex]}};
+      })}).map((r,index)=>({...r,sceneNumber:index+1}));
       const snapshot={title:content.story!.title,language:brief.language,summary:content.story!.logline,episode:{projectId,revision:plan.revision,brief,story:content.story,characters:content.characters,environments:content.environments,screenplay:content.screenplay,shots:content.shots},
         scenes:rows.map(({ownerId:_o,channelId:_c,scriptId:_s,...r})=>r),qualityWarnings:['Episode canon and shot plan approved by creator; media quality still requires review.']};
       await tx.script.create({data:{id:scriptId,ownerId,channelId,title:content.story!.title,language:brief.language,content:json(snapshot),productionMode:'NARRATED_STORY',status:'APPROVED',version:1,modelName:'episode-studio'}});

@@ -1,3 +1,8 @@
+import { BadRequestException, ConflictException } from '@nestjs/common';
+import { promises as fs } from 'node:fs';
+import * as path from 'node:path';
+import { VoiceModelSchema } from '../episode/speech';
+import { resolveStorageFile } from '../common/storage-path';
 import {
   Controller,
   Body,
@@ -53,10 +58,29 @@ export class MediaController {
     return {
       image,
       imageConfiguration: await this.comfyui.configurationCheck(image),
+      episodeReferenceConfiguration: await this.comfyui.configurationCheck(image,true),
       videoConfiguration: cpuAnimationEnabled()?{state:'checks_passed',detail:'Selected original CPU vector animation template (no diffusion checkpoint); uses local SVG rasterization and FFmpeg.'}:await this.comfyui.videoConfigurationCheck(),
       voice,
       storage,
     };
+  }
+
+  private voicePreviewInProgress=false;
+  @Post('media/providers/voice-preview')
+  async voicePreview(@Body() body:unknown,@Res() res:Response){
+    const voice=VoiceModelSchema.safeParse((body as {voice?:unknown})?.voice);
+    if(!voice.success)throw new BadRequestException('Select an installed Hindi voice');
+    if(this.voicePreviewInProgress)throw new ConflictException('Another voice preview is recording; please wait');
+    this.voicePreviewInProgress=true;
+    let filename:string|undefined;
+    try{
+      const provider=await this.voices.select('hi-IN');
+      if(provider.name!=='piper')throw new BadRequestException('Enable the local Piper neural voice to hear a neural sample');
+      await this.voices.requireSpeakers(provider.name,[voice.data]);
+      const result=await provider.generate({text:'रात के बारह बज रहे थे। स्टेशन पर अचानक एक आवाज़ सुनाई दी।',language:'hi-IN',speaker:voice.data});
+      filename=await resolveStorageFile(process.env.MEDIA_STORAGE_PATH??path.resolve(process.cwd(),'../storage'),result.relativePath);
+      res.type('audio/wav').send(await fs.readFile(filename));
+    }finally{this.voicePreviewInProgress=false;if(filename)await fs.rm(filename,{force:true})}
   }
 
   @Get('media/providers/gpu')
@@ -82,6 +106,13 @@ export class MediaController {
     @Param('channelId', ParseUUIDPipe) channelId: string, @Param('scriptId', ParseUUIDPipe) scriptId: string,
     @Param('sceneId', ParseUUIDPipe) sceneId: string, @Body() dto: GenerateVideoDto) {
     return this.media.requestSceneVideo(user.id, channelId, scriptId, sceneId, undefined, dto?.videoPreset);
+  }
+
+  @Post('channels/:channelId/scripts/:scriptId/scenes/:sceneId/import-image')
+  @UseInterceptors(FileInterceptor('file',{limits:{fileSize:10*1024*1024,files:1,fields:0,parts:2}}))
+  importImage(@CurrentUser() user:AuthenticatedUser,@Param('channelId',ParseUUIDPipe) channelId:string,
+    @Param('scriptId',ParseUUIDPipe) scriptId:string,@Param('sceneId',ParseUUIDPipe) sceneId:string,@UploadedFile() file?:{buffer:Buffer}){
+    return this.media.importSceneImage(user.id,channelId,scriptId,sceneId,file?.buffer);
   }
 
   @Post('channels/:channelId/scripts/:scriptId/scenes/:sceneId/import-video')

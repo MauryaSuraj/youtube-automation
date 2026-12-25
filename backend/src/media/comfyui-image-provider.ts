@@ -59,17 +59,20 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
 
   async configurationCheck(
     connectivity: { status: 'healthy' | 'unhealthy'; detail?: string },
+    episodeReference=false,
   ): Promise<ComfyUiConfigurationCheck> {
     if ((process.env.COMFYUI_ENABLED ?? 'false').toLowerCase() !== 'true') {
       return { state: 'blocked', detail: 'ComfyUI is disabled' };
     }
-    const workflowPath = process.env.COMFYUI_WORKFLOW_PATH;
+    const basePath=process.env.COMFYUI_WORKFLOW_PATH;
+    const workflowPath=episodeReference&&basePath?(process.env.COMFYUI_EPISODE_REFERENCE_WORKFLOW_PATH?.trim()||path.join(path.dirname(basePath),'episode-reference-img2img.json')):basePath;
     if (!workflowPath) return { state: 'blocked', detail: 'COMFYUI_WORKFLOW_PATH is not configured' };
 
     let prepared: ReturnType<ComfyUiImageProvider['prepareWorkflow']>;
     try {
       const raw = await fs.readFile(workflowPath, 'utf8');
-      prepared = this.prepareWorkflow(JSON.parse(raw), { prompt: 'Configuration check',referenceFilename:'reference.png' });
+      prepared = this.prepareWorkflow(JSON.parse(raw), { prompt: 'Configuration check',referenceFilename:'reference.png',requireReference:episodeReference });
+      if(episodeReference&&!prepared.settings.referenceConditioning)throw new Error('Episode reference graph does not connect the image to the sampler');
     } catch (error) {
       return {
         state: 'blocked',
@@ -122,6 +125,11 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     if (!samplerChoices.includes(settings.sampler)) {
       return { ...settings, state: 'blocked', detail: `Configured sampler is not available: ${settings.sampler}` };
     }
+    for(const value of Object.values(prepared.workflow)){
+      const node=value as {class_type:string;inputs:Record<string,unknown>};
+      const name=node.class_type==='CLIPVisionLoader'?'clip_name':node.class_type==='IPAdapterModelLoader'?'ipadapter_file':undefined;
+      if(name&&!this.nodeChoices(nodes[node.class_type],name)?.includes(String(node.inputs[name])))return {...settings,state:'blocked',detail:'Missing or unavailable model: '+String(node.inputs[name])};
+    }
     return {
       ...settings, state: 'checks_passed',
       detail: 'Required workflow nodes and placeholders, checkpoint and sampler were checked; execution and image quality were not tested',
@@ -135,8 +143,10 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     const required = (input as { required?: unknown }).required;
     if (!required || typeof required !== 'object' || Array.isArray(required)) return null;
     const spec = (required as Record<string, unknown>)[name];
-    if (!Array.isArray(spec) || !Array.isArray(spec[0])) return null;
-    const choices: unknown[] = spec[0];
+    if (!Array.isArray(spec)) return null;
+    const options=spec[0]==='COMBO'&&spec[1]&&typeof spec[1]==='object'?(spec[1] as {options?:unknown}).options:undefined;
+    const choices:unknown[]=Array.isArray(spec[0])?spec[0]:Array.isArray(options)?options:[];
+    if(!Array.isArray(spec[0])&&!Array.isArray(options))return null;
     if (!choices.every((item): item is string => typeof item === 'string')) return null;
     return choices;
   }
@@ -220,7 +230,10 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
       throw new ServiceUnavailableException(health.detail ?? 'ComfyUI unavailable');
     }
 
-    const workflowPath = process.env.COMFYUI_WORKFLOW_PATH;
+    const baseWorkflowPath = process.env.COMFYUI_WORKFLOW_PATH;
+    const workflowPath = request.requireReference && baseWorkflowPath
+      ? (process.env.COMFYUI_EPISODE_REFERENCE_WORKFLOW_PATH?.trim() || path.join(path.dirname(baseWorkflowPath),'episode-reference-img2img.json'))
+      : baseWorkflowPath;
     if (!workflowPath) {
       throw new ServiceUnavailableException(
         'COMFYUI_WORKFLOW_PATH is required to submit a scene image workflow',
@@ -233,6 +246,7 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
       const raw = await fs.readFile(workflowPath, 'utf8');
       const preview=this.prepareWorkflow(JSON.parse(raw),{...request,referenceFilename:'reference.png'});
       let referenceFilename:string|undefined;
+      if(request.requireReference&&!preview.settings.referenceConditioning)throw new Error('Episode image workflow must consume the approved reference image');
       if(preview.settings.referenceConditioning){
         const referencePath=request.characterReferencePaths?.[0];
         if(!referencePath)throw new Error('Reference-conditioned workflow requires an approved character reference image');
@@ -425,13 +439,13 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
   } {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Workflow must be a JSON object');
     const workflow = raw as Record<string, unknown>;
-    const nodes = Object.values(workflow).map((value) => {
+    const nodes = Object.entries(workflow).map(([id,value]) => {
       if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid workflow node');
       const node = value as { class_type?: unknown; inputs?: unknown };
       if (typeof node.class_type !== 'string' || !node.inputs || typeof node.inputs !== 'object' || Array.isArray(node.inputs)) {
         throw new Error('Invalid workflow node inputs');
       }
-      return { type: node.class_type, inputs: node.inputs as Record<string, unknown> };
+      return { id, type: node.class_type, inputs: node.inputs as Record<string, unknown> };
     });
     const one = (type: string) => {
       const matches = nodes.filter((node) => node.type === type);
@@ -445,7 +459,28 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
       references[0].inputs.image=request.referenceFilename;
     }
     const sampler = one('KSampler');
-    const latent = one('EmptyLatentImage');
+    if(references.length){
+      // A LoadImage placeholder alone is not proof of conditioning. Trace actual sampler inputs.
+      const byId=new Map(nodes.map(n=>[n.id,n]));
+      const visited=new Set<string>();
+      const depends=(input:unknown):boolean=>{
+        if(!Array.isArray(input)||input.length!==2||typeof input[0]!=='string'||typeof input[1]!=='number')return false;
+        const id=input[0];
+        if(id===references[0].id)return true;
+        if(visited.has(id))return false;
+        visited.add(id);
+        const node=byId.get(id);
+        return !!node&&Object.values(node.inputs).some(depends);
+      };
+      if(![sampler.model,sampler.latent_image,sampler.positive].some(depends))throw new Error('Reference image is disconnected from the sampler');
+    }
+    const latentNodes = nodes.filter(node=>node.type==='EmptyLatentImage');
+    const scales = nodes.filter(node=>node.type==='ImageScale');
+    // img2img uses LoadImage -> ImageScale -> VAEEncode -> KSampler. IPAdapter uses EmptyLatentImage.
+    const encoded = nodes.some(node=>node.type==='VAEEncode');
+    if (encoded && (references.length!==1 || scales.length!==1 || latentNodes.length!==0)) throw new Error('Invalid img2img reference workflow');
+    const latent = encoded ? scales[0].inputs : one('EmptyLatentImage');
+    if(encoded && (typeof sampler.denoise!=='number' || sampler.denoise<=0 || sampler.denoise>.65))throw new Error('Reference img2img denoise must be >0 and <=0.65');
     const checkpoint = one('CheckpointLoaderSimple');
     const positive = nodes.filter((node) => node.type === 'CLIPTextEncode' && node.inputs.text === '{{prompt}}');
     const negative = nodes.filter((node) => node.type === 'CLIPTextEncode' && node.inputs.text === '{{negative_prompt}}');
@@ -471,7 +506,7 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     checkpoint.ckpt_name = checkpointName;
     return {
       workflow,
-      settings: { width, height, seed, steps, sampler: samplerName, checkpoint: checkpointName, referenceConditioning:references.length===1 },
+      settings: { width, height, seed, steps, sampler: samplerName, checkpoint: checkpointName, referenceConditioning:references.length===1, referenceMethod:encoded?'img2img':references.length?'adapter':'none' },
       nodeTypes: [...new Set(nodes.map((node) => node.type))],
     };
   }

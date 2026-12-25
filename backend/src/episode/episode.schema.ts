@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { VoiceModelSchema, assignSpeech } from './speech';
 
 const text = (max = 2000) => z.string().trim().min(1).max(max);
 const list = (max = 30) => z.array(text()).max(max);
@@ -21,7 +22,7 @@ export const StorySchema = z.object({
 }).strict();
 export const CharacterSchema = z.object({
   id, name: text(150), role: text(), age: text(150), appearance: text(), clothing: text(),
-  hairstyle: text(300), skinTone: text(200), personality: text(), voice: text(),
+  hairstyle: text(300), skinTone: text(200), personality: text(), voice: text(), voiceModel:VoiceModelSchema.optional(),
   expressions: list(10), poses: list(10),
 }).strict();
 export const CharactersSchema = z.array(CharacterSchema).max(20);
@@ -107,10 +108,11 @@ export function validateStage(stage: Stage, content: Content, brief: Brief, comp
         if(shot.soundCues.some(x=>x.offsetSeconds>=shot.durationSeconds))throw new Error('Sound cue falls outside its shot');
       }
       // Do not silently drop, duplicate or rewrite approved spoken text. Whitespace is insignificant.
-      const normalize=(s:string)=>s.normalize('NFC').replace(/\s+/gu,'').trim();
+      const normalize=(s:string)=>s.normalize('NFC').replace(/\s+/gu,' ').trim();
       const expected=[screenplay.narration,...screenplay.dialogues.map(x=>x.text)].join(' ');
       if(normalize(group.shots.map(x=>x.narration).join(' '))!==normalize(expected))
         throw new Error('Shots must preserve the approved narration and dialogue in order for '+p.id);
+      assignSpeech([{speaker:'narrator',text:screenplay.narration},...screenplay.dialogues.map(d=>({speaker:d.characterId,text:d.text}))],group.shots.map(s=>s.narration));
     }
   }
 }

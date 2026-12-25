@@ -1,6 +1,7 @@
 import {
   IsArray,
   IsInt,
+  IsIn,
   IsOptional,
   IsString,
   MaxLength,
@@ -13,6 +14,10 @@ export class UpdateSceneDto {
   @Min(1)
   @ValidateIf((_object, value) => value !== undefined)
   expectedScriptVersion?: number;
+
+  @IsOptional()
+  @IsIn(['still-motion'])
+  shotEngine?: 'still-motion';
 
   @IsString()
   @IsOptional()

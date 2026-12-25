@@ -1,5 +1,5 @@
 import { Component, computed, effect, inject, signal } from '@angular/core';
-import { HttpClient, HttpErrorResponse } from '@angular/common/http';
+import { HttpClient, HttpErrorResponse, HttpHeaders } from '@angular/common/http';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, RouterLink } from '@angular/router';
 import { toSignal } from '@angular/core/rxjs-interop';
@@ -90,7 +90,7 @@ interface Project {projectId:string;title:string;language:string;aspectRatio:str
         <details class="advanced"><summary>Import structured story or stage data (advanced)</summary><p>Paste a JSON stage from a previous project or another writing tool. Review before approving.</p><textarea rows="5" [(ngModel)]="importText" placeholder="Paste valid JSON"></textarea><button class="secondary" (click)="importDraft()" [disabled]="busy()||!importText.trim()||ep.approvedStages.includes(stage())&&!editingApproved()">Load into editor</button></details>
         }
         @if((stage()==='characters'||stage()==='environments')&&ep.content[stage()]){
-          <h3>Visual reference images</h3><p>Generate or upload one clean reference for every character or location, then approve it. These references guide the shot prompts; conditioning depends on the configured image workflow.</p>
+          <h3>Visual reference images</h3><p>Generate or upload one clean reference for every character or location, then approve it. The reference is used directly for single-character or empty-location shots. For group shots, import an approved picture in Media. Choose a local Hindi voice for each character.</p>
           <div class="references">@for(item of ep.content[stage()];track item.id){
             <article><h4>{{item.name}} <small>{{item.id}}</small></h4>
               @if(ep.references[refKey(item.id)];as ref){<img [src]="fileUrl(refKey(item.id),ep.revision)" crossorigin="use-credentials" alt="Reference for {{item.name}}"><span [class.good]="ref.approved">{{ref.approved?'Approved reference':'Needs review'}}</span>}
@@ -143,7 +143,7 @@ export class EpisodePageComponent{
   private err(e:unknown){const x=e as HttpErrorResponse;return Array.isArray(x.error?.message)?x.error.message.join('; '):x.error?.message||x.message||'Request failed. Please retry.'}
   private async action<T>(label:string,fn:()=>Promise<T>,onDone:(result:T)=>void){if(this.busy())return;const token=this.generation;this.busy.set(true);this.error.set('');this.message.set(label);
     try{const response=await fn();if(token===this.generation){onDone(response);this.message.set('Saved.')}}catch(e){if(token===this.generation){this.error.set(this.err(e));this.message.set('')}}finally{if(token===this.generation)this.busy.set(false)}}
-  private post<T=Plan>(suffix:string,body:unknown){return firstValueFrom(this.http.post<T>(this.url()+suffix,body,{withCredentials:true}))}
+  private post<T=Plan>(suffix:string,body:unknown){return firstValueFrom(this.http.post<T>(this.url()+suffix,body,{withCredentials:true,headers:new HttpHeaders({'X-CSRF-Token':this.context.csrfToken()})}))}
   private apply(p:Plan){this.plan.set(p);this.select(this.stage(),true)}
   start(){const p=this.project();if(!p)return;void this.action('Starting episode…',()=>this.post('',{...this.brief,language:p.language,aspectRatio:p.aspectRatio}),plan=>this.apply(plan))}
   blank(){this.draft.set(this.stage()==='story'?{title:this.project()?.title||'',logline:'',treatment:'',ending:'',rules:[],clues:[],scenes:[]}:[]);this.dirty.set(true)}
