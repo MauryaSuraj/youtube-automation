@@ -514,46 +514,53 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
         if (promptHistory?.status?.status_str === 'error') {
           const message = `ComfyUI execution failed: ${JSON.stringify(promptHistory.status.messages ?? [])}`;
           if (!(await this.isPromptQueued(promptId))) throw new GpuExecutionFinishedError(message);
-          throw new ServiceUnavailableException(`${message}; prompt is still queued`);
+          // ComfyUI can publish error history just before removing the running prompt.
+          // Keep monitoring it rather than abandoning a still-active reservation.
+          await new Promise((resolve) => setTimeout(resolve, 3000));
+          continue;
         }
         const image = Object.values(promptHistory?.outputs ?? {})
           .flatMap((output) => (video ? ['videos','gifs','images'] : ['images']).flatMap(key=>Array.isArray(output[key])?output[key]:[]))
           .find((item) => item && typeof item.filename === 'string' && item.filename && (!video || /\.(mp4|webm)$/i.test(item.filename)));
-        if (image && promptHistory?.status?.status_str === 'success' &&
+        if (promptHistory?.status?.status_str === 'success' &&
             promptHistory.status.completed === true && !(await this.isPromptQueued(promptId))) {
-          const params = new URLSearchParams({
-            filename: image.filename,
-            subfolder: image.subfolder ?? '',
-            type: image.type ?? 'output',
-          });
-          const download = await fetch(`${this.baseUrl}/view?${params.toString()}`, {
-            signal: AbortSignal.timeout(30_000),
-          });
-          if (!download.ok) {
-            throw new ServiceUnavailableException(
-              `ComfyUI output download failed (${download.status})`,
-            );
+          // The execution is already terminal and the tracked prompt is no longer in the queue.
+          // Missing or failed output downloads cannot make that execution active again.
+          if (!image) {
+            throw new GpuExecutionFinishedError(video
+              ? 'Local video workflow completed without an MP4 or WebM output'
+              : 'Local image workflow completed without an image output');
           }
-          if (!video) return { bytes: Buffer.from(await download.arrayBuffer()) };
-          const reader = download.body?.getReader();
-          if (!reader) throw new GpuExecutionFinishedError('Video output has no body');
-          const chunks: Buffer[] = [];
-          let size = 0;
-          while (true) {
-            const chunk = await reader.read();
-            if (chunk.done) break;
-            size += chunk.value.byteLength;
-            if (size > MAX_SCENE_VIDEO_BYTES) {
-              await reader.cancel();
-              throw new GpuExecutionFinishedError('Generated clip exceeds 50 MB');
+          try {
+            const params = new URLSearchParams({
+              filename: image.filename,
+              subfolder: image.subfolder ?? '',
+              type: image.type ?? 'output',
+            });
+            const download = await fetch(`${this.baseUrl}/view?${params.toString()}`, {
+              signal: AbortSignal.timeout(30_000),
+            });
+            if (!download.ok) throw new Error(`HTTP ${download.status}`);
+            if (!video) return { bytes: Buffer.from(await download.arrayBuffer()) };
+            const reader = download.body?.getReader();
+            if (!reader) throw new Error('Video output has no body');
+            const chunks: Buffer[] = [];
+            let size = 0;
+            while (true) {
+              const chunk = await reader.read();
+              if (chunk.done) break;
+              size += chunk.value.byteLength;
+              if (size > MAX_SCENE_VIDEO_BYTES) {
+                await reader.cancel();
+                throw new Error('Generated clip exceeds 50 MB');
+              }
+              chunks.push(Buffer.from(chunk.value));
             }
-            chunks.push(Buffer.from(chunk.value));
+            return { bytes: Buffer.concat(chunks), filename: image.filename };
+          } catch (error) {
+            const reason = error instanceof Error ? error.message : String(error);
+            throw new GpuExecutionFinishedError(`ComfyUI output download failed after prompt ${promptId} completed: ${reason}`);
           }
-          return { bytes: Buffer.concat(chunks), filename: image.filename };
-        }
-        if (video && promptHistory?.status?.status_str === 'success' && promptHistory.status.completed &&
-            !image && !(await this.isPromptQueued(promptId))) {
-          throw new GpuExecutionFinishedError('Local video workflow completed without an MP4 or WebM output');
         }
       }
       await new Promise((resolve) => setTimeout(resolve, 3000));
