@@ -158,8 +158,8 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     const guide=(script.content as {characterGuide?:string})?.characterGuide;
     const identity=typeof guide==='string'?' Character guide: '+guide:'';
     const initialImagePrompt = (scene.imagePrompt || scene.visualDescription)+identity;
-    const characters=scene.characterIds.length?await this.prisma.character.findMany({where:{ownerId,channelId,id:{in:scene.characterIds}},include:{versions:{where:{approved:true},orderBy:{version:'desc'},take:1,include:{assets:true}}}}):[];
-    const characterReferencePaths=characters.flatMap(c=>c.versions[0]?.assets??[]).filter(a=>a.relativePath).map(a=>a.relativePath);
+    const characters=scene.characterIds.length?await this.prisma.character.findMany({where:{ownerId,channelId,id:{in:scene.characterIds}},include:{versions:{where:{approved:true,...(cinematic?{id:{in:cinematic.characterVersionIds}}:{})},orderBy:{version:'desc'},take:1,include:{assets:true}}}}):[];
+    const characterReferencePaths=characters.flatMap(c=>c.versions[0]?.assets??[]).filter(a=>a.kind==='reference'&&a.relativePath).map(a=>a.relativePath);
 
     let referenceImage: { referenceImageAssetId: string; referenceImageSha256: string } | undefined;
     if (videoPreset === 'fast' || videoPreset === 'quality' || cinematic) {
@@ -283,8 +283,8 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
       throw new BadRequestException('Image generation supports 16:9 landscape and 9:16 portrait channel formats');
     }
     const cinematic=episodeShot(script.content,scene.id);
-    if(cinematic && scene.characterIds.length>1) throw new BadRequestException('For consistent faces, use separate one-character shots or import an approved group-shot image in Media.');
-    if(cinematic){
+    if(scene.characterIds.length>1) throw new BadRequestException('For consistent faces, use separate one-character shots or import an approved group-shot image in Media.');
+    if(cinematic||scene.characterIds.length){
       const setup=await this.imageProvider.configurationCheck(await this.imageProvider.healthCheck(),true);
       if(setup.state!=='checks_passed')throw new BadRequestException('Episode reference-image setup: '+setup.detail);
     }
@@ -307,13 +307,13 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     });
     const characterReferencePaths = characters
       .flatMap((character) => character.versions[0]?.assets ?? [])
-      .filter((asset) => asset.relativePath)
+      .filter((asset) => asset.kind==='reference'&&asset.relativePath)
       .map((asset) => asset.relativePath);
 
     const referenceHashes:Record<string,string>={};
-    if(cinematic && scene.characterIds.length) {
+    if(scene.characterIds.length) {
       const refs=characters.flatMap(c=>c.versions[0]?.assets??[]).filter(a=>a.kind==='reference');
-      if(refs.length!==1)throw new ConflictException('Pinned character reference is unavailable. Review the approved episode.');
+      if(refs.length!==1)throw new ConflictException('Approved character reference is unavailable. Complete the character sheet in Character Studio or review the approved episode.');
       const ref=refs[0],metadata=ref.metadata as {sha256?:string};
       const filename=await resolveStorageFile(process.env.MEDIA_STORAGE_PATH??path.resolve(process.cwd(),'../storage'),ref.relativePath);
       const sha=createHash('sha256').update(await fs.readFile(filename)).digest('hex');
@@ -362,7 +362,7 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
         width: channel.preferredAspectRatio === '9:16' ? 432 : 768,
         height: channel.preferredAspectRatio === '9:16' ? 768 : 432,
         characterReferencePaths,
-        ...(cinematic?{requireReference:true,referenceHashes}:{}),
+        ...((cinematic||scene.characterIds.length)?{requireReference:true,referenceHashes}:{}),
         seed,
         scriptVersion: script.version,
         sceneRevision: sceneRevision(scene),

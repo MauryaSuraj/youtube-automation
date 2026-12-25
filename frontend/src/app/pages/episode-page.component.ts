@@ -16,7 +16,7 @@ const stages=[
   {id:'shots',label:'Storyboard',desc:'Break each scene into camera shots, with timing, movement, references and audio cues.',action:'Plan shots'}
 ] as const;
 type Stage=typeof stages[number]['id'];
-interface Reference {approved:boolean;sha256:string}
+interface Reference {approved:boolean;sha256:string;libraryVersionId?:string}
 interface Plan {projectId:string; revision:number;brief:{premise:string;genre:string;durationSeconds:number;style:string;language:string;aspectRatio:string};content:Record<string,any>;approvedStages:string[];references:Record<string,Reference>;handoffScriptId:string|null}
 interface Project {projectId:string;title:string;language:string;aspectRatio:string;targetDuration:number;scriptId:string|null;productionMode:string;plan:Plan|null}
 @Component({standalone:true,imports:[FormsModule,RouterLink,EpisodeFieldEditorComponent],template:`
@@ -90,9 +90,12 @@ interface Project {projectId:string;title:string;language:string;aspectRatio:str
         <details class="advanced"><summary>Import structured story or stage data (advanced)</summary><p>Paste a JSON stage from a previous project or another writing tool. Review before approving.</p><textarea rows="5" [(ngModel)]="importText" placeholder="Paste valid JSON"></textarea><button class="secondary" (click)="importDraft()" [disabled]="busy()||!importText.trim()||ep.approvedStages.includes(stage())&&!editingApproved()">Load into editor</button></details>
         }
         @if((stage()==='characters'||stage()==='environments')&&ep.content[stage()]){
-          <h3>Visual reference images</h3><p>Generate or upload one clean reference for every character or location, then approve it. The reference is used directly for single-character or empty-location shots. For group shots, import an approved picture in Media. Choose a local Hindi voice for each character.</p>
+          <h3>Visual reference images</h3><p>For recurring characters, create and approve a complete sheet in <a routerLink="/characters">Character Studio</a>, then link it below. Alternatively, generate or upload one reference for each character or location and approve it. The reference is used directly for single-character or empty-location shots. For group shots, import an approved picture in Media. Choose a local Hindi voice for each character.</p>
+          @if(stage()==='characters'&&!ep.handoffScriptId){<div class="actions"><button class="secondary" [disabled]="busy()||dirty()" (click)="loadLibrary()">Refresh approved character sheets</button></div>}
           <div class="references">@for(item of ep.content[stage()];track item.id){
             <article><h4>{{item.name}} <small>{{item.id}}</small></h4>
+              @if(stage()==='characters'&&ep.references[refKey(item.id)]?.libraryVersionId){<span class="good">Linked approved character sheet</span>}
+              @if(stage()==='characters'&&!ep.handoffScriptId&&library().length){<label>Reuse approved sheet<select [ngModel]="libraryChoice[item.id]||''" (ngModelChange)="libraryChoice[item.id]=$event" [disabled]="busy()||dirty()"><option value="">Choose a character revision</option>@for(option of library();track option.id){<option [value]="option.id">{{option.label}}</option>}</select></label><button class="secondary" [disabled]="busy()||dirty()||!libraryChoice[item.id]" (click)="useLibrary(item.id)">Link character sheet</button>}
               @if(ep.references[refKey(item.id)];as ref){<img [src]="fileUrl(refKey(item.id),ep.revision)" crossorigin="use-credentials" alt="Reference for {{item.name}}"><span [class.good]="ref.approved">{{ref.approved?'Approved reference':'Needs review'}}</span>}
               @else{<div class="placeholder">No reference yet</div>}
               @if(!ep.handoffScriptId){
@@ -124,9 +127,9 @@ export class EpisodePageComponent{
   readonly draft=signal<any>(null);readonly dirty=signal(false);readonly editingApproved=signal(false);
   readonly error=signal('');readonly message=signal('');readonly busy=signal(false);readonly steps=stages;
   readonly selectedStep=computed(()=>stages.find(s=>s.id===this.stage())!);
-  direction='';sceneId='';importText='';private generation=0;
+  direction='';sceneId='';importText='';private generation=0;readonly library=signal<{id:string;label:string}[]>([]);libraryChoice:Record<string,string>={};
   brief={premise:'',genre:'Psychological horror',durationSeconds:60,style:'Cinematic Indian atmosphere, realistic illustrated characters, natural lighting, no text'};
-  constructor(){effect(()=>{const channel=this.context.selectedChannelId(),id=this.projectId();const token=++this.generation;this.project.set(null);this.plan.set(null);this.error.set('');this.message.set('');this.busy.set(false);if(channel&&id)void this.load(token)})}
+  constructor(){effect(()=>{const channel=this.context.selectedChannelId(),id=this.projectId();const token=++this.generation;this.project.set(null);this.plan.set(null);this.library.set([]);this.libraryChoice={};this.error.set('');this.message.set('');this.busy.set(false);if(channel&&id)void this.load(token)})}
   private url(){return 'http://localhost:3000/api/v1/channels/'+this.context.selectedChannelId()+'/video-projects/'+this.projectId()+'/episode'}
   private async load(token=this.generation){
     try{const p=await firstValueFrom(this.http.get<Project>(this.url(),{withCredentials:true}));if(token!==this.generation)return;
@@ -138,7 +141,7 @@ export class EpisodePageComponent{
   accessible(s:Stage){return stages.slice(0,stages.findIndex(x=>x.id===s)).every(x=>this.plan()?.approvedStages.includes(x.id))}
   select(s:Stage,force=false){if(!force&&this.dirty()&&!window.confirm('Discard unsaved edits?'))return;
     this.stage.set(s);this.draft.set(this.plan()?.content[s]===undefined?null:structuredClone(this.plan()!.content[s]));this.dirty.set(false);this.editingApproved.set(false);this.importText='';
-    this.sceneId=this.plan()?.content['story']?.scenes?.[0]?.id??'';
+    this.sceneId=this.plan()?.content['story']?.scenes?.[0]?.id??'';if(s==='characters')void this.loadLibrary();
   }
   private err(e:unknown){const x=e as HttpErrorResponse;return Array.isArray(x.error?.message)?x.error.message.join('; '):x.error?.message||x.message||'Request failed. Please retry.'}
   private async action<T>(label:string,fn:()=>Promise<T>,onDone:(result:T)=>void){if(this.busy())return;const token=this.generation;this.busy.set(true);this.error.set('');this.message.set(label);
@@ -153,6 +156,8 @@ export class EpisodePageComponent{
   approve(){const p=this.plan();if(!p)return;void this.action('Approving this step…',()=>this.post('/stages/'+this.stage()+'/approve',{revision:p.revision}),v=>{this.plan.set(v);this.select(stages.find(s=>!v.approvedStages.includes(s.id))?.id??this.stage(),true)})}
   generate(all:boolean){const p=this.plan();if(!p)return;const stage=this.stage(),token=this.generation;const sceneIds=(stage==='screenplay'||stage==='shots')?(all?(p.content['story']?.scenes||[]).filter((s:any)=>!(p.content[stage]||[]).some((v:any)=>v.sceneId===s.id)).map((s:any)=>s.id):[this.sceneId]):[undefined];
     void this.action('Generating a draft with the configured local AI model…',async()=>{let current=p;for(const id of sceneIds){if(token!==this.generation)return current;this.message.set(id?'Generating '+id+'… Completed work is saved.':'Generating draft…');current=await this.post('/stages/'+stage+'/generate',{revision:current.revision,sceneId:id,instructions:this.direction});if(token===this.generation)this.apply(current)}return current},v=>this.apply(v))}
+  async loadLibrary(){const token=this.generation,ch=this.context.selectedChannelId();if(!ch)return;try{const data=await firstValueFrom(this.http.get<any[]>('http://localhost:3000/api/v1/channels/'+ch+'/characters',{withCredentials:true}));if(token!==this.generation)return;this.library.set(data.flatMap(c=>c.versions.filter((v:any)=>v.approved&&v.assets.some((a:any)=>a.kind==='sheet')).map((v:any)=>({id:v.id,label:c.name+' · v'+v.version}))));}catch(e){if(token===this.generation)this.error.set(this.err(e))}}
+  useLibrary(id:string){const p=this.plan(),versionId=this.libraryChoice[id];if(!p||!versionId||this.dirty())return;const resetLater=p.approvedStages.includes('characters');if(resetLater&&!window.confirm('Linking a character changes the cast and removes later drafts and approvals. Continue?'))return;void this.action('Linking the approved sheet…',()=>this.post('/characters/use-library',{revision:p.revision,characterId:id,versionId,resetLater}),v=>this.apply(v))}
   refKey(id:string){return (this.stage()==='characters'?'character:':'environment:')+id}
   fileUrl(key:string,revision:number){return this.url()+'/references/'+encodeURIComponent(key)+'/file?v='+revision}
   generateReference(key:string){const p=this.plan();if(p)void this.action('Generating reference image. This may take several minutes…',()=>this.post('/references/'+encodeURIComponent(key)+'/generate',{revision:p.revision}),v=>this.apply(v))}

@@ -1,3 +1,4 @@
+import { characterFields, parseCharacterProfile, requireCompleteSheet, assetMeta } from '../creative/character-sheet';
 import { assignSpeech, VoiceModel } from './speech';
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { EpisodePlan, Prisma } from '@prisma/client';
@@ -12,7 +13,7 @@ import { ModelRegistryService } from '../ai/model-registry.service';
 import { OllamaTextProvider } from '../ai/ollama-text-provider';
 import { ComfyUiImageProvider } from '../media/comfyui-image-provider';
 import { resolveStorageFile } from '../common/storage-path';
-import { BriefSchema, ContentSchema, ReferenceSchema, StageSchemas, StageSchema, Stage, STAGES, Brief, Content, References, validateStage, pruneAfter, ScreenplaySceneSchema, ShotGroupSchema, partitionSpokenText } from './episode.schema';
+import { BriefSchema, CharacterSchema, ContentSchema, ReferenceSchema, StageSchemas, StageSchema, Stage, STAGES, Brief, Content, References, validateStage, pruneAfter, ScreenplaySceneSchema, ShotGroupSchema, partitionSpokenText } from './episode.schema';
 
 const json = (value: unknown) => value as Prisma.InputJsonValue;
 const revisionSchema = z.number().int().nonnegative();
@@ -102,7 +103,12 @@ export class EpisodeService {
     const references=parse(ReferenceSchema,plan.references);
     // Reference images represent a reviewed version of their descriptions.
     if(stage==='story'||stage==='characters'||stage==='environments'){
-      if(stage==='story'||stage==='characters')for(const key of Object.keys(references))delete references[key];
+      if(stage==='story')for(const key of Object.keys(references))delete references[key];
+      else if(stage==='characters')for(const key of Object.keys(references)){
+        const id=key.startsWith('character:')?key.slice(10):'';
+        const before=content.characters?.find(c=>c.id===id),after=changed.characters?.find(c=>c.id===id);
+        if(!before||!after||JSON.stringify(before)!==JSON.stringify(after))delete references[key];
+      }
       else for(const key of Object.keys(references))if(key.startsWith('environment:'))delete references[key];
     }
     return this.persist(plan,stage,{...pruned,references});
@@ -188,6 +194,27 @@ export class EpisodeService {
       }
     }
     throw new BadRequestException('AI draft did not pass validation. Nothing was overwritten. Edit manually or retry with a stronger local model. '+lastError);
+  }
+  /** Link the immutable, fully-reviewed channel character to an existing episode cast slot. */
+  async useLibraryCharacter(ownerId:string,channelId:string,projectId:string,body:unknown){
+    const input=parse(z.object({revision:revisionSchema,characterId:z.string(),versionId:z.string().uuid(),resetLater:z.boolean().optional()}).strict(),body);
+    const {plan}=await this.plan(ownerId,channelId,projectId);
+    this.writable(plan,input.revision,'characters');
+    if(plan.approvedStages.includes('characters')&&!input.resetLater)throw new ConflictException('Confirm that replacing this character resets later creative steps');
+    const content=parse(ContentSchema,plan.content), current=content.characters?.find(c=>c.id===input.characterId);
+    if(!current)throw new NotFoundException('Save the episode cast first');
+    const version=await this.prisma.characterVersion.findFirst({where:{id:input.versionId,approved:true,character:{ownerId,channelId,status:'ACTIVE'}},include:{character:true,assets:true}});
+    if(!version)throw new NotFoundException('Approved character revision not found in this channel');
+    const {master}=await requireCompleteSheet(storageRoot(),version.profile,version.assets);
+    const p=parseCharacterProfile(version.profile), fields=characterFields(p);
+    const entry=parse(CharacterSchema,{id:current.id,name:version.character.name,role:current.role,age:p.age.slice(0,150),appearance:fields.appearance.slice(0,2000),clothing:fields.clothing.slice(0,2000),hairstyle:p.hair.slice(0,300),skinTone:p.skinTone.slice(0,200),personality:p.personality,voice:p.voiceDirection,voiceModel:p.voiceModel,expressions:p.expressions.slice(0,10),poses:p.poses.slice(0,10)});
+    const refs=parse(ReferenceSchema,plan.references), key='character:'+current.id;
+    if(Object.entries(refs).some(([k,r])=>k!==key&&r.libraryVersionId===version.id))throw new BadRequestException('This character revision is already linked to another cast member');
+    for(const k of Object.keys(refs))if(k.startsWith('environment:'))delete refs[k];
+    refs[key]={path:master.relativePath,mimeType:master.mimeType==='image/jpeg'?'image/jpeg':'image/png',sha256:assetMeta(master).sha256!,approved:true,libraryVersionId:version.id};
+    const next={...content,characters:content.characters!.map(c=>c.id===current.id?entry:c)};
+    this.checked('characters',next,parse(BriefSchema,plan.brief));
+    return this.persist(plan,'link-character:'+current.id,{...pruneAfter('characters',next,plan.approvedStages),references:refs});
   }
   private referenceEntity(content:Content,key:string){
     const [kind,id]=key.split(':');
@@ -276,6 +303,14 @@ export class EpisodeService {
       if(!lock.count)throw new ConflictException('Project already has a script or changed');
       const mapping=new Map<string,{id:string;versionId:string}>();
       for(const c of content.characters!){
+        const linked=refs['character:'+c.id];
+        if(linked?.libraryVersionId){
+          const version=await tx.characterVersion.findFirst({where:{id:linked.libraryVersionId,approved:true,character:{ownerId,channelId,status:'ACTIVE'}},include:{assets:true}});
+          if(!version||!linked.approved)throw new ConflictException('Linked character sheet is no longer approved: '+c.name);
+          const {master}=await requireCompleteSheet(storageRoot(),version.profile,version.assets);
+          if(master.relativePath!==linked.path||assetMeta(master).sha256!==linked.sha256)throw new ConflictException('Linked character reference changed: '+c.name);
+          mapping.set(c.id,{id:version.characterId,versionId:version.id});continue;
+        }
         const character=await tx.character.create({data:{ownerId,channelId,name:`${c.name} [${projectId.slice(0,8)}:${c.id}]`,description:c.role,status:'ACTIVE'}});
         const version=await tx.characterVersion.create({data:{characterId:character.id,version:1,approved:true,ageDescription:c.age,appearance:c.appearance,
           clothing:c.clothing,hairstyle:c.hairstyle,skinTone:c.skinTone,personality:c.personality,

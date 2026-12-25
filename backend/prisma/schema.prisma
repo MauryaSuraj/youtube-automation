@@ -582,6 +582,8 @@ model CharacterVersion {
   hairstyle      String
   skinTone       String   @map("skin_tone")
   personality    String
+  profile        Json     @default("{}")
+  sheetRevision  Int      @default(0) @map("sheet_revision")
   voiceProfile   Json     @default("{}") @map("voice_profile")
   expressions    Json     @default("[]")
   poses          Json     @default("[]")

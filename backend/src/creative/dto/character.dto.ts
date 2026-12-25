@@ -6,6 +6,9 @@ import {
   MaxLength,
   MinLength,
   IsEnum,
+  IsObject,
+  IsInt,
+  Min,
 } from 'class-validator';
 import { CharacterStatus } from '@prisma/client';
 
@@ -55,6 +58,15 @@ export class CreateCharacterDto {
   @IsArray()
   @IsOptional()
   poses?: unknown[];
+
+  @IsOptional()
+  @IsObject()
+  profile?: Record<string, unknown>;
+
+  @IsInt()
+  @Min(1)
+  @IsOptional()
+  expectedVersion?: number;
 
   @IsOptional()
   voiceProfile?: Record<string, unknown>;

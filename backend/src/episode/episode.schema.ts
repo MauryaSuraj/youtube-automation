@@ -56,7 +56,7 @@ export type Content = z.infer<typeof ContentSchema>;
 export type Brief = z.infer<typeof BriefSchema>;
 export const StageSchemas = {story:StorySchema, characters:CharactersSchema, environments:EnvironmentsSchema, screenplay:ScreenplaySchema, shots:ShotsSchema};
 export const ReferenceSchema = z.record(z.string(), z.object({
-  path: text(700), mimeType: z.enum(['image/png','image/jpeg']), approved: z.boolean(), sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  path: text(700), mimeType: z.enum(['image/png','image/jpeg']), approved: z.boolean(), sha256: z.string().regex(/^[a-f0-9]{64}$/), libraryVersionId: z.string().uuid().optional(),
 }));
 export type References = z.infer<typeof ReferenceSchema>;
 export function unique(values: string[], label: string) {

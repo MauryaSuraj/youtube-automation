@@ -22,7 +22,9 @@ interface Approval { id: string; entityId: string; entityType: string; status: s
         @for (approval of approvals(); track approval.id) {
           <article>
             <div><strong>{{ approval.entityType }}</strong><small>Version {{ approval.version }} · {{ approval.status }}</small></div>
-            @if (approval.status === 'PENDING') {
+            @if (approval.entityType === 'CHARACTER') {
+              <a routerLink="/characters" [queryParams]="{ characterId: approval.entityId }">Open Character Studio to review the sheet</a>
+            } @else if (approval.status === 'PENDING') {
               <div><button (click)="review(approval.id, 'APPROVED')">Approve</button><button (click)="review(approval.id, 'CHANGES_REQUESTED')">Changes requested</button></div>
             }
           </article>
