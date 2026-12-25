@@ -256,14 +256,62 @@ describe('Phase 6 media providers', () => {
     }
   });
 
-  it('retains an uncertain ComfyUI failure when the prompt remains queued', async () => {
-    const provider = new ComfyUiImageProvider({} as never);
+  it('waits for a failed ComfyUI prompt to leave the queue before releasing the GPU', async () => {
+    jest.useFakeTimers();
+    try {
+      const client = { set: jest.fn().mockResolvedValue('OK'), eval: jest.fn().mockResolvedValue(1) };
+      const scheduler = new GpuSchedulerService({ client } as never, prisma as never);
+      const provider = new ComfyUiImageProvider(scheduler);
+      const fetch = jest.spyOn(global, 'fetch');
+      const failed = () => new Response(JSON.stringify({ prompt: { status: { status_str: 'error', messages: [] } } }));
+      fetch.mockResolvedValueOnce(failed());
+      fetch.mockResolvedValueOnce(new Response(JSON.stringify({ queue_running: [[1, 'prompt']], queue_pending: [] })));
+      fetch.mockResolvedValueOnce(failed());
+      fetch.mockResolvedValueOnce(new Response(JSON.stringify({ queue_running: [], queue_pending: [] })));
+      const result = scheduler.runExclusive(() => provider['waitForOutput']('prompt'));
+      const assertion = expect(result).rejects.toBeInstanceOf(GpuExecutionFinishedError);
+      await jest.advanceTimersByTimeAsync(2999);
+      expect(client.eval).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(1);
+      await assertion;
+      expect(client.eval).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it.each([false, true])('releases confirmed terminal inference if output is missing (video=%s)', async (video) => {
+    const client = { set: jest.fn().mockResolvedValue('OK'), eval: jest.fn().mockResolvedValue(1) };
+    const scheduler = new GpuSchedulerService({ client } as never, prisma as never);
+    const provider = new ComfyUiImageProvider(scheduler);
     const fetch = jest.spyOn(global, 'fetch');
-    fetch.mockResolvedValueOnce(new Response(JSON.stringify({
-      prompt: { status: { status_str: 'error', messages: [] } },
+    fetch.mockResolvedValueOnce(new Response(JSON.stringify({ prompt: {
+      status: { status_str: 'success', completed: true }, outputs: {},
+    } })));
+    fetch.mockResolvedValueOnce(new Response(JSON.stringify({ queue_running: [], queue_pending: [] })));
+    await expect(scheduler.runExclusive(() => provider['waitForOutput']('prompt', async () => false, video)))
+      .rejects.toBeInstanceOf(GpuExecutionFinishedError);
+    expect(client.eval).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['http', 'timeout', 'stream'])('releases confirmed terminal inference after %s output download failure', async (failure) => {
+    const client = { set: jest.fn().mockResolvedValue('OK'), eval: jest.fn().mockResolvedValue(1) };
+    const scheduler = new GpuSchedulerService({ client } as never, prisma as never);
+    const provider = new ComfyUiImageProvider(scheduler);
+    const fetch = jest.spyOn(global, 'fetch');
+    fetch.mockResolvedValueOnce(new Response(JSON.stringify({ prompt: {
+      status: { status_str: 'success', completed: true },
+      outputs: { save: { images: [{ filename: 'clip.webm' }] } },
+    } })));
+    fetch.mockResolvedValueOnce(new Response(JSON.stringify({ queue_running: [], queue_pending: [] })));
+    if (failure === 'http') fetch.mockResolvedValueOnce(new Response('missing', { status: 404 }));
+    else if (failure === 'timeout') fetch.mockRejectedValueOnce(new Error('download timed out'));
+    else fetch.mockResolvedValueOnce(new Response(new ReadableStream({
+      start(controller) { controller.error(new Error('connection closed')); },
     })));
-    fetch.mockResolvedValueOnce(new Response(JSON.stringify({ queue_running: [[1, 'prompt']], queue_pending: [] })));
-    await expect(provider['waitForOutput']('prompt')).rejects.toThrow('still queued');
+    await expect(scheduler.runExclusive(() => provider['waitForOutput']('prompt', async () => false, true)))
+      .rejects.toBeInstanceOf(GpuExecutionFinishedError);
+    expect(client.eval).toHaveBeenCalledTimes(1);
   });
 
   it('retains the lock when ComfyUI queue reconciliation fails', async () => {
