@@ -310,14 +310,20 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     } catch (error) { return { state: 'blocked', detail: error instanceof Error ? error.message : String(error) }; }
   }
 
-  async generateVideo(request: VideoWorkflowRequest & { initialImagePrompt: string;characterReferencePaths?:string[];videoPreset?:VideoPreset;referenceImagePath?:string }, cancelled: () => Promise<boolean>) {
+  async generateVideo(request: VideoWorkflowRequest & { initialImagePrompt: string;characterReferencePaths?:string[];videoPreset?:VideoPreset;referenceImagePath?:string;aspectRatio?:'16:9'|'9:16' }, cancelled: () => Promise<boolean>) {
     const preset = resolveVideoPreset(request.videoPreset);
     if (!preset) throw new ServiceUnavailableException('Local video workflow is not configured; import a clip instead');
     if (request.durationSeconds > preset.maxDurationSeconds) throw new Error('Selected video preset supports shots of up to ' + preset.maxDurationSeconds + ' seconds');
+    const environment={...preset.environment};
+    if(request.aspectRatio==='16:9'&&preset.mode!=='custom'){
+      [environment.COMFYUI_VIDEO_WIDTH,environment.COMFYUI_VIDEO_HEIGHT]=[environment.COMFYUI_VIDEO_HEIGHT,environment.COMFYUI_VIDEO_WIDTH];
+    }
     const rawText = await fs.readFile(preset.workflowPath, 'utf8');
     const raw = JSON.parse(rawText);
-    const check = prepareVideoWorkflow(raw, { ...request, imageFilename: 'reference.png' }, preset.environment);
+    const check = prepareVideoWorkflow(raw, { ...request, imageFilename: 'reference.png' }, environment);
     const storageRoot = process.env.MEDIA_STORAGE_PATH ?? path.resolve(process.cwd(), '../storage');
+    if(request.aspectRatio && !check.settings.referenceConditioning)throw new Error('Cinematic episode clips require an image-to-video workflow');
+    if(request.aspectRatio && ((request.aspectRatio==='16:9') !== (check.settings.width>check.settings.height)))throw new Error('The configured video workflow aspect ratio does not match this episode');
     let initialImagePath = check.settings.referenceConditioning ? request.referenceImagePath : undefined;
     let generatedReference = false;
     let imageFilename: string | undefined;
@@ -332,7 +338,7 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     }
     try {
       if (initialImagePath) imageFilename = await this.uploadImage(initialImagePath);
-      const prepared = prepareVideoWorkflow(raw, { ...request, imageFilename }, preset.environment);
+      const prepared = prepareVideoWorkflow(raw, { ...request, imageFilename }, environment);
       const { submitted, output } = await this.submitWorkflow(prepared.graph, cancelled, true);
       const relativePath = 'generated/videos/' + randomUUID() + '.mp4';
       const destination = path.join(storageRoot, relativePath);

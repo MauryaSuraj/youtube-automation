@@ -14,6 +14,10 @@ manually operate each module in isolation. A configured provider is not proof
 of artistic quality; validate a real video on the target laptop before
 unattended or public publishing.
 
+## Guided cinematic episode studio
+
+For narrated stories, start a new narrated project and follow the [Guided cinematic episode studio](docs/CinematicEpisodeStudio.md): story, character and environment bibles, screenplay, shot storyboard, approved references, and connected production.
+
 ## Requirements
 
 - Docker Desktop with the WSL 2 engine enabled

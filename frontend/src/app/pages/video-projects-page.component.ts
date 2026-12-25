@@ -11,7 +11,7 @@ interface Idea { id: string; title: string }
 interface CalendarEntry { id: string; title: string; ideaId: string | null; plannedDate: string }
 interface Script { id: string; title: string; version: number; status: string; language?: string; productionMode?: 'NARRATED_STORY' | 'VISUAL_STORY'; content?: { summary?: string; qualityWarnings?:string[];qualityReview?:{decision:string} } }
 interface Character { id: string; name: string; status: string }
-interface Scene { id: string; sceneNumber: number; title: string; narration: string; visualDescription: string; animationDirection?: string | null; durationSeconds: number; characterIds: string[]; imageApproved: boolean; voiceApproved: boolean; videoApproved: boolean }
+interface Scene { id: string; sceneNumber: number; title: string; narration: string; visualDescription: string; animationDirection?: string | null; durationSeconds: number; characterIds: string[]; imageApproved: boolean; voiceApproved: boolean; videoApproved: boolean; shotEngine?:string }
 type JobStatus = 'QUEUE_PENDING' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'CANCELLED';
 interface Job { id: string; status: JobStatus; progress: number; attempts: number; errorMessage: string | null }
 type WorkflowMode = 'MANUAL' | 'HYBRID' | 'AUTOMATIC';
@@ -34,6 +34,7 @@ interface Project {
   script: Script | null;
 }
 interface ProjectDetail extends Project {
+  episodePlan?: { handoffScriptId: string | null } | null;
   stage: 'SCRIPT' | 'SCRIPT_REVIEW' | 'STORYBOARD' | 'MEDIA_REVIEW' | 'RENDER';
   blocker: string | null;
   channel: { name: string; contentFormat: string | null };
@@ -120,6 +121,7 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
               @if (project.idea) { <p>Idea: {{ project.idea.title }}</p> }
               @if (project.calendar) { <p>Planned: {{ project.calendar.plannedDate.slice(0, 10) }} ({{ project.calendar.timezone }})</p> }
               @if (project.blocker) { <p class="notice">{{ project.blocker }}</p> }
+              @if (project.episodePlan || (!project.script && project.productionMode !== "VISUAL_STORY")) { <div class="notice"><h3>Guided cinematic episode</h3><p>Create and approve the story, characters, locations, screenplay and individual shots in order. Recommended for narrated stories and beginners.</p><a routerLink="/episode" [queryParams]="{projectId:project.id}">{{ project.episodePlan?.handoffScriptId ? "View approved episode plan" : project.episodePlan ? "Continue guided episode" : "Start guided episode" }} →</a></div> }
               <h3>Production workflow</h3>
               <p class="notice">Visual shorts generate a moving storyboard and use the configured local video workflow or imported clips. Hybrid requires review; Automatic accepts technical validation and skips review gates.</p>
               @if (workflowError()) { <p class="error" role="alert">{{ workflowError() }}</p> }
@@ -170,7 +172,7 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
                   }
                 }
               }
-              @if (workflowLoaded() && (!workflow() || workflow()?.status === 'FAILED' || workflow()?.status === 'CANCELLED' || workflow()?.status === 'COMPLETED')) {
+              @if ((!project.episodePlan || project.episodePlan.handoffScriptId) && workflowLoaded() && (!workflow() || workflow()?.status === 'FAILED' || workflow()?.status === 'CANCELLED' || workflow()?.status === 'COMPLETED')) {
                 <label>Workflow mode<select [formControl]="workflowMode">
                   <option value="MANUAL">Manual</option><option value="HYBRID">Hybrid</option><option value="AUTOMATIC">Automatic (skip quality review)</option>
                 </select></label>
@@ -179,7 +181,7 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
               @if (project.stage === 'RENDER') {
                 <p class="notice">Current assets are approved. Render Studio will verify the selected files and technical quality.</p>
               }
-              @if (!project.script) {
+              @if (!project.script && !project.episodePlan) {
                 <h3>Optional: import your own visual storyboard</h3>
                 <p>Paste an original storyboard as JSON. Each shot needs a title, duration, visual description and motion direction. Then approve it and import clips.</p>
                 <label>Visual storyboard JSON<textarea class="storyboard-json" rows="12" [formControl]="visualStoryboard"></textarea></label>
@@ -190,7 +192,7 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
                 </select></label>
                 <button type="button" [disabled]="!attachScript.value || busy()" (click)="attach()">Attach script</button>
                 <a routerLink="/studio" [queryParams]="{ projectId: project.id }">Generate a script</a>
-              } @else {
+              } @else if (project.script) {
                 <p>{{ project.script.productionMode === 'VISUAL_STORY' ? 'Visual storyboard' : 'Narrated script' }}: {{ project.script.title }} · v{{ project.script.version }} · {{ contentStatus(project.script.status) }}</p>
                 <div class="actions">
                   <a routerLink="/studio" [queryParams]="{ projectId: project.id, scriptId: project.script.id }">View script</a>
@@ -217,7 +219,10 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
                           <small>Quality mode needs more GPU time. Use 3-second shots for the tested 6 GB profile.</small>
                         }
                       }
-                    } @else { <small>Image: {{ scene.imageApproved ? 'Approved' : 'Needs review' }} · Voice: {{ scene.voiceApproved ? 'Approved' : 'Needs review' }}</small> }
+                    } @else { <small>Image: {{ scene.imageApproved ? 'Approved' : 'Needs review' }} · Voice: {{ scene.voiceApproved ? 'Approved' : 'Needs review' }}</small>
+                      @if(scene.shotEngine==='ltx'){<small>Cinematic clip: {{scene.videoApproved?'Approved':'Needs review'}}</small>
+                        @if(project.scriptId && !scene.videoApproved){<button type="button" [disabled]="busy()||!scene.imageApproved" (click)="generate(project.scriptId,scene.id,'video')">Generate cinematic clip</button><a routerLink="/media" [queryParams]="{projectId:project.id}">Import or review clip</a>}}
+                    }
                     @if (project.stage === 'MEDIA_REVIEW' && project.script.productionMode !== 'VISUAL_STORY') {
                       @if (!scene.imageApproved) { <button type="button" [disabled]="busy()" (click)="generate(project.script.id, scene.id, 'image')">Generate image</button> }
                       @if (!scene.voiceApproved) { <button type="button" [disabled]="busy()" (click)="generate(project.script.id, scene.id, 'voice')">Generate voice</button> }
@@ -336,7 +341,10 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
                           <small>Quality mode needs more GPU time. Use 3-second shots for the tested 6 GB profile.</small>
                         }
                       }
-                    } @else { <small>Image: {{ scene.imageApproved ? 'Approved' : 'Needs review' }} · Voice: {{ scene.voiceApproved ? 'Approved' : 'Needs review' }}</small> }</article>
+                    } @else { <small>Image: {{ scene.imageApproved ? 'Approved' : 'Needs review' }} · Voice: {{ scene.voiceApproved ? 'Approved' : 'Needs review' }}</small>
+                      @if(scene.shotEngine==='ltx'){<small>Cinematic clip: {{scene.videoApproved?'Approved':'Needs review'}}</small>
+                        @if(project.scriptId && !scene.videoApproved){<button type="button" [disabled]="busy()||!scene.imageApproved" (click)="generate(project.scriptId,scene.id,'video')">Generate cinematic clip</button><a routerLink="/media" [queryParams]="{projectId:project.id}">Import or review clip</a>}}
+                    }</article>
                 } @empty { <p>Create scenes before generating media.</p> }
                 @if (project.scriptId) { <a routerLink="/media" [queryParams]="{ projectId: project.id }">Open project media</a> }
               }
@@ -427,7 +435,7 @@ export class VideoProjectsPageComponent {
   private sceneOriginal: { sceneTitle: string; durationSeconds: number; narration: string; visualDescription: string; animationDirection: string; characterIds: string[] } | null = null;
   readonly form = this.fb.nonNullable.group({
     title: ['', [Validators.required, Validators.maxLength(200)]],
-    ideaId: [''], calendarId: [''], scriptId: [''], productionMode: this.fb.nonNullable.control<'VISUAL_STORY' | 'NARRATED_STORY'>('VISUAL_STORY'),
+    ideaId: [''], calendarId: [''], scriptId: [''], productionMode: this.fb.nonNullable.control<'VISUAL_STORY' | 'NARRATED_STORY'>('NARRATED_STORY'),
   });
   readonly editForm = this.fb.nonNullable.group({
     title: ['', [Validators.required, Validators.maxLength(200)]],

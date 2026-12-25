@@ -40,15 +40,15 @@ interface Asset {
       @if (!context.selectedChannel()) {
         <div class="empty">Select a channel first.</div>
       } @else {
-        @if (project()?.script?.productionMode === 'VISUAL_STORY') {
+        @if (project()?.script?.productionMode === 'VISUAL_STORY' || hasCinematicShots()) {
           <section class="import-panel">
             <h2>Import scene clips</h2>
-            <p>Choose an original or authorized H.264 MP4 or WebM (max 50 MB, 60 seconds). WebM is converted to MP4. Each clip must be at least as long as its shot. Visual-story export is silent and preserves framing.</p>
+            <p>Choose an original or authorized H.264 MP4 or WebM (max 50 MB, 60 seconds). WebM is converted to MP4. Each clip must be at least as long as its shot. Visual-only stories export silently; cinematic episode clips use the approved narration track.</p>
             @if (project()?.script?.status !== 'APPROVED') {
               <p>Approve the storyboard before importing media.</p>
               <a routerLink="/approvals" [queryParams]="{projectId: project()?.id}">Review storyboard</a>
             } @else {
-              @for (scene of project()?.scenes ?? []; track scene.id) {
+              @for (scene of videoShots(); track scene.id) {
                 <article>
                   <strong>{{scene.sceneNumber}}. {{scene.title}} · {{scene.durationSeconds}}s</strong>
                   @if (scene.animationDirection) { <p>{{scene.animationDirection}}</p> }
@@ -153,7 +153,7 @@ export class MediaPageComponent {
   readonly context = inject(ChannelContextService);
   readonly project = signal<{ id: string; title: string; scriptId: string | null;
     script?: { productionMode?: string; version: number; status: string } | null;
-    scenes?: Array<{id: string; revision: string; title: string; sceneNumber: number; durationSeconds: number; animationDirection?: string; videoApproved: boolean}>;
+    scenes?: Array<{id: string; revision: string; title: string; sceneNumber: number; durationSeconds: number; animationDirection?: string; videoApproved: boolean; shotEngine?:string}>;
   } | null>(null);
   readonly uploading = signal(false);
   readonly jobs = signal<Job[]>([]);
@@ -243,6 +243,8 @@ export class MediaPageComponent {
     });
   }
 
+  hasCinematicShots(){return this.project()?.scenes?.some(s=>s.shotEngine==='ltx')??false}
+  videoShots(){return (this.project()?.scenes??[]).filter(s=>this.project()?.script?.productionMode==='VISUAL_STORY'||s.shotEngine==='ltx')}
   assetLabel(asset: Asset): string {
     const scene = this.project()?.scenes?.find(item => item.id === asset.sceneId);
     const label = asset.kind === 'SCENE_VIDEO' ? 'Video clip' : asset.kind === 'SCENE_IMAGE' ? 'Scene image' :

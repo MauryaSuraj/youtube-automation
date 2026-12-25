@@ -24,6 +24,6 @@ import { HealthModule } from '../health/health.module';
     VoiceRegistryService,
     SessionGuard,
   ],
-  exports: [MediaService],
+  exports: [MediaService, ComfyUiImageProvider],
 })
 export class MediaModule {}

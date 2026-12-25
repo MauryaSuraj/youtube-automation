@@ -1,3 +1,5 @@
+import { episodeShot } from '../episode/episode-shot';
+import { writeSilentShot } from './silent-shot';
 import {
   BadRequestException,
   ConflictException,
@@ -44,6 +46,7 @@ interface ImageJobPayload extends Prisma.InputJsonObject {
 }
 
 interface VoiceJobPayload extends Prisma.InputJsonObject {
+  silenceSeconds?: number;
   assetId: string;
   text: string;
   language: string;
@@ -61,6 +64,7 @@ interface VideoJobPayload extends Prisma.InputJsonObject {
   characterReferencePaths?:string[];
   templateShot?:Prisma.InputJsonObject;
   videoPreset?: VideoPreset;
+  aspectRatio?:'16:9'|'9:16';
   referenceImageAssetId?: string;
   referenceImageSha256?: string;
   negativePrompt: string;
@@ -124,7 +128,8 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
   async requestSceneVideo(ownerId: string, channelId: string, scriptId: string, sceneId: string, workflowClaim?: WorkflowMediaClaim, requestedPreset?: VideoPreset) {
     if (!this.videoConfigured() && !this.imageProvider.videoConfigured(requestedPreset)) throw new BadRequestException('Configure the local video provider, or import an MP4 clip');
     const { scene, script } = await this.ensureScene(ownerId, channelId, scriptId, sceneId);
-    if (script.productionMode !== 'VISUAL_STORY' || !scene.animationDirection?.trim()) {
+    const cinematic = episodeShot(script.content, scene.id);
+    if ((script.productionMode !== 'VISUAL_STORY' && cinematic?.engine !== 'ltx') || !scene.animationDirection?.trim()) {
       throw new BadRequestException('A visual story with a motion direction is required');
     }
     const templateShot=decodeTemplateShot(scene.animationDirection,scene.durationSeconds);
@@ -136,6 +141,8 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
       throw new BadRequestException('Bundled LTX presets support shots up to 5 seconds; use 3-second shots for the validated laptop profile');
     }
     const provider=templateShot?'cpu-template':'comfyui-video';
+    const ratio=cinematic? (script.content as {episode?:{brief?:{aspectRatio?:string}}}).episode?.brief?.aspectRatio:undefined;
+    const aspectRatio=ratio==='16:9'||ratio==='9:16'?ratio:undefined;
     const revision = sceneRevision(scene);
     if (workflowClaim && (revision !== workflowClaim.sceneRevision || script.version !== workflowClaim.scriptVersion)) {
       throw new ConflictException('Workflow inputs changed');
@@ -147,7 +154,7 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     const characterReferencePaths=characters.flatMap(c=>c.versions[0]?.assets??[]).filter(a=>a.relativePath).map(a=>a.relativePath);
 
     let referenceImage: { referenceImageAssetId: string; referenceImageSha256: string } | undefined;
-    if (videoPreset === 'fast' || videoPreset === 'quality') {
+    if (videoPreset === 'fast' || videoPreset === 'quality' || cinematic) {
       const images = await this.prisma.mediaAsset.findMany({
         where: { ownerId, channelId, scriptId, sceneId, kind: 'SCENE_IMAGE', status: 'READY' },
         orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
@@ -164,15 +171,16 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
       }
     }
 
+    if(cinematic && !referenceImage) throw new BadRequestException('Approve the shot reference image before generating its cinematic video clip');
     const prompt = scene.visualDescription + identity + '. Motion: ' + scene.animationDirection +
-      '. Consistent character appearance, natural motion, clear anatomy, cinematic vertical framing.';
+      '. Consistent character appearance, natural motion, clear anatomy, cinematic framing.';
     const negativePrompt = 'deformed faces, fused bodies, duplicate limbs, text, watermark, flicker, jitter';
     return this.dispatchMediaJob<VideoJobPayload>({
       ownerId, channelId, scriptId, sceneId, queueName: 'video-generation', jobType: 'scene-video',
-      inputKey: JSON.stringify({ revision, version: script.version, provider, videoPreset, referenceImage }),
+      inputKey: JSON.stringify({ revision, version: script.version, provider, videoPreset, referenceImage,aspectRatio }),
       assetData: { ownerId, channelId, scriptId, sceneId, kind: 'SCENE_VIDEO', status: 'PENDING', providerName: provider,
         metadata: { scriptVersion: script.version, sceneRevision: revision, ...(videoPreset?{videoPreset}:{}), ...referenceImage } },
-      payload: assetId => ({ assetId, prompt, initialImagePrompt, ...(videoPreset?{videoPreset}:{}), ...referenceImage, negativePrompt, characterReferencePaths, ...(templateShot?{templateShot}:{}), durationSeconds: scene.durationSeconds,
+      payload: assetId => ({ assetId, prompt, initialImagePrompt, ...(videoPreset?{videoPreset}:{}),...(aspectRatio?{aspectRatio}:{}), ...referenceImage, negativePrompt, characterReferencePaths, ...(templateShot?{templateShot}:{}), durationSeconds: scene.durationSeconds,
         scriptVersion: script.version, sceneRevision: revision }),
       backoff: 30000, workflowClaim, maxAttempts: 2,
     });
@@ -183,7 +191,7 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
       throw new BadRequestException('Select an MP4 or WebM file up to 50 MB');
     }
     const { scene, script } = await this.ensureScene(ownerId, channelId, scriptId, sceneId);
-    if (script.productionMode !== 'VISUAL_STORY') throw new BadRequestException('Video clips require a visual story');
+    if (script.productionMode !== 'VISUAL_STORY' && episodeShot(script.content,scene.id)?.engine!=='ltx') throw new BadRequestException('Video clips require a visual story or an LTX episode shot');
     const revision = sceneRevision(scene);
     const storageRoot = process.env.MEDIA_STORAGE_PATH ?? path.resolve(process.cwd(), '../storage');
     const relativePath = 'imports/' + ownerId + '/' + channelId + '/' + randomUUID() + '.mp4';
@@ -239,7 +247,9 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     if (!['16:9', '9:16'].includes(channel.preferredAspectRatio)) {
       throw new BadRequestException('Image generation supports 16:9 landscape and 9:16 portrait channel formats');
     }
-    const imagePrompt = await this.visualPrompts.generate(channel, scene);
+    const cinematic=episodeShot(script.content,scene.id);
+    // The approved episode prompt already contains the exact character and environment bible.
+    const imagePrompt = cinematic ? {prompt:scene.imagePrompt || scene.visualDescription,instructions:'Approved episode shot and bibles',model:'episode-studio'} : await this.visualPrompts.generate(channel, scene);
     const characters = await this.prisma.character.findMany({
       where: {
         ownerId,
@@ -248,7 +258,7 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
       },
       include: {
         versions: {
-          where: { approved: true },
+          where: { approved: true, ...(cinematic ? {id:{in:cinematic.characterVersionIds}} : {}) },
           include: { assets: true },
           orderBy: { version: 'desc' },
           take: 1,
@@ -260,6 +270,12 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
       .filter((asset) => asset.relativePath)
       .map((asset) => asset.relativePath);
 
+    if(cinematic && cinematic.reference.approved){
+      const ref=await resolveStorageFile(process.env.MEDIA_STORAGE_PATH??path.resolve(process.cwd(),'../storage'),cinematic.reference.path);
+      if(createHash('sha256').update(await fs.readFile(ref)).digest('hex')!==cinematic.reference.sha256)throw new ConflictException('Approved location reference changed; review the episode');
+      // The current conditioning workflow accepts exactly one reference. Character has priority; location is used for empty shots.
+      if(!characterReferencePaths.length)characterReferencePaths.push(cinematic.reference.path);
+    }
     const metadata = {
       characterReferencePaths,
       generationPrompt: imagePrompt.prompt,
@@ -325,7 +341,8 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     if (normalizeVoiceLanguage(script.language) !== language) {
       throw new BadRequestException('Script language does not match the channel language');
     }
-    const provider = await this.voices.select(language);
+    const silent=Boolean(episodeShot(script.content,scene.id)&&!scene.narration.trim());
+    const provider = silent ? {name:'episode-silence'} : await this.voices.select(language);
     return this.dispatchMediaJob<VoiceJobPayload>({
       ownerId, channelId, scriptId, sceneId,
       queueName: 'voice-generation',
@@ -345,6 +362,7 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
       payload: (assetId) => ({
         assetId,
         text: scene.narration,
+        ...(silent?{silenceSeconds:scene.durationSeconds}:{}),
         language,
         providerName: provider.name,
         scriptVersion: script.version,
@@ -699,10 +717,11 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     await this.startAsset(job.id, attempt, payload.assetId);
     await job.updateProgress(20);
 
-    const provider = await this.voices.select(payload.language, payload.providerName ?? 'espeak-ng');
-    const result = await provider.generate(payload);
-
-    const quality=this.quality ? await this.inspectGenerated(result.relativePath,()=>this.quality!.audio(result.relativePath,payload.text,payload.language,provider.name)) : undefined;
+    const silent=payload.providerName==='episode-silence'&&payload.text.trim()===''&&payload.silenceSeconds!==undefined;
+    const result = silent?await writeSilentShot(payload.silenceSeconds!,process.env.MEDIA_STORAGE_PATH??path.resolve(process.cwd(),'../storage')):
+      await (await this.voices.select(payload.language,payload.providerName??'espeak-ng')).generate(payload);
+    const quality=silent?{decision:'PASS',issues:[],sha256:result.metadata.sha256,technical:{intentionalSilence:true}}:
+      this.quality ? await this.inspectGenerated(result.relativePath,()=>this.quality!.audio(result.relativePath,payload.text,payload.language,result.providerName)) : undefined;
     await this.requireCurrentJobInput(payload, 'VOICE_AUDIO');
     await job.updateProgress(90);
     await this.completeAsset(job.id, attempt, payload.assetId, {

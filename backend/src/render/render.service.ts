@@ -1,3 +1,5 @@
+import { effectWav, soundCues } from '../episode/sound-cues';
+import { episodeShot, hasEpisodeVideo } from '../episode/episode-shot';
 import {
   ConflictException,
   Injectable,
@@ -39,6 +41,9 @@ type TimelineScene = {
   subtitleText: string;
   captionCues?:ReturnType<typeof captionCues>;
   audioDuration?:number;
+  cameraDirection?:string|null;
+  cinematicClipDuration?:number;
+  cues?:Array<{path:string;offsetSeconds:number;duration:number}>;
   imagePath?: string;
   audioPath?: string;
   videoPath?: string;
@@ -217,11 +222,11 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
         throw new ConflictException('This preview does not have a frozen asset manifest; restart and review a new preview');
       }
       const assets = await transaction.mediaAsset.findMany({
-        where: { ownerId, channelId, scriptId: script.id, status: 'READY', kind: { in: requiredMediaKinds(script.productionMode) } },
+        where: { ownerId, channelId, scriptId: script.id, status: 'READY', kind: { in: requiredMediaKinds(script.productionMode,hasEpisodeVideo(script.content)?'ltx':undefined) } },
         select: { id: true, sceneId: true, kind: true, relativePath: true, metadata: true },
         orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       });
-      const manifest = selectRenderManifest(input.scenes, assets, script.version, script.productionMode, final ? input.manifest : undefined);
+      const manifest = selectRenderManifest(input.scenes, assets, script.version, script.productionMode, final ? input.manifest : undefined,script.content);
       const channel = await transaction.channel.findFirst({
         where: { id: channelId, ownerId }, select: { preferredAspectRatio: true },
       });
@@ -676,11 +681,33 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
           if(expected&&createHash('sha256').update(await fs.readFile(copy)).digest('hex')!==expected)throw new Error('Approved media changed on disk; regenerate and review');
         }
 
+        const cinematic=episodeShot(script.content,scene.id);
+        let cinematicClip:{videoPath:string;videoAssetId:string;cinematicClipDuration:number}|undefined;
+        if(cinematic?.engine==='ltx'){
+          const clips=await this.prisma.mediaAsset.findMany({where:{ownerId:payload.ownerId,channelId:payload.channelId,scriptId:project.scriptId,sceneId:scene.id,kind:'SCENE_VIDEO',status:'READY'},orderBy:[{createdAt:'desc'},{id:'desc'}]});
+          const clip=clips.find(c=>matches(c,'SCENE_VIDEO'));
+          if(!clip?.relativePath)throw new Error('Approve the cinematic clip for '+scene.sceneTitle+' before rendering');
+          const filename='shot-'+scene.sceneNumber+'.mp4',destination=path.join(publicDir,'videos',filename);
+          await fs.copyFile(await this.resolveStorageFile(storageRoot,clip.relativePath),destination);
+          const expected=(clip.metadata as {sha256?:string}|null)?.sha256;
+          if(!expected||createHash('sha256').update(await fs.readFile(destination)).digest('hex')!==expected)throw new Error('Approved cinematic clip changed; review it again');
+          await probeSceneVideo(destination,scene.durationSeconds);
+          cinematicClip={videoPath:'videos/'+filename,videoAssetId:clip.id,cinematicClipDuration:scene.durationSeconds};
+        }
+        const cues:Array<{path:string;offsetSeconds:number;duration:number}>=[];
+        if(cinematic)for(const [index,cue] of soundCues(scene.soundEffects,scene.durationSeconds).entries()){
+          const effect=effectWav(cue.effect!,scene.durationSeconds-cue.offsetSeconds);
+          const filename='cue-'+scene.sceneNumber+'-'+index+'.wav';
+          await fs.writeFile(path.join(publicDir,'audio',filename),effect.bytes);
+          cues.push({path:'audio/'+filename,offsetSeconds:cue.offsetSeconds,duration:effect.duration});
+        }
         timeline.push({
           sceneNumber: scene.sceneNumber,
           sceneId: scene.id,
           revision,
           sceneTitle: scene.sceneTitle,
+          ...(cinematic?{cameraDirection:scene.cameraDirection,cues}:{}),
+          ...cinematicClip,
           durationSeconds: Math.max(scene.durationSeconds, Math.ceil(audioDuration)),
           narration: scene.narration,
           subtitleText: scene.subtitleText ?? scene.narration,
@@ -754,11 +781,11 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
         if (manifest) {
           const currentAssets = await transaction.mediaAsset.findMany({
             where: { ownerId: payload.ownerId, channelId: payload.channelId, scriptId: script.id, status: 'READY',
-              kind: { in: requiredMediaKinds(script.productionMode) } },
+              kind: { in: requiredMediaKinds(script.productionMode,hasEpisodeVideo(script.content)?'ltx':undefined) } },
             select: { id: true, sceneId: true, kind: true, relativePath: true, metadata: true },
           });
           selectRenderManifest(currentScenes.map(scene => ({ id: scene.id, revision: sceneRevision(scene) })),
-            currentAssets, currentScript.version, currentScript.productionMode, manifest);
+            currentAssets, currentScript.version, currentScript.productionMode, manifest,currentScript.content);
         }
         await transaction.renderOutput.deleteMany({ where: { projectId: project.id } });
         await transaction.renderOutput.createMany({

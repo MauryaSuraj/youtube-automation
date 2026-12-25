@@ -114,6 +114,7 @@ export class AiService {
           scriptId: true,
           ideaId: true,
           contextVersion: true,
+          episodePlan: {select:{handoffScriptId:true}},
           productionMode: true,
           idea: { select: {
             ownerId: true, channelId: true, title: true, description: true, rationale: true,
@@ -124,6 +125,7 @@ export class AiService {
       : null;
     if (dto.projectId && !project) throw new NotFoundException('Video project not found');
     if (project?.scriptId) throw new ConflictException('This project already has a script');
+    if(project?.episodePlan)throw new ConflictException('Continue the guided episode studio rather than generating a disconnected script');
     if (project?.idea && (project.idea.ownerId !== ownerId || project.idea.channelId !== channelId)) {
       throw new ConflictException('Project idea is unavailable in this channel');
     }

@@ -1,3 +1,4 @@
+import { episodeShot } from '../episode/episode-shot';
 import {
   BadRequestException,
   ConflictException,
@@ -255,6 +256,16 @@ export class CreativeService {
         if (expectedScriptVersion !== undefined && script.version !== expectedScriptVersion) {
           throw new ConflictException('The script changed while editing; refresh the project and try again');
         }
+        const cinematic = episodeShot(script.content, sceneId);
+        if (cinematic) {
+          if (changes.characterIds !== undefined && JSON.stringify(changes.characterIds) !== JSON.stringify(scene.characterIds)) {
+            throw new BadRequestException('The cast is pinned to the approved episode. Develop a new episode to change it.');
+          }
+          if (changes.durationSeconds !== undefined && (!Number.isInteger(changes.durationSeconds) || changes.durationSeconds < 1 ||
+              changes.durationSeconds > (cinematic.engine === 'ltx' ? 5 : 30))) {
+            throw new BadRequestException('Shot duration must fit its approved animation engine (1–5s LTX, 1–30s still motion).');
+          }
+        }
         if (script.productionMode === 'VISUAL_STORY') {
           if ((changes.narration !== undefined && changes.narration !== '') ||
               (changes.subtitleText !== undefined && changes.subtitleText !== '') ||
@@ -292,6 +303,7 @@ export class CreativeService {
             dialogues, characterIds, backgroundDescription, visualDescription, cameraDirection,
             animationDirection, soundEffects, subtitleText, imagePrompt, continuityNotes }) => ({
             id, sceneNumber, sceneTitle, durationSeconds, narration,
+            ...(episodeShot(previous,id)?{episodeShot:episodeShot(previous,id) as unknown as Prisma.InputJsonObject}:{}),
             dialogues: dialogues as Prisma.InputJsonValue, characterIds, backgroundDescription,
             visualDescription, cameraDirection, animationDirection,
             soundEffects: soundEffects as Prisma.InputJsonValue, subtitleText, imagePrompt, continuityNotes,
