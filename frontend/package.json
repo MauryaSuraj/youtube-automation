@@ -4,7 +4,8 @@
   "scripts": {
     "start": "ng serve --host 0.0.0.0",
     "build": "ng build",
-    "test": "ng test --watch=false"
+    "test": "ng test --watch=false",
+    "test:workspace": "node tests/run-workspace-tests.mjs"
   },
   "dependencies": {
     "@angular/common": "20.3.9",

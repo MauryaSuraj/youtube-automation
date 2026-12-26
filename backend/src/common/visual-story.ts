@@ -14,8 +14,8 @@ export const VisualStoryboardSchema = z.object({
   message: 'Visual story must be at most 180 seconds',
 });
 
-export function requiredMediaKinds(mode?: string): ('SCENE_VIDEO' | 'SCENE_IMAGE' | 'VOICE_AUDIO')[] {
-  return mode === 'VISUAL_STORY' ? ['SCENE_VIDEO'] : ['SCENE_IMAGE', 'VOICE_AUDIO'];
+export function requiredMediaKinds(mode?: string, engine?:string): ('SCENE_VIDEO' | 'SCENE_IMAGE' | 'VOICE_AUDIO')[] {
+  return mode === 'VISUAL_STORY' ? ['SCENE_VIDEO'] : engine==='ltx'?['SCENE_IMAGE','VOICE_AUDIO','SCENE_VIDEO']:['SCENE_IMAGE', 'VOICE_AUDIO'];
 }
 
 export function mediaRequirement(mode?: string): string {

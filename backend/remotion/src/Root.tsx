@@ -8,12 +8,16 @@ export interface SceneInput {
   durationSeconds: number;
   narration: string;
   imagePath?: string;
+  videoPath?: string;
+  cinematicClipDuration?: number;
+  cameraDirection?: string|null;
+  cues?:Array<{path:string;offsetSeconds:number;duration:number}>;
   audioPath?: string;
   subtitleText?: string;
   captionCues?:Array<{text:string;start:number;end:number}>;
 }
 
-export interface SceneVideoProps {
+export type SceneVideoProps = {
   title: string;
   scenes: SceneInput[];
   width: number;

@@ -14,7 +14,7 @@ interface Approval { id: string; entityId: string; entityType: string; status: s
     <div class="page">
       <header><p>CREATIVE REVIEW</p><h1>Approvals</h1></header>
       @if (project(); as selected) {
-        <p>Project: <a routerLink="/video-projects" [queryParams]="{ projectId: selected.id }">{{ selected.title }}</a></p>
+        <p>Project: <a [routerLink]="['/channels',context.selectedChannelId(),'video-projects']" [queryParams]="{ projectId: selected.id }">{{ selected.title }}</a></p>
         @if (!selected.scriptId) { <p>This project has no script to review.</p> }
       }
       @if (error()) { <p role="alert">{{ error() }}</p> }
@@ -22,7 +22,9 @@ interface Approval { id: string; entityId: string; entityType: string; status: s
         @for (approval of approvals(); track approval.id) {
           <article>
             <div><strong>{{ approval.entityType }}</strong><small>Version {{ approval.version }} · {{ approval.status }}</small></div>
-            @if (approval.status === 'PENDING') {
+            @if (approval.entityType === 'CHARACTER') {
+              <a [routerLink]="['/channels',context.selectedChannelId(),'characters']" [queryParams]="{ characterId: approval.entityId }">Open Character Studio to review the sheet</a>
+            } @else if (approval.status === 'PENDING') {
               <div><button (click)="review(approval.id, 'APPROVED')">Approve</button><button (click)="review(approval.id, 'CHANGES_REQUESTED')">Changes requested</button></div>
             }
           </article>

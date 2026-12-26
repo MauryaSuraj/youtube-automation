@@ -1,0 +1,9 @@
+services:
+  ollama:
+    gpus: !reset []
+    environment:
+      CUDA_VISIBLE_DEVICES: "-1"
+      OLLAMA_VULKAN: "0"
+      OLLAMA_KEEP_ALIVE: "0"
+      OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_MAX_LOADED_MODELS: "1"

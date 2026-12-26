@@ -52,11 +52,11 @@ export class GpuSchedulerService implements OnApplicationBootstrap {
     const endpoint = providerEndpoint ? this.endpointIdentity(providerEndpoint) : undefined;
     while (!(await this.acquire(token, provider, endpoint))) {
       if (Date.now() >= deadline) {
-        throw new ServiceUnavailableException('GPU is busy or locked after a failed inference; check running jobs before clearing the scheduler lock');
+        throw await this.busyError();
       }
       await new Promise((resolve) => setTimeout(resolve, Math.min(1000, Math.max(0, deadline - Date.now()))));
       if (Date.now() >= deadline) {
-        throw new ServiceUnavailableException('GPU is busy or locked after a failed inference; check running jobs before clearing the scheduler lock');
+        throw await this.busyError();
       }
     }
 
@@ -69,11 +69,13 @@ export class GpuSchedulerService implements OnApplicationBootstrap {
     }, 15_000);
     heartbeat.unref();
     let result: T;
+    let providerJobId: string | undefined;
     try {
       result = await work({
         recordProviderJob: async (jobId) => {
           if (!jobId.trim()) throw new Error('Provider job ID is empty');
           await this.updateReservation(token, { providerJobId: jobId, heartbeatAt: new Date() });
+          providerJobId = jobId;
         },
       });
     } catch (error) {
@@ -82,6 +84,7 @@ export class GpuSchedulerService implements OnApplicationBootstrap {
         throw error;
       }
       const reason = error instanceof Error ? error.message : String(error);
+      this.logger.error(`GPU reservation retained: provider=${provider ?? 'unknown'}, job=${providerJobId ?? 'unknown'}, reason=${reason.slice(0, 2000)}`);
       throw new GpuExecutionUncertainError(`Inference failed; GPU lock retained until verified safe to clear: ${reason}`);
     } finally {
       active = false;
@@ -89,6 +92,21 @@ export class GpuSchedulerService implements OnApplicationBootstrap {
     }
     await this.release(token);
     return result;
+  }
+
+  private async busyError(): Promise<ServiceUnavailableException> {
+    const prefix = 'GPU is busy: scheduler wait limit reached';
+    try {
+      const state = await this.status();
+      const owner = [state.provider, state.providerJobId && `job ${state.providerJobId}`].filter(Boolean).join(' · ');
+      const heartbeat = state.heartbeatAt ? `; last heartbeat ${state.heartbeatAt.toISOString()}` : '';
+      const guidance = state.state === 'reserved'
+        ? 'Wait for the active reservation to finish; do not clear it.'
+        : 'Check AI Models → GPU reservation before attempting recovery.';
+      return new ServiceUnavailableException(`${prefix}; reservation ${state.state}${owner ? ` (${owner})` : ''}${heartbeat}. ${state.detail}. ${guidance}`);
+    } catch {
+      return new ServiceUnavailableException(`${prefix}; reservation status unavailable. Check AI Models → GPU reservation before attempting recovery.`);
+    }
   }
 
   async status(): Promise<{

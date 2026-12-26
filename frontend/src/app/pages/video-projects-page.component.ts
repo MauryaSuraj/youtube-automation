@@ -11,7 +11,7 @@ interface Idea { id: string; title: string }
 interface CalendarEntry { id: string; title: string; ideaId: string | null; plannedDate: string }
 interface Script { id: string; title: string; version: number; status: string; language?: string; productionMode?: 'NARRATED_STORY' | 'VISUAL_STORY'; content?: { summary?: string; qualityWarnings?:string[];qualityReview?:{decision:string} } }
 interface Character { id: string; name: string; status: string }
-interface Scene { id: string; sceneNumber: number; title: string; narration: string; visualDescription: string; animationDirection?: string | null; durationSeconds: number; characterIds: string[]; imageApproved: boolean; voiceApproved: boolean; videoApproved: boolean }
+interface Scene { id: string; sceneNumber: number; title: string; narration: string; visualDescription: string; animationDirection?: string | null; durationSeconds: number; characterIds: string[]; imageApproved: boolean; voiceApproved: boolean; videoApproved: boolean; shotEngine?:string }
 type JobStatus = 'QUEUE_PENDING' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'CANCELLED';
 interface Job { id: string; status: JobStatus; progress: number; attempts: number; errorMessage: string | null }
 type WorkflowMode = 'MANUAL' | 'HYBRID' | 'AUTOMATIC';
@@ -34,6 +34,7 @@ interface Project {
   script: Script | null;
 }
 interface ProjectDetail extends Project {
+  episodePlan?: { handoffScriptId: string | null } | null;
   stage: 'SCRIPT' | 'SCRIPT_REVIEW' | 'STORYBOARD' | 'MEDIA_REVIEW' | 'RENDER';
   blocker: string | null;
   channel: { name: string; contentFormat: string | null };
@@ -120,6 +121,7 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
               @if (project.idea) { <p>Idea: {{ project.idea.title }}</p> }
               @if (project.calendar) { <p>Planned: {{ project.calendar.plannedDate.slice(0, 10) }} ({{ project.calendar.timezone }})</p> }
               @if (project.blocker) { <p class="notice">{{ project.blocker }}</p> }
+              @if (project.episodePlan || (!project.script && project.productionMode !== "VISUAL_STORY")) { <div class="notice"><h3>Guided cinematic episode</h3><p>Create and approve the story, characters, locations, screenplay and individual shots in order. Recommended for narrated stories and beginners.</p><a [routerLink]="['/channels',context.selectedChannelId(),'episode']" [queryParams]="{projectId:project.id}">{{ project.episodePlan?.handoffScriptId ? "View approved episode plan" : project.episodePlan ? "Continue guided episode" : "Start guided episode" }} →</a></div> }
               <h3>Production workflow</h3>
               <p class="notice">Visual shorts generate a moving storyboard and use the configured local video workflow or imported clips. Hybrid requires review; Automatic accepts technical validation and skips review gates.</p>
               @if (workflowError()) { <p class="error" role="alert">{{ workflowError() }}</p> }
@@ -137,7 +139,7 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
                 @if (run.status === 'WAITING_MANUAL' && run.currentStage === 'FINAL_REVIEW') {
                   @if (renderId(run, 'RENDER'); as id) {
                     <video controls preload="metadata" crossorigin="use-credentials" [src]="renderUrl(id)"></video>
-                    <a routerLink="/production" [queryParams]="{ projectId: project.id }">Open Render Studio</a>
+                    <a [routerLink]="['/channels',context.selectedChannelId(),'production']" [queryParams]="{ projectId: project.id }">Open Render Studio</a>
                   }
                   <button type="button" [disabled]="busy()" (click)="workflowAction('continue')">Approve preview and render final video</button>
                 }
@@ -145,7 +147,7 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
                   @if (renderId(run, 'FINAL_RENDER'); as id) {
                     <video controls preload="metadata" crossorigin="use-credentials" [src]="renderUrl(id)"></video>
                     <a [href]="renderUrl(id)" target="_blank" rel="noopener">Open or save final MP4</a>
-                    <a routerLink="/publishing" [queryParams]="{projectId:project.id}">SEO &amp; Publishing</a>
+                    <a [routerLink]="['/channels',context.selectedChannelId(),'publishing']" [queryParams]="{projectId:project.id}">SEO &amp; Publishing</a>
                   }
                 }
                 @if (run.status === 'WAITING_MANUAL' && run.currentStage !== 'FINAL_REVIEW'  && run.currentStage !== 'INPUT_CHANGED' && run.currentStage !== 'PUBLISHING_UNAVAILABLE') {
@@ -153,9 +155,9 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
                 }
                 @if (run.status === 'WAITING_APPROVAL') {
                   @if (run.currentStage === 'MEDIA_REVIEW') {
-                    <a routerLink="/media" [queryParams]="{ projectId: project.id }">Review media</a>
+                    <a [routerLink]="['/channels',context.selectedChannelId(),'media']" [queryParams]="{ projectId: project.id }">Review media</a>
                   } @else {
-                    <a routerLink="/approvals" [queryParams]="{ projectId: project.id }">Review script</a>
+                    <a [routerLink]="['/channels',context.selectedChannelId(),'approvals']" [queryParams]="{ projectId: project.id }">Review script</a>
                   }
                 }
                 @if (run.status === 'ACTIVE' || run.status === 'WAITING_APPROVAL' || run.status === 'WAITING_MANUAL') {
@@ -170,7 +172,7 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
                   }
                 }
               }
-              @if (workflowLoaded() && (!workflow() || workflow()?.status === 'FAILED' || workflow()?.status === 'CANCELLED' || workflow()?.status === 'COMPLETED')) {
+              @if ((!project.episodePlan || project.episodePlan.handoffScriptId) && workflowLoaded() && (!workflow() || workflow()?.status === 'FAILED' || workflow()?.status === 'CANCELLED' || workflow()?.status === 'COMPLETED')) {
                 <label>Workflow mode<select [formControl]="workflowMode">
                   <option value="MANUAL">Manual</option><option value="HYBRID">Hybrid</option><option value="AUTOMATIC">Automatic (skip quality review)</option>
                 </select></label>
@@ -179,7 +181,7 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
               @if (project.stage === 'RENDER') {
                 <p class="notice">Current assets are approved. Render Studio will verify the selected files and technical quality.</p>
               }
-              @if (!project.script) {
+              @if (!project.script && !project.episodePlan) {
                 <h3>Optional: import your own visual storyboard</h3>
                 <p>Paste an original storyboard as JSON. Each shot needs a title, duration, visual description and motion direction. Then approve it and import clips.</p>
                 <label>Visual storyboard JSON<textarea class="storyboard-json" rows="12" [formControl]="visualStoryboard"></textarea></label>
@@ -189,14 +191,14 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
                   @for (script of scripts(); track script.id) { <option [value]="script.id">{{ script.title }} · v{{ script.version }}</option> }
                 </select></label>
                 <button type="button" [disabled]="!attachScript.value || busy()" (click)="attach()">Attach script</button>
-                <a routerLink="/studio" [queryParams]="{ projectId: project.id }">Generate a script</a>
-              } @else {
+                <a [routerLink]="['/channels',context.selectedChannelId(),'studio']" [queryParams]="{ projectId: project.id }">Generate a script</a>
+              } @else if (project.script) {
                 <p>{{ project.script.productionMode === 'VISUAL_STORY' ? 'Visual storyboard' : 'Narrated script' }}: {{ project.script.title }} · v{{ project.script.version }} · {{ contentStatus(project.script.status) }}</p>
                 <div class="actions">
-                  <a routerLink="/studio" [queryParams]="{ projectId: project.id, scriptId: project.script.id }">View script</a>
-                  <a routerLink="/approvals" [queryParams]="{ projectId: project.id }">Review script</a>
-                  <a routerLink="/media" [queryParams]="{ projectId: project.id }">Review media</a>
-                  <a routerLink="/production" [queryParams]="{ projectId: project.id }">Render studio</a>
+                  <a [routerLink]="['/channels',context.selectedChannelId(),'studio']" [queryParams]="{ projectId: project.id, scriptId: project.script.id }">View script</a>
+                  <a [routerLink]="['/channels',context.selectedChannelId(),'approvals']" [queryParams]="{ projectId: project.id }">Review script</a>
+                  <a [routerLink]="['/channels',context.selectedChannelId(),'media']" [queryParams]="{ projectId: project.id }">Review media</a>
+                  <a [routerLink]="['/channels',context.selectedChannelId(),'production']" [queryParams]="{ projectId: project.id }">Render studio</a>
                 </div>
                 @if (project.stage === 'STORYBOARD') {
                   <button type="button" [disabled]="busy()" (click)="breakdown(project.script.id)">Create scenes</button>
@@ -206,7 +208,7 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
                     <strong>{{ scene.sceneNumber }}. {{ scene.title }}</strong>
                     @if (project.script.productionMode === 'VISUAL_STORY') {
                       <small>Clip: {{ scene.videoApproved ? 'Approved' : 'Import / review required' }} · {{ scene.durationSeconds }}s</small>
-                      <a routerLink="/media" [queryParams]="{ projectId: project.id }">Import or review clip</a>
+                      <a [routerLink]="['/channels',context.selectedChannelId(),'media']" [queryParams]="{ projectId: project.id }">Import or review clip</a>
                       @if (project.scriptId && project.stage === 'MEDIA_REVIEW' && !scene.videoApproved) {
                         <button type="button" [disabled]="busy()" (click)="generate(project.scriptId, scene.id, 'video')">Generate video (configured mode)</button>
                         @if (!scene.animationDirection?.startsWith('template:')) {
@@ -217,7 +219,10 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
                           <small>Quality mode needs more GPU time. Use 3-second shots for the tested 6 GB profile.</small>
                         }
                       }
-                    } @else { <small>Image: {{ scene.imageApproved ? 'Approved' : 'Needs review' }} · Voice: {{ scene.voiceApproved ? 'Approved' : 'Needs review' }}</small> }
+                    } @else { <small>Image: {{ scene.imageApproved ? 'Approved' : 'Needs review' }} · Voice: {{ scene.voiceApproved ? 'Approved' : 'Needs review' }}</small>
+                      @if(scene.shotEngine==='ltx'){<small>Cinematic clip: {{scene.videoApproved?'Approved':'Needs review'}}</small><button type="button" [disabled]="busy()" (click)="useStillMotion(project,scene)">Use stable camera motion instead</button>
+                        @if(project.scriptId && !scene.videoApproved){<button type="button" [disabled]="busy()||!scene.imageApproved" (click)="generate(project.scriptId,scene.id,'video')">Generate cinematic clip</button><a [routerLink]="['/channels',context.selectedChannelId(),'media']" [queryParams]="{projectId:project.id}">Import or review clip</a>}}
+                    }
                     @if (project.stage === 'MEDIA_REVIEW' && project.script.productionMode !== 'VISUAL_STORY') {
                       @if (!scene.imageApproved) { <button type="button" [disabled]="busy()" (click)="generate(project.script.id, scene.id, 'image')">Generate image</button> }
                       @if (!scene.voiceApproved) { <button type="button" [disabled]="busy()" (click)="generate(project.script.id, scene.id, 'voice')">Generate voice</button> }
@@ -259,7 +264,7 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
                     <article><strong>{{ source.title || 'Untitled source' }}</strong><p>{{ source.snippet }}</p><small>{{ source.verified ? 'Verified' : 'Not verified' }}</small></article>
                   } @empty { <p>No sources were recorded for the linked research.</p> }
                 } @else { <p>No channel-owned research is linked to this idea.</p> }
-                <a routerLink="/research">Open channel research</a>
+                <a [routerLink]="['/channels',context.selectedChannelId(),'research']">Open channel research</a>
               }
               @if (tab() === 'script') {
                 <h3>Project script</h3>
@@ -268,10 +273,10 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
                   @if (script.content?.summary) { <p>{{ script.content?.summary }}</p> }
                   @if(script.content?.qualityReview;as review){<p>Editorial quality: {{review.decision.replaceAll('_',' ')}}</p>}
                   @for(warning of script.content?.qualityWarnings??[];track $index){<p class="error">{{warning}}</p>}
-                  <a routerLink="/studio" [queryParams]="{ projectId: project.id, scriptId: script.id }">Open project script</a>
-                  <a routerLink="/approvals" [queryParams]="{ projectId: project.id }">Review script</a>
+                  <a [routerLink]="['/channels',context.selectedChannelId(),'studio']" [queryParams]="{ projectId: project.id, scriptId: script.id }">Open project script</a>
+                  <a [routerLink]="['/channels',context.selectedChannelId(),'approvals']" [queryParams]="{ projectId: project.id }">Review script</a>
                 } @else {
-                  <p>No script is linked.</p><a routerLink="/studio" [queryParams]="{ projectId: project.id }">Generate a project script</a>
+                  <p>No script is linked.</p><a [routerLink]="['/channels',context.selectedChannelId(),'studio']" [queryParams]="{ projectId: project.id }">Generate a project script</a>
                 }
               }
               @if (tab() === 'characters') {
@@ -280,7 +285,7 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
                   <article><strong>{{ character.name }}</strong><small>{{ contentStatus(character.status) }}</small></article>
                 } @empty { <p>No characters are linked to these scenes.</p> }
                 @if (project.missingCharacterReferences) { <p class="error">{{ project.missingCharacterReferences }} character reference(s) are invalid or unavailable in this channel.</p> }
-                <a routerLink="/characters">Open channel character library</a>
+                <a [routerLink]="['/channels',context.selectedChannelId(),'characters']">Open channel character library</a>
               }
               @if (tab() === 'storyboard') {
                 <h3>Project scenes</h3>
@@ -325,7 +330,7 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
                 @for (scene of project.scenes; track scene.id) {
                   <article><strong>{{ scene.sceneNumber }}. {{ scene.title }}</strong>@if (project.script?.productionMode === 'VISUAL_STORY') {
                       <small>Clip: {{ scene.videoApproved ? 'Approved' : 'Import / review required' }} · {{ scene.durationSeconds }}s</small>
-                      <a routerLink="/media" [queryParams]="{ projectId: project.id }">Import or review clip</a>
+                      <a [routerLink]="['/channels',context.selectedChannelId(),'media']" [queryParams]="{ projectId: project.id }">Import or review clip</a>
                       @if (project.scriptId && project.stage === 'MEDIA_REVIEW' && !scene.videoApproved) {
                         <button type="button" [disabled]="busy()" (click)="generate(project.scriptId, scene.id, 'video')">Generate video (configured mode)</button>
                         @if (!scene.animationDirection?.startsWith('template:')) {
@@ -336,16 +341,19 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
                           <small>Quality mode needs more GPU time. Use 3-second shots for the tested 6 GB profile.</small>
                         }
                       }
-                    } @else { <small>Image: {{ scene.imageApproved ? 'Approved' : 'Needs review' }} · Voice: {{ scene.voiceApproved ? 'Approved' : 'Needs review' }}</small> }</article>
+                    } @else { <small>Image: {{ scene.imageApproved ? 'Approved' : 'Needs review' }} · Voice: {{ scene.voiceApproved ? 'Approved' : 'Needs review' }}</small>
+                      @if(scene.shotEngine==='ltx'){<small>Cinematic clip: {{scene.videoApproved?'Approved':'Needs review'}}</small><button type="button" [disabled]="busy()" (click)="useStillMotion(project,scene)">Use stable camera motion instead</button>
+                        @if(project.scriptId && !scene.videoApproved){<button type="button" [disabled]="busy()||!scene.imageApproved" (click)="generate(project.scriptId,scene.id,'video')">Generate cinematic clip</button><a [routerLink]="['/channels',context.selectedChannelId(),'media']" [queryParams]="{projectId:project.id}">Import or review clip</a>}}
+                    }</article>
                 } @empty { <p>Create scenes before generating media.</p> }
-                @if (project.scriptId) { <a routerLink="/media" [queryParams]="{ projectId: project.id }">Open project media</a> }
+                @if (project.scriptId) { <a [routerLink]="['/channels',context.selectedChannelId(),'media']" [queryParams]="{ projectId: project.id }">Open project media</a> }
               }
               @if (tab() === 'preview') {
                 <h3>Project renders</h3>
                 @for (render of project.renders; track render.id) {
                   <article><strong>{{ render.title }}</strong><small>{{ render.format }} · {{ renderLabel(render.status) }}</small>@if (render.errorMessage) { <p class="error">{{ render.errorMessage }}</p> }</article>
                 } @empty { <p>No renders have been created for this project.</p> }
-                @if (project.scriptId) { <a routerLink="/production" [queryParams]="{ projectId: project.id }">Open project renders</a> }
+                @if (project.scriptId) { <a [routerLink]="['/channels',context.selectedChannelId(),'production']" [queryParams]="{ projectId: project.id }">Open project renders</a> }
               }
               @if (tab() === 'timeline') {
                 <h3>Shot order</h3>
@@ -358,8 +366,8 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
                 } @empty { <p>Create a storyboard to see the shot order.</p> }
                 <button type="button" (click)="tab.set('storyboard')">Edit storyboard</button>
               }
-              @if (tab() === 'seo') { <h3>SEO &amp; Thumbnail</h3><p>SEO is generated from the current final render, script and research.</p><a routerLink="/publishing" [queryParams]="{projectId:project.id}">Review SEO and thumbnail</a> }
-              @if (tab() === 'publishing') { <h3>Publishing</h3><p>Connect your YouTube channel and choose private upload or scheduled publication.</p><a routerLink="/publishing" [queryParams]="{projectId:project.id}">Open publishing workflow</a> }
+              @if (tab() === 'seo') { <h3>SEO &amp; Thumbnail</h3><p>SEO is generated from the current final render, script and research.</p><a [routerLink]="['/channels',context.selectedChannelId(),'publishing']" [queryParams]="{projectId:project.id}">Review SEO and thumbnail</a> }
+              @if (tab() === 'publishing') { <h3>Publishing</h3><p>Connect your YouTube channel and choose private upload or scheduled publication.</p><a [routerLink]="['/channels',context.selectedChannelId(),'publishing']" [queryParams]="{projectId:project.id}">Open publishing workflow</a> }
             } @else { <p>Select a video project.</p> }
           </section>
         </div>
@@ -427,7 +435,7 @@ export class VideoProjectsPageComponent {
   private sceneOriginal: { sceneTitle: string; durationSeconds: number; narration: string; visualDescription: string; animationDirection: string; characterIds: string[] } | null = null;
   readonly form = this.fb.nonNullable.group({
     title: ['', [Validators.required, Validators.maxLength(200)]],
-    ideaId: [''], calendarId: [''], scriptId: [''], productionMode: this.fb.nonNullable.control<'VISUAL_STORY' | 'NARRATED_STORY'>('VISUAL_STORY'),
+    ideaId: [''], calendarId: [''], scriptId: [''], productionMode: this.fb.nonNullable.control<'VISUAL_STORY' | 'NARRATED_STORY'>('NARRATED_STORY'),
   });
   readonly editForm = this.fb.nonNullable.group({
     title: ['', [Validators.required, Validators.maxLength(200)]],
@@ -707,6 +715,15 @@ export class VideoProjectsPageComponent {
   removeUnavailableSceneCharacters(): void {
     const available = new Set(this.channelCharacters().map(character => character.id));
     this.sceneForm.controls.characterIds.setValue(this.sceneForm.controls.characterIds.value.filter(id => available.has(id)));
+  }
+
+  useStillMotion(project: ProjectDetail, scene: Scene): void {
+    const channelId=this.context.selectedChannelId(),scriptId=project.scriptId;
+    if(!channelId||!scriptId||!project.script||this.busy()||!window.confirm('Use the approved image and narration instead of LTX for this shot? The script will require approval again; unchanged approved assets are retained.'))return;
+    this.error.set('');this.busy.set(true);
+    this.http.patch(`${this.base(channelId)}/scripts/${scriptId}/scenes/${scene.id}`,{shotEngine:'still-motion',expectedScriptVersion:project.script.version},
+      {withCredentials:true,headers:new HttpHeaders({'X-CSRF-Token':this.context.csrfToken()})})
+      .pipe(finalize(()=>this.busy.set(false))).subscribe({next:()=>this.load(channelId,false,project.id),error:e=>this.error.set(e.error?.message??'Could not switch shot engine')});
   }
 
   saveScene(): void {

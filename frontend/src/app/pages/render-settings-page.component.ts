@@ -6,7 +6,7 @@ import {finalize} from 'rxjs';
 import {ChannelContextService} from '../channel-context.service';
 interface Config {music:string|null;musicVolume:number;cue:string|null;cueVolume:number;licensed:boolean;captions:boolean;transition:string;animateStills:boolean}
 @Component({standalone:true,imports:[ReactiveFormsModule,RouterLink],template:`
-<div class="page"><h1>Editing preferences</h1><a routerLink="/production">Back to Render Studio</a>
+<div class="page"><h1>Editing preferences</h1><a [routerLink]="['/channels',context.selectedChannelId(),'production']">Back to Render Studio</a>
 @if(!context.selectedChannelId()){<p>Select a channel.</p>}@else{
 <section><h2>Channel render settings</h2><p>These settings are frozen at preview creation and reused for the final render. Changes only affect new previews.</p>
 @if(error()){<p role="alert" class="error">{{error()}}</p>}

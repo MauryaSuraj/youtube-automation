@@ -19,7 +19,7 @@ export class PiperVoiceProvider implements NeuralVoiceGenerationProvider {
     if (process.env.PIPER_HTTP_URL?.trim()) {
       try { const model = await this.remoteModel();
         if (normalizeVoiceLanguage(model.language) !== 'hi-IN') throw new Error('Remote voice is not Hindi');
-        return { status: 'healthy', detail: 'Local CPU neural voice: '+model.model };
+        return { status: 'healthy', detail: 'Local CPU neural voice: '+model.model+' · available: '+model.voices.join(', ') };
       } catch (error) { return { status: 'unhealthy', detail: error instanceof Error ? error.message : String(error) }; }
     }
     const executable = process.env.PIPER_EXECUTABLE_PATH;
@@ -78,7 +78,10 @@ export class PiperVoiceProvider implements NeuralVoiceGenerationProvider {
 
     const executable = process.env.PIPER_EXECUTABLE_PATH!;
     const remote = process.env.PIPER_HTTP_URL?.trim();
-    const model = remote ? (await this.remoteModel()).model : request.voiceModelPath ?? process.env.PIPER_VOICE_MODEL_PATH!;
+    const info=remote?await this.remoteModel():undefined;
+    const voice=request.speaker??'default';
+    if((info&&!info.voices.includes(voice))||(!remote&&voice!=='default'))throw new ServiceUnavailableException('Voice '+voice+' is not installed. Start the multi-voice Piper service with the downloaded Hindi models.');
+    const model = info ? (voice==='default'?info.model:voice+'.onnx') : request.voiceModelPath ?? process.env.PIPER_VOICE_MODEL_PATH!;
     const storageRoot =
       process.env.MEDIA_STORAGE_PATH ?? path.resolve(process.cwd(), '../storage');
     const relativePath = `channels/shared/audio/${randomUUID()}.wav`;
@@ -87,7 +90,7 @@ export class PiperVoiceProvider implements NeuralVoiceGenerationProvider {
 
     try {
       if (remote) {
-        const response = await fetch(remote.replace(/\/$/, '')+'/synthesize', {method:'POST', headers:{'Content-Type':'application/json'},body:JSON.stringify({text:request.text}),signal:AbortSignal.timeout(180_000)});
+        const response = await fetch(remote.replace(/\/$/, '')+'/synthesize', {method:'POST', headers:{'Content-Type':'application/json'},body:JSON.stringify({text:request.text,voice}),signal:AbortSignal.timeout(180_000)});
         if (!response.ok || !response.headers.get('content-type')?.startsWith('audio/wav')) throw new ServiceUnavailableException('Local Piper synthesis failed');
         const buffer=Buffer.from(await response.arrayBuffer());
         if(buffer.length<44||buffer.length>50*1024*1024||buffer.toString('ascii',0,4)!=='RIFF'||buffer.toString('ascii',8,12)!=='WAVE')throw new ServiceUnavailableException('Piper returned invalid WAV audio');
@@ -108,12 +111,12 @@ export class PiperVoiceProvider implements NeuralVoiceGenerationProvider {
     };
   }
 
-  private async remoteModel(): Promise<{language:string;model:string}> {
+  async remoteModel(): Promise<{language:string;model:string;voices:string[]}> {
     const response=await fetch(process.env.PIPER_HTTP_URL!.trim().replace(/\/$/, '')+'/health',{signal:AbortSignal.timeout(5000)});
     if(!response.ok)throw new Error('Local Piper service unavailable');
-    const value=await response.json() as {language?:unknown;model?:unknown};
+    const value=await response.json() as {language?:unknown;model?:unknown;voices?:unknown};
     if(typeof value.language!=='string'||typeof value.model!=='string')throw new Error('Invalid Piper health response');
-    return {language:value.language,model:value.model};
+    return {language:value.language,model:value.model,voices:Array.isArray(value.voices)?value.voices.filter((v):v is string=>typeof v==='string'):['default']};
   }
 
   private runPiper(

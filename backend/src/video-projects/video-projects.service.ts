@@ -1,3 +1,4 @@
+import { episodeShot } from '../episode/episode-shot';
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { isUUID } from 'class-validator';
@@ -108,9 +109,10 @@ export class VideoProjectsService {
   async attachScript(ownerId: string, channelId: string, projectId: string, scriptId: string) {
     try {
       return await this.prisma.$transaction(async (transaction) => {
-        const project = await transaction.videoProject.findFirst({ where: { id: projectId, ownerId, channelId } });
+        const project = await transaction.videoProject.findFirst({ where: { id: projectId, ownerId, channelId }, include:{episodePlan:{select:{handoffScriptId:true}}} });
         if (!project) throw new NotFoundException('Video project not found');
         if (project.scriptId === scriptId) return project;
+        if(project.episodePlan)throw new ConflictException('Complete the guided episode studio before attaching a script');
         if (project.scriptId) throw new ConflictException('This project already has a script');
         const script = await transaction.script.findFirst({ where: { id: scriptId, ownerId, channelId }, select: { id: true, productionMode: true } });
         if (!script) throw new NotFoundException('Script not found');
@@ -188,6 +190,7 @@ export class VideoProjectsService {
       where: { id: projectId, ownerId, channelId, channel: { ownerId } },
       include: {
         channel: { select: { name: true, contentFormat: true } },
+        episodePlan: { select: { handoffScriptId:true } },
         calendar: { select: { id: true, title: true, plannedDate: true, timezone: true, ownerId: true, channelId: true } },
       },
     });
@@ -214,7 +217,7 @@ export class VideoProjectsService {
         })
       : null;
     if (!project.scriptId) {
-      return { ...project, calendar, idea, research, script: null, stage: 'SCRIPT', blocker: 'Attach a script to continue.', scenes: [], characters: [], missingCharacterReferences: 0, mediaJobs: [], renders: [] };
+      return { ...project, calendar, idea, research, script: null, stage: 'SCRIPT', blocker: project.episodePlan ? 'Complete the guided episode studio before starting production.' : 'Develop your episode or attach a script to continue.', scenes: [], characters: [], missingCharacterReferences: 0, mediaJobs: [], renders: [] };
     }
     const script = await this.prisma.script.findFirst({
       where: { id: project.scriptId, ownerId, channelId },
@@ -260,6 +263,7 @@ export class VideoProjectsService {
         id: scene.id, revision, sceneNumber: scene.sceneNumber, title: scene.sceneTitle,
         narration: scene.narration, visualDescription: scene.visualDescription, durationSeconds: scene.durationSeconds,
         characterIds: scene.characterIds, animationDirection: scene.animationDirection,
+        shotEngine: episodeShot(script.content,scene.id)?.engine,
         imageApproved: approved('SCENE_IMAGE'), voiceApproved: approved('VOICE_AUDIO'), videoApproved: approved('SCENE_VIDEO'),
       };
     });
@@ -281,7 +285,7 @@ export class VideoProjectsService {
     } else if (!sceneStates.length) {
       stage = 'STORYBOARD';
       blocker = 'Create scenes from the approved script.';
-    } else if (sceneStates.some((scene) => script.productionMode === 'VISUAL_STORY' ? !scene.videoApproved : !scene.imageApproved || !scene.voiceApproved)) {
+    } else if (sceneStates.some((scene) => script.productionMode === 'VISUAL_STORY' ? !scene.videoApproved : !scene.imageApproved || !scene.voiceApproved || (scene.shotEngine==='ltx'&&!scene.videoApproved))) {
       stage = 'MEDIA_REVIEW';
       blocker = 'Provide and approve the current ' + mediaRequirement(script.productionMode) + ' for every scene.';
     }

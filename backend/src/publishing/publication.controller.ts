@@ -22,8 +22,8 @@ export class PublicationController {
   }
   @Get('youtube/oauth/callback')
   async callback(@CurrentUser() user: AuthenticatedUser, @Query('state') state: string, @Query('code') code: string, @Res() res: Response) {
-    await this.youtube.finish(user.id, state, code);
-    res.redirect('http://localhost:4200/publishing?connected=true');
+    const { channelId } = await this.youtube.finish(user.id, state, code);
+    res.redirect('http://localhost:4200/channels/'+encodeURIComponent(channelId)+'/publishing?connected=true');
   }
   @Post('channels/:channelId/youtube/disconnect')
   disconnect(@CurrentUser() user: AuthenticatedUser, @Param('channelId', ParseUUIDPipe) channelId: string) {

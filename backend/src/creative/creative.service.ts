@@ -1,3 +1,8 @@
+import { characterFields, parseCharacterProfile, requireCompleteSheet } from './character-sheet';
+import * as path from 'node:path';
+import { sceneRevision } from '../common/production-prerequisites';
+import { reusedAssetMetadata } from '../episode/asset-reuse';
+import { episodeShot } from '../episode/episode-shot';
 import {
   BadRequestException,
   ConflictException,
@@ -17,122 +22,70 @@ export class CreativeService {
 
   async characters(ownerId: string, channelId: string) {
     await this.ensureChannel(ownerId, channelId);
-    return this.prisma.character.findMany({
+    const characters=await this.prisma.character.findMany({
       where: { ownerId, channelId },
-      include: { versions: { include: { assets: true }, orderBy: { version: 'desc' } } },
+      include: { versions: { include: { assets: {where:{kind:{not:{startsWith:'archived:'}}}} }, orderBy: { version: 'desc' } } },
       orderBy: { name: 'asc' },
     });
+    const reviews=characters.length?await this.prisma.approval.findMany({where:{ownerId,entityType:'CHARACTER',entityId:{in:characters.map(c=>c.id)}},orderBy:{createdAt:'desc'}}):[];
+    return characters.map(c=>({...c,versions:c.versions.map(v=>({...v,review:reviews.find(a=>a.entityId===c.id&&a.version===v.version)??null}))}));
   }
 
-  async createCharacter(ownerId: string, channelId: string, dto: CreateCharacterDto) {
-    await this.ensureChannel(ownerId, channelId);
-    return this.prisma.$transaction(async (transaction) => {
-      const character = await transaction.character.create({
-        data: {
-          ownerId,
-          channelId,
-          name: dto.name.trim(),
-          description: dto.description.trim(),
-          status: dto.status ?? 'DRAFT',
-        },
-      });
-      await transaction.characterVersion.create({
-        data: {
-          characterId: character.id,
-          version: 1,
-          ageDescription: dto.ageDescription ?? 'Fictional character',
-          appearance: dto.appearance ?? 'Not specified',
-          clothing: dto.clothing ?? 'Not specified',
-          hairstyle: dto.hairstyle ?? 'Not specified',
-          skinTone: dto.skinTone ?? 'Not specified',
-          personality: dto.personality ?? dto.description,
-          voiceProfile: (dto.voiceProfile ?? {}) as Prisma.JsonObject,
-          expressions: (dto.expressions ?? []) as Prisma.JsonArray,
-          poses: (dto.poses ?? []) as Prisma.JsonArray,
-          approved: false,
-        },
-      });
-      await transaction.approval.create({
-        data: {
-          ownerId,
-          entityId: character.id,
-          entityType: 'CHARACTER',
-          status: 'PENDING',
-          version: 1,
-        },
-      });
-      return transaction.character.findUnique({
-        where: { id: character.id },
-        include: { versions: { include: { assets: true }, orderBy: { version: 'desc' } } },
-      });
-    });
+  private versionData(dto:CreateCharacterDto){
+    // The structured profile is the source of truth, with old independent fields preserved for legacy clients.
+    if(dto.profile){
+      const profile=parseCharacterProfile(dto.profile);
+      return {...characterFields(profile),profile:profile as Prisma.InputJsonObject};
+    }
+    return {ageDescription:dto.ageDescription??'Not specified',appearance:dto.appearance??'Not specified',
+      clothing:dto.clothing??'Not specified',hairstyle:dto.hairstyle??'Not specified',skinTone:dto.skinTone??'Not specified',
+      personality:dto.personality??'Not specified',voiceProfile:(dto.voiceProfile??{}) as Prisma.JsonObject,
+      expressions:(dto.expressions??[]) as Prisma.JsonArray,poses:(dto.poses??[]) as Prisma.JsonArray,profile:{}};
   }
 
-  async newCharacterVersion(
-    ownerId: string,
-    channelId: string,
-    characterId: string,
-    dto: CreateCharacterDto,
-  ) {
-    await this.ensureOwnedCharacter(ownerId, channelId, characterId);
-    return this.prisma.$transaction(async (transaction) => {
-      const latest = await transaction.characterVersion.findFirst({
-        where: { characterId },
-        orderBy: { version: 'desc' },
-        select: { version: true },
+  async createCharacter(ownerId:string,channelId:string,dto:CreateCharacterDto){
+    await this.ensureChannel(ownerId,channelId);
+    const data=this.versionData(dto);
+    try{
+      return await this.prisma.$transaction(async tx=>{
+        const character=await tx.character.create({data:{ownerId,channelId,name:dto.name.trim(),description:dto.description.trim(),status:'DRAFT'}});
+        await tx.characterVersion.create({data:{...data,characterId:character.id,version:1,approved:false}});
+        await tx.approval.create({data:{ownerId,entityId:character.id,entityType:'CHARACTER',status:'PENDING',version:1}});
+        return tx.character.findUnique({where:{id:character.id},include:{versions:{include:{assets:true},orderBy:{version:'desc'}}}});
       });
-      const version = (latest?.version ?? 0) + 1;
-      const created = await transaction.characterVersion.create({
-        data: {
-          characterId,
-          version,
-          ageDescription: dto.ageDescription ?? 'Fictional character',
-          appearance: dto.appearance ?? 'Not specified',
-          clothing: dto.clothing ?? 'Not specified',
-          hairstyle: dto.hairstyle ?? 'Not specified',
-          skinTone: dto.skinTone ?? 'Not specified',
-          personality: dto.personality ?? dto.description,
-          voiceProfile: (dto.voiceProfile ?? {}) as Prisma.JsonObject,
-          expressions: (dto.expressions ?? []) as Prisma.JsonArray,
-          poses: (dto.poses ?? []) as Prisma.JsonArray,
-          approved: false,
-        },
-      });
-      await transaction.approval.create({
-        data: {
-          ownerId,
-          entityId: characterId,
-          entityType: 'CHARACTER',
-          status: 'PENDING',
-          version,
-        },
-      });
-      return created;
-    });
+    }catch(error){
+      if(error instanceof Prisma.PrismaClientKnownRequestError&&error.code==='P2002')throw new ConflictException('A character with this name exists; edit the existing character instead.');
+      throw error;
+    }
   }
 
-  async addCharacterAsset(
-    ownerId: string,
-    channelId: string,
-    characterId: string,
-    version: number,
-    dto: CharacterAssetDto,
-  ) {
-    await this.ensureOwnedCharacter(ownerId, channelId, characterId);
-    this.validateRelativeAssetPath(dto.relativePath);
-    const characterVersion = await this.prisma.characterVersion.findFirst({
-      where: { characterId, version },
-    });
-    if (!characterVersion) throw new NotFoundException('Character version not found');
-    return this.prisma.characterAsset.create({
-      data: {
-        characterVersionId: characterVersion.id,
-        kind: dto.kind,
-        relativePath: dto.relativePath,
-        mimeType: dto.mimeType,
-        metadata: (dto.metadata ?? {}) as Prisma.JsonObject,
-      },
-    });
+  async newCharacterVersion(ownerId:string,channelId:string,characterId:string,dto:CreateCharacterDto){
+    const data=this.versionData(dto);
+    try{
+      return await this.prisma.$transaction(async tx=>{
+        const character=await tx.character.findFirst({where:{id:characterId,ownerId,channelId},include:{versions:{orderBy:{version:'desc'},take:1}}});
+        if(!character)throw new NotFoundException('Character not found');
+        if(character.status==='ARCHIVED')throw new BadRequestException('Archived characters cannot be edited');
+        const latest=character.versions[0];if(!latest)throw new ConflictException('Character has no version');
+        if(dto.expectedVersion!==undefined&&dto.expectedVersion!==latest.version)throw new ConflictException('Character changed; refresh before editing');
+        // Fence in-flight image operations and close superseded pending reviews, keeping approved history immutable.
+        await tx.characterVersion.update({where:{id:latest.id},data:{sheetRevision:{increment:1}}});
+        await tx.approval.updateMany({where:{ownerId,entityId:characterId,entityType:'CHARACTER',status:'PENDING'},data:{status:'CHANGES_REQUESTED',comments:'Superseded by a new revision',reviewedAt:new Date()}});
+        const created=await tx.characterVersion.create({data:{...data,characterId,version:latest.version+1,approved:false}});
+        const hasApproved=await tx.characterVersion.count({where:{characterId,approved:true}});
+        await tx.character.update({where:{id:characterId},data:{name:dto.name.trim(),description:dto.description.trim(),status:hasApproved?'ACTIVE':'DRAFT'}});
+        await tx.approval.create({data:{ownerId,entityId:characterId,entityType:'CHARACTER',status:'PENDING',version:created.version}});
+        return created;
+      },{isolationLevel:Prisma.TransactionIsolationLevel.Serializable});
+    }catch(error){
+      if(error instanceof Prisma.PrismaClientKnownRequestError&&['P2002','P2034'].includes(error.code))throw new ConflictException('Character was changed or this name exists; refresh and retry.');
+      throw error;
+    }
+  }
+
+  async addCharacterAsset(ownerId:string,channelId:string,characterId:string,_version:number,_dto:CharacterAssetDto){
+    await this.ensureOwnedCharacter(ownerId,channelId,characterId);
+    throw new BadRequestException('Use the Character Studio image upload or generation endpoints; arbitrary storage paths cannot be attached.');
   }
 
   async sceneBreakdown(
@@ -246,14 +199,32 @@ export class CreativeService {
     if (dto.characterIds?.length) {
       await this.validateCharacterIds(ownerId, channelId, dto.characterIds);
     }
-    const { expectedScriptVersion, ...changes } = dto;
-    if (!Object.keys(changes).length) return scene;
+    const { expectedScriptVersion, shotEngine, ...changes } = dto;
+    if (!Object.keys(changes).length && !shotEngine) return scene;
     try {
       return await this.prisma.$transaction(async (transaction) => {
         const script = await transaction.script.findFirst({ where: { id: scriptId, ownerId, channelId } });
         if (!script) throw new NotFoundException('Script not found');
         if (expectedScriptVersion !== undefined && script.version !== expectedScriptVersion) {
           throw new ConflictException('The script changed while editing; refresh the project and try again');
+        }
+        const cinematic = episodeShot(script.content, sceneId);
+        if(shotEngine&&!cinematic)throw new BadRequestException('Still-motion fallback is only available for guided episode shots');
+        const currentScene=cinematic?await transaction.scriptScene.findFirst({where:{id:sceneId,scriptId,ownerId,channelId}}):scene;
+        if(!currentScene)throw new NotFoundException('Scene not found');
+        if(cinematic && changes.narration!==undefined && cinematic.speech?.some(s=>s.speaker!=='narrator') && changes.narration!==currentScene.narration)
+          throw new BadRequestException('Dialogue is speaker-locked; change the creative plan in a new episode rather than losing speaker assignment.');
+        if (cinematic) {
+          if(changes.dialogues!==undefined)throw new BadRequestException('Dialogue and speaker assignments are locked to the approved screenplay.');
+          if(changes.visualDescription!==undefined&&changes.imagePrompt===undefined)changes.imagePrompt=changes.visualDescription;
+          if(changes.narration!==undefined&&changes.subtitleText===undefined)changes.subtitleText=changes.narration;
+          if (changes.characterIds !== undefined && JSON.stringify(changes.characterIds) !== JSON.stringify(currentScene.characterIds)) {
+            throw new BadRequestException('The cast is pinned to the approved episode. Develop a new episode to change it.');
+          }
+          if (changes.durationSeconds !== undefined && (!Number.isInteger(changes.durationSeconds) || changes.durationSeconds < 1 ||
+              changes.durationSeconds > ((shotEngine??cinematic.engine) === 'ltx' ? 5 : 30))) {
+            throw new BadRequestException('Shot duration must fit its approved animation engine (1–5s LTX, 1–30s still motion).');
+          }
         }
         if (script.productionMode === 'VISUAL_STORY') {
           if ((changes.narration !== undefined && changes.narration !== '') ||
@@ -269,6 +240,7 @@ export class CreativeService {
             throw new BadRequestException('Visual description and motion direction must contain at least 10 characters');
           }
         }
+        const beforeScenes=cinematic?await transaction.scriptScene.findMany({where:{scriptId,ownerId,channelId}}):[];
         const updated = await transaction.scriptScene.update({
           where: { id: sceneId },
           data: {
@@ -292,6 +264,11 @@ export class CreativeService {
             dialogues, characterIds, backgroundDescription, visualDescription, cameraDirection,
             animationDirection, soundEffects, subtitleText, imagePrompt, continuityNotes }) => ({
             id, sceneNumber, sceneTitle, durationSeconds, narration,
+            ...(episodeShot(previous,id)?{episodeShot:{
+              ...episodeShot(previous,id),
+              ...(id===sceneId&&shotEngine?{engine:shotEngine}:{}),
+              ...(id===sceneId&&changes.narration!==undefined&&changes.narration!==currentScene.narration?{speech:changes.narration.trim()?[{speaker:'narrator',text:changes.narration}]:[]}:{}),
+            } as unknown as Prisma.InputJsonObject}:{}),
             dialogues: dialogues as Prisma.InputJsonValue, characterIds, backgroundDescription,
             visualDescription, cameraDirection, animationDirection,
             soundEffects: soundEffects as Prisma.InputJsonValue, subtitleText, imagePrompt, continuityNotes,
@@ -302,6 +279,17 @@ export class CreativeService {
           where: { id: scriptId },
           data: { version, status: 'DRAFT', content: snapshot },
         });
+        if(cinematic){
+          const oldRevisions=new Map(beforeScenes.map(s=>[s.id,sceneRevision(s)]));
+          const newRevisions=new Map(scenes.map(s=>[s.id,sceneRevision(s)]));
+          const assets=await transaction.mediaAsset.findMany({where:{ownerId,channelId,scriptId,status:'READY',kind:{in:['SCENE_IMAGE','VOICE_AUDIO','SCENE_VIDEO']}}});
+          for(const asset of assets){
+            if(!asset.sceneId||!asset.relativePath||!oldRevisions.has(asset.sceneId)||!newRevisions.has(asset.sceneId))continue;
+            if(shotEngine&&asset.sceneId===sceneId&&asset.kind==='SCENE_VIDEO')continue;
+            const metadata=reusedAssetMetadata(asset.metadata,script.version,version,oldRevisions.get(asset.sceneId)!,newRevisions.get(asset.sceneId)!);
+            if(metadata)await transaction.mediaAsset.update({where:{id:asset.id},data:{metadata}});
+          }
+        }
         await transaction.scriptVersion.create({
           data: { scriptId, version, content: snapshot, modelName: script.modelName, promptId: script.promptId },
         });
@@ -348,18 +336,23 @@ export class CreativeService {
       where: { id: approvalId, ownerId },
     });
     if (!approval) throw new NotFoundException('Approval not found');
+    if (!['APPROVED','CHANGES_REQUESTED','REJECTED'].includes(dto.status)) throw new BadRequestException('Choose approve or request changes');
     if (approval.status !== 'PENDING') {
       throw new BadRequestException('Approval has already been reviewed');
     }
     return this.prisma.$transaction(async (transaction) => {
-      const reviewed = await transaction.approval.update({
+      if(approval.entityType==='CHARACTER'){
+        const character=await transaction.character.findFirst({where:{id:approval.entityId,ownerId},include:{versions:{orderBy:{version:'desc'},take:1,include:{assets:true}}}});
+        const latest=character?.versions[0];
+        if(!character||!latest||latest.version!==approval.version||latest.approved)throw new ConflictException('This character revision is not current; open Character Studio');
+        if(dto.status==='APPROVED')await requireCompleteSheet(process.env.MEDIA_STORAGE_PATH??path.resolve(process.cwd(),'../storage'),latest.profile,latest.assets);
+        const fence=await transaction.characterVersion.updateMany({where:{id:latest.id,approved:false,sheetRevision:latest.sheetRevision},data:{sheetRevision:{increment:1}}});
+        if(!fence.count)throw new ConflictException('Character sheet changed while reviewing; refresh');
+      }
+      const pending=await transaction.approval.updateMany({where:{id:approvalId,ownerId,status:'PENDING'},data:{status:dto.status,reviewerId:ownerId,comments:dto.comments,reviewedAt:new Date()}});
+      if(!pending.count)throw new ConflictException('Approval changed; refresh');
+      const reviewed = await transaction.approval.findUnique({
         where: { id: approvalId },
-        data: {
-          status: dto.status,
-          reviewerId: ownerId,
-          comments: dto.comments,
-          reviewedAt: new Date(),
-        },
       });
       if (approval.entityType === 'CHARACTER' && dto.status === 'APPROVED') {
         await transaction.character.update({
@@ -379,7 +372,7 @@ export class CreativeService {
         if (!updated.count) throw new BadRequestException('This script version is no longer current');
       }
       return reviewed;
-    });
+    },{isolationLevel:Prisma.TransactionIsolationLevel.Serializable});
   }
 
   async scriptVersions(ownerId: string, channelId: string, scriptId: string) {

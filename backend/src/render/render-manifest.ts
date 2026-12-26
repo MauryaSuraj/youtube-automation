@@ -1,3 +1,4 @@
+import { episodeShot } from '../episode/episode-shot';
 import { ConflictException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { z } from 'zod';
@@ -16,26 +17,32 @@ type Asset = { id: string; sceneId: string | null; kind: string; relativePath: s
 /** Assets must be in newest-first order for new previews. A final must use the exact approved preview assets. */
 export function selectRenderManifest(
   scenes: Array<{ id: string; revision: string }>, assets: Asset[], scriptVersion: number,
-  mode?: string, preview?: RenderManifest,
+  mode?: string, preview?: RenderManifest, content?:unknown,
 ): RenderManifest {
-  const kinds = requiredMediaKinds(mode);
+  const kindsFor = (id:string)=>requiredMediaKinds(mode,episodeShot(content,id)?.engine);
   if (preview && (preview.length !== scenes.length || preview.some((row, index) =>
-    row.sceneId !== scenes[index].id || row.revision !== scenes[index].revision || row.assets.length !== kinds.length))) {
+    row.sceneId !== scenes[index].id || row.revision !== scenes[index].revision || row.assets.length !== kindsFor(row.sceneId).length))) {
     throw new ConflictException('Preview scene inputs changed; restart the workflow and review a new preview');
   }
-  return scenes.map((scene, index) => ({
+  return scenes.map((scene, index) => {
+    let selectedImageId: string | undefined;
+    const cinematic = episodeShot(content,scene.id)?.engine === "ltx";
+    return ({
     sceneId: scene.id,
     revision: scene.revision,
-    assets: kinds.map(kind => {
+    assets: kindsFor(scene.id).map(kind => {
       const previewId = preview?.[index].assets.find(asset => asset.kind === kind)?.id;
       const asset = assets.find(candidate =>
         (!preview || (previewId !== undefined && candidate.id === previewId)) &&
         candidate.sceneId === scene.id && candidate.kind === kind && Boolean(candidate.relativePath) &&
-        isApprovedAsset(candidate.metadata, scriptVersion, scene.revision));
+        isApprovedAsset(candidate.metadata, scriptVersion, scene.revision) &&
+        (!cinematic || kind !== "SCENE_VIDEO" || !candidate.metadata || typeof candidate.metadata !== "object" || Array.isArray(candidate.metadata) ||
+          !candidate.metadata.referenceImageAssetId || candidate.metadata.referenceImageAssetId === selectedImageId));
       if (!asset) throw new ConflictException(preview
         ? 'A preview asset is unavailable or no longer approved; restart and review a new preview'
-        : 'Approve the current ' + mediaRequirement(mode) + ' for every scene before rendering');
+        : cinematic && kind === 'SCENE_VIDEO' ? 'Approve a video clip generated from the selected shot image (or import an approved clip)' : 'Approve the current ' + mediaRequirement(mode) + ' for every scene before rendering');
+      if(kind === 'SCENE_IMAGE') selectedImageId = asset.id;
       return { id: asset.id, kind };
     }),
-  }));
+  }); });
 }

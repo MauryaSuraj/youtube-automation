@@ -1,0 +1,168 @@
+import { Component, computed, effect, inject, signal } from '@angular/core';
+import { HttpClient, HttpErrorResponse, HttpHeaders } from '@angular/common/http';
+import { FormsModule } from '@angular/forms';
+import { ActivatedRoute, RouterLink } from '@angular/router';
+import { toSignal } from '@angular/core/rxjs-interop';
+import { firstValueFrom } from 'rxjs';
+import { ChannelContextService } from '../channel-context.service';
+import { VideoProjectContextService } from '../video-project-context.service';
+import { EpisodeFieldEditorComponent } from './episode-field-editor.component';
+
+const stages=[
+  {id:'story',label:'Story & plot',desc:'Develop the ending, rules and clues, then expand an ordered plot in smaller local AI passes before writing dialogue.',action:'Develop story'},
+  {id:'characters',label:'Characters',desc:'Create a cast with consistent faces, clothing, personality and voice direction.',action:'Create character bible'},
+  {id:'environments',label:'Locations',desc:'Define recurring environments, lighting and important props.',action:'Create environment bible'},
+  {id:'screenplay',label:'Screenplay',desc:'Write each plot scene in order, including narration and spoken dialogue.',action:'Write scene'},
+  {id:'shots',label:'Storyboard',desc:'Break each scene into camera shots, with timing, movement, references and audio cues.',action:'Plan shots'}
+] as const;
+type Stage=typeof stages[number]['id'];
+interface Reference {approved:boolean;sha256:string;libraryVersionId?:string}
+interface Plan {projectId:string; revision:number;brief:{premise:string;genre:string;durationSeconds:number;style:string;language:string;aspectRatio:string};content:Record<string,any>;approvedStages:string[];references:Record<string,Reference>;handoffScriptId:string|null}
+interface Project {projectId:string;title:string;language:string;aspectRatio:string;targetDuration:number;scriptId:string|null;productionMode:string;plan:Plan|null}
+@Component({standalone:true,imports:[FormsModule,RouterLink,EpisodeFieldEditorComponent],template:`
+<div class="episode">
+  <a class="back" [routerLink]="['/channels',context.selectedChannelId(),'video-projects']" [queryParams]="{projectId:projectId()}">← Back to video project</a>
+  <header><div><h1>Guided episode studio</h1><p>Develop an original story, approve its creative assets, then send the shots to production.</p></div><button class="secondary" (click)="reload()" [disabled]="busy()">Refresh</button></header>
+  @if(error()){<div class="error" role="alert">{{error()}}</div>}
+  @if(message()){<div class="notice" role="status" aria-live="polite">{{message()}}</div>}
+  @if(!context.selectedChannelId()){<div class="panel">Select a channel to begin. <a routerLink="/channels">Choose channel</a></div>}
+  @else if(!projectId()){<div class="panel">Open a video project first. <a [routerLink]="['/channels',context.selectedChannelId(),'video-projects']">View projects</a></div>}
+  @else if(project();as p){
+    <h2 class="project-title">{{p.title}}</h2>
+    @if(!plan()){
+      @if(p.scriptId||p.productionMode!=='NARRATED_STORY'){
+        <div class="panel"><h2>Start with a new narrated project</h2><p>This project has a script or uses silent animation. Existing projects are preserved. Create a narrated video project without a script to use the guided studio.</p><a [routerLink]="['/channels',context.selectedChannelId(),'video-projects']">Return to projects</a></div>
+      }@else{
+        <section class="panel brief"><h2>Tell us about your episode</h2><p>You can begin with just an idea. No technical prompt or JSON is required.</p>
+          <label>Story idea<textarea rows="5" [(ngModel)]="brief.premise" placeholder="A passenger waiting for the last train discovers a platform missing from the station map."></textarea></label>
+          <div class="two"><label>Genre<input [(ngModel)]="brief.genre" list="genres"><datalist id="genres"><option value="Psychological horror"><option value="Mystery"><option value="Animated adventure"><option value="Moral story"></datalist></label>
+            <label>Target duration (seconds)<input type="number" min="15" max="1800" [(ngModel)]="brief.durationSeconds"></label></div>
+          <label>Visual style<textarea rows="2" [(ngModel)]="brief.style"></textarea></label>
+          <small>Language: {{p.language}} · Format: {{p.aspectRatio}} (from channel settings)</small>
+          <button class="primary" [disabled]="busy()||!brief.premise.trim()||!brief.genre.trim()||!brief.style.trim()" (click)="start()">Start developing episode</button>
+        </section>
+      }
+    }@else if(plan();as ep){
+      @if(ep.handoffScriptId){
+        <section class="panel success"><h2>Episode sent to production</h2><p>The approved story and its shots are now linked to the existing video project. Start the hybrid workflow there to generate, review and render media.</p>
+          <a class="primary link" [routerLink]="['/channels',context.selectedChannelId(),'video-projects']" [queryParams]="{projectId:p.projectId}">Continue to production</a>
+          <a class="secondary link" [routerLink]="['/channels',context.selectedChannelId(),'media']" [queryParams]="{projectId:p.projectId}">Review or regenerate shot assets</a>
+        </section>
+      }
+      <div class="progress"><strong>{{ep.approvedStages.length}} of 5 creative steps approved</strong><progress [value]="ep.approvedStages.length" max="5"></progress><small>Target {{ep.brief.durationSeconds}} seconds · revision {{ep.revision}}</small></div>
+      <div class="workspace"><nav aria-label="Creative production steps">
+        @for(step of steps;track step.id;let i=$index){
+          <button [class.active]="stage()===step.id" [disabled]="busy()||!accessible(step.id)" (click)="select(step.id)">
+            <span class="number">{{ep.approvedStages.includes(step.id)?'✓':i+1}}</span><span><strong>{{step.label}}</strong><small>{{ep.approvedStages.includes(step.id)?'Approved':accessible(step.id)?'Ready to work':'Complete previous step'}}</small></span>
+          </button>
+        }
+        <div class="next"><strong>Next: production</strong><small>Generate assets, review, edit and render.</small></div>
+      </nav>
+      <section class="panel step">
+        <h2>{{selectedStep().label}}</h2><p>{{selectedStep().desc}}</p>
+        @if(!ep.handoffScriptId){
+          @if(!ep.approvedStages.includes(stage())){
+            <label>Optional creative direction<textarea rows="2" [(ngModel)]="direction" placeholder="For example: darker atmosphere, more natural conversations"></textarea></label>
+            @if(stage()==='screenplay'||stage()==='shots'){
+              <label>Plot scene<select [(ngModel)]="sceneId">@for(s of ep.content['story']?.scenes||[];track s.id){<option [value]="s.id">{{s.id}} — {{s.title}} ({{s.durationSeconds}}s)</option>}</select></label>
+              <div class="actions"><button class="primary" (click)="generate(false)" [disabled]="busy()||dirty()||!sceneId">{{selectedStep().action}}</button><button class="secondary" (click)="generate(true)" [disabled]="busy()||dirty()">Generate remaining scenes</button></div>
+              <small>{{(ep.content[stage()]||[]).length}} / {{ep.content['story']?.scenes?.length||0}} scenes drafted. Each scene is saved separately.</small>
+            }@else{<button class="primary" (click)="generate(false)" [disabled]="busy()||dirty()">{{selectedStep().action}} with AI</button>}
+            @if(draft()===null){<button class="secondary" [disabled]="busy()" (click)="blank()">Enter manually</button>}
+          }@else{
+            <div class="notice">Approved. Changing this step requires reviewing its dependent steps again.</div>
+            <button class="secondary" [disabled]="busy()" (click)="editApproved()">Edit approved step</button>
+          }
+        }
+        @if(draft()!==null){
+          @if(stage()==='screenplay'||stage()==='shots'){
+            <details><summary>Reference IDs from the approved bibles</summary><div class="ids">@for(c of ep.content['characters']||[];track c.id){<span>{{c.id}} · {{c.name}}</span>}@for(e of ep.content['environments']||[];track e.id){<span>{{e.id}} · {{e.name}}</span>}</div></details>
+          }
+          <episode-editor [field]="stage()==='shots'?'shotGroups':stage()" [value]="draft()" [readonly]="busy()||!!ep.handoffScriptId||(ep.approvedStages.includes(stage())&&!editingApproved())" (changed)="dirty.set(true)"/>
+          @if(!ep.handoffScriptId){
+            <div class="actions"><button class="secondary" (click)="save()" [disabled]="busy()||!dirty()">Save changes</button>
+              @if(!ep.approvedStages.includes(stage())){<button class="primary" (click)="approve()" [disabled]="busy()||dirty()">Approve and continue</button>}
+              @if(dirty()){<button class="secondary" (click)="select(stage(),true)" [disabled]="busy()">Discard unsaved changes</button>}
+            </div>
+          }
+        }
+        @if(!ep.handoffScriptId){
+        <details class="advanced"><summary>Import structured story or stage data (advanced)</summary><p>Paste a JSON stage from a previous project or another writing tool. Review before approving.</p><textarea rows="5" [(ngModel)]="importText" placeholder="Paste valid JSON"></textarea><button class="secondary" (click)="importDraft()" [disabled]="busy()||!importText.trim()||ep.approvedStages.includes(stage())&&!editingApproved()">Load into editor</button></details>
+        }
+        @if((stage()==='characters'||stage()==='environments')&&ep.content[stage()]){
+          <h3>Visual reference images</h3><p>For recurring characters, create and approve a dual-reference character sheet in <a [routerLink]="['/channels',context.selectedChannelId(),'characters']">Character Studio</a>, then link it below. Alternatively, generate or upload one reference for each character or location and approve it. The reference is used directly for single-character or empty-location shots. For group shots, import an approved picture in Media. Choose a local Hindi voice for each character.</p>
+          @if(stage()==='characters'&&!ep.handoffScriptId){<div class="actions"><button class="secondary" [disabled]="busy()||dirty()" (click)="loadLibrary()">Refresh approved character sheets</button></div>}
+          <div class="references">@for(item of ep.content[stage()];track item.id){
+            <article><h4>{{item.name}} <small>{{item.id}}</small></h4>
+              @if(stage()==='characters'&&ep.references[refKey(item.id)]?.libraryVersionId){<span class="good">Linked approved character sheet</span>}
+              @if(stage()==='characters'&&!ep.handoffScriptId&&library().length){<label>Reuse approved sheet<select [ngModel]="libraryChoice[item.id]||''" (ngModelChange)="libraryChoice[item.id]=$event" [disabled]="busy()||dirty()"><option value="">Choose a character revision</option>@for(option of library();track option.id){<option [value]="option.id">{{option.label}}</option>}</select></label><button class="secondary" [disabled]="busy()||dirty()||!libraryChoice[item.id]" (click)="useLibrary(item.id)">Link character sheet</button>}
+              @if(ep.references[refKey(item.id)];as ref){<img [src]="fileUrl(refKey(item.id),ep.revision)" crossorigin="use-credentials" alt="Reference for {{item.name}}"><span [class.good]="ref.approved">{{ref.approved?'Approved reference':'Needs review'}}</span>}
+              @else{<div class="placeholder">No reference yet</div>}
+              @if(!ep.handoffScriptId){
+                <div class="actions"><button class="secondary" (click)="generateReference(refKey(item.id))" [disabled]="busy()||dirty()">Generate image</button><label class="upload">Upload image<input type="file" accept="image/png,image/jpeg" [disabled]="busy()||dirty()" (change)="uploadReference(refKey(item.id),$event)"></label></div>
+                @if(ep.references[refKey(item.id)]){<button class="primary" [disabled]="busy()" (click)="reviewReference(refKey(item.id),!ep.references[refKey(item.id)].approved)">{{ep.references[refKey(item.id)].approved?'Revoke approval':'Approve reference'}}</button>}
+              }
+            </article>
+          }</div>
+        }
+      </section></div>
+      @if(!ep.handoffScriptId){
+        <section class="panel completion"><h2>Ready for production?</h2>
+          <p>Approve the five creative steps and the reference images used in the storyboard. The approved shots become the project’s existing media production units.</p>
+          <button class="primary" [disabled]="busy()||dirty()||ep.approvedStages.length!==5" (click)="handoff()">Send approved episode to production</button>
+        </section>
+      }
+    }
+  }@else if(!error()){<div class="panel">Loading episode workspace…</div>}
+</div>
+`,styles:[`
+.episode{max-width:1440px;margin:0 auto;padding:24px 32px 40px;color:#172039}.back{color:#5348bd;font-size:13px;text-decoration:none}header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:14px 0 20px}h1{font-size:29px;margin:0 0 6px}h2{font-size:21px;margin:0 0 10px}h3{font-size:17px;margin-top:24px}h4{margin:0 0 8px}.project-title{margin:16px 0;color:#334155}p,small{color:#64748b;line-height:1.5}p{margin:0 0 14px}.panel,.progress,nav{background:white;border:1px solid #e0e6ef;border-radius:14px;padding:20px}.brief{max-width:740px;display:grid;gap:14px}.two{display:grid;grid-template-columns:1fr 1fr;gap:12px}label{display:grid;gap:6px;font-size:13px;font-weight:600;color:#354256}input,textarea,select{box-sizing:border-box;width:100%;padding:10px;border:1px solid #cbd5e1;border-radius:8px;font:inherit;color:#172039;background:#fff}textarea{resize:vertical}button,.link{font:inherit;font-size:13px;font-weight:650;padding:10px 15px;border-radius:8px;cursor:pointer;text-decoration:none;display:inline-block}.primary{background:#6156d9;color:white;border:1px solid #6156d9}.secondary{background:#fff;color:#45536b;border:1px solid #d1dae6}.primary:disabled,.secondary:disabled,nav button:disabled{opacity:.48;cursor:not-allowed}.workspace{display:grid;grid-template-columns:245px minmax(0,1fr);gap:16px;margin-top:16px;align-items:start}nav{position:sticky;top:12px;padding:10px;display:grid;gap:6px}nav button{border:1px solid transparent;background:#fff;display:flex;align-items:center;text-align:left;gap:10px;color:#172039;padding:12px}nav button.active{background:#f0edff;border-color:#bfb7ff}nav button small,nav .next small{display:block;font-size:11px}.number{width:26px;height:26px;flex:0 0 26px;border-radius:50%;background:#ede9fe;color:#5146be;display:grid;place-items:center}.next{padding:12px;border-top:1px solid #e2e8f0}.progress{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.progress progress{flex:1;min-width:140px;accent-color:#6156d9;height:13px}.step{display:grid;gap:12px}.actions{display:flex;gap:8px;flex-wrap:wrap}.error,.notice{padding:12px 14px;border-radius:9px;margin-bottom:12px;font-size:14px;white-space:pre-wrap}.error{background:#fff1f2;color:#991b1b;border:1px solid #fecdd3}.notice{background:#eef2ff;color:#3730a3}.success{border-color:#a7e7c2;background:#f0fdf4}.references{display:grid;grid-template-columns:repeat(auto-fill,minmax(205px,1fr));gap:12px}.references article{border:1px solid #e2e8f0;border-radius:10px;padding:12px;display:grid;gap:8px}.references img,.placeholder{width:100%;aspect-ratio:1;object-fit:cover;border-radius:8px;background:#e2e8f0}.placeholder{display:grid;place-items:center;color:#64748b}.good{color:#157347}.upload{display:block;font-size:12px;cursor:pointer;color:#5146be}.upload input{padding:4px;font-size:12px;max-width:180px}.ids{display:flex;flex-wrap:wrap;gap:7px}.ids span{background:#f0f2f7;border-radius:6px;padding:5px 7px;font-size:12px}.advanced{border-top:1px solid #e2e8f0;padding-top:14px}.advanced summary,summary{cursor:pointer;color:#45536b;font-weight:600}.completion{margin-top:16px}.link{margin:4px 6px 4px 0}@media(max-width:850px){.episode{padding:16px}.workspace{grid-template-columns:1fr}nav{position:static;display:flex;overflow:auto}nav button{min-width:155px}.next{display:none}.two{grid-template-columns:1fr}header{align-items:start}h1{font-size:23px}}
+`]})
+export class EpisodePageComponent{
+  readonly context=inject(ChannelContextService);private readonly projectContext=inject(VideoProjectContextService);
+  private readonly http=inject(HttpClient);private readonly route=inject(ActivatedRoute);
+  private readonly params=toSignal(this.route.queryParamMap,{initialValue:this.route.snapshot.queryParamMap});
+  readonly projectId=computed(()=>this.params().get('projectId')??'');
+  readonly project=signal<Project|null>(null);readonly plan=signal<Plan|null>(null);readonly stage=signal<Stage>('story');
+  readonly draft=signal<any>(null);readonly dirty=signal(false);readonly editingApproved=signal(false);
+  readonly error=signal('');readonly message=signal('');readonly busy=signal(false);readonly steps=stages;
+  readonly selectedStep=computed(()=>stages.find(s=>s.id===this.stage())!);
+  direction='';sceneId='';importText='';private generation=0;readonly library=signal<{id:string;label:string}[]>([]);libraryChoice:Record<string,string>={};
+  brief={premise:'',genre:'Psychological horror',durationSeconds:60,style:'Cinematic Indian atmosphere, realistic illustrated characters, natural lighting, no text'};
+  constructor(){effect(()=>{const channel=this.context.selectedChannelId(),id=this.projectId();const token=++this.generation;this.project.set(null);this.plan.set(null);this.library.set([]);this.libraryChoice={};this.error.set('');this.message.set('');this.busy.set(false);if(channel&&id)void this.load(token)})}
+  private url(){return 'http://localhost:3000/api/v1/channels/'+this.context.selectedChannelId()+'/video-projects/'+this.projectId()+'/episode'}
+  private async load(token=this.generation){
+    try{const p=await firstValueFrom(this.http.get<Project>(this.url(),{withCredentials:true}));if(token!==this.generation)return;
+      this.project.set(p);this.plan.set(p.plan);this.projectContext.select(this.context.selectedChannelId()!,p.projectId,p.title);
+      this.brief.premise=p.title;this.brief.durationSeconds=p.targetDuration||60;this.select(stages.find(s=>!p.plan?.approvedStages.includes(s.id))?.id??'shots',true);
+    }catch(e){if(token===this.generation)this.error.set(this.err(e))}
+  }
+  reload(){if(this.dirty()&&!window.confirm('Discard unsaved changes and refresh?'))return;void this.load()}
+  accessible(s:Stage){return stages.slice(0,stages.findIndex(x=>x.id===s)).every(x=>this.plan()?.approvedStages.includes(x.id))}
+  select(s:Stage,force=false){if(!force&&this.dirty()&&!window.confirm('Discard unsaved edits?'))return;
+    this.stage.set(s);this.draft.set(this.plan()?.content[s]===undefined?null:structuredClone(this.plan()!.content[s]));this.dirty.set(false);this.editingApproved.set(false);this.importText='';
+    this.sceneId=this.plan()?.content['story']?.scenes?.[0]?.id??'';if(s==='characters')void this.loadLibrary();
+  }
+  private err(e:unknown){const x=e as HttpErrorResponse;return Array.isArray(x.error?.message)?x.error.message.join('; '):x.error?.message||x.message||'Request failed. Please retry.'}
+  private async action<T>(label:string,fn:()=>Promise<T>,onDone:(result:T)=>void){if(this.busy())return;const token=this.generation;this.busy.set(true);this.error.set('');this.message.set(label);
+    try{const response=await fn();if(token===this.generation){onDone(response);this.message.set('Saved.')}}catch(e){if(token===this.generation){this.error.set(this.err(e));this.message.set('')}}finally{if(token===this.generation)this.busy.set(false)}}
+  private post<T=Plan>(suffix:string,body:unknown){return firstValueFrom(this.http.post<T>(this.url()+suffix,body,{withCredentials:true,headers:new HttpHeaders({'X-CSRF-Token':this.context.csrfToken()})}))}
+  private apply(p:Plan){this.plan.set(p);this.select(this.stage(),true)}
+  start(){const p=this.project();if(!p)return;void this.action('Starting episode…',()=>this.post('',{...this.brief,language:p.language,aspectRatio:p.aspectRatio}),plan=>this.apply(plan))}
+  blank(){this.draft.set(this.stage()==='story'?{title:this.project()?.title||'',logline:'',treatment:'',ending:'',rules:[],clues:[],scenes:[]}:[]);this.dirty.set(true)}
+  importDraft(){try{this.draft.set(JSON.parse(this.importText));this.dirty.set(true);this.error.set('')}catch{this.error.set('Invalid JSON. Check the imported content.')}}
+  editApproved(){if(window.confirm('Changing this approved step removes its dependent drafts and approvals. Continue?')){this.editingApproved.set(true);this.dirty.set(true)}}
+  save(){const p=this.plan();if(!p)return;void this.action('Saving your edits…',()=>this.post('/stages/'+this.stage()+'/save',{revision:p.revision,data:this.draft(),resetLater:this.editingApproved()}),v=>this.apply(v))}
+  approve(){const p=this.plan();if(!p)return;void this.action('Approving this step…',()=>this.post('/stages/'+this.stage()+'/approve',{revision:p.revision}),v=>{this.plan.set(v);this.select(stages.find(s=>!v.approvedStages.includes(s.id))?.id??this.stage(),true)})}
+  generate(all:boolean){const p=this.plan();if(!p)return;const stage=this.stage(),token=this.generation;const sceneIds=(stage==='screenplay'||stage==='shots')?(all?(p.content['story']?.scenes||[]).filter((s:any)=>!(p.content[stage]||[]).some((v:any)=>v.sceneId===s.id)).map((s:any)=>s.id):[this.sceneId]):[undefined];
+    void this.action('Generating a draft with the configured local AI model…',async()=>{let current=p;for(const id of sceneIds){if(token!==this.generation)return current;this.message.set(id?'Generating '+id+'… Completed work is saved.':stage==='story'?'Generating story foundation, ordered outline and small scene groups. Long episodes can take several minutes; no partial draft is saved.':'Generating draft…');current=await this.post('/stages/'+stage+'/generate',{revision:current.revision,sceneId:id,instructions:this.direction});if(token===this.generation)this.apply(current)}return current},v=>this.apply(v))}
+  async loadLibrary(){const token=this.generation,ch=this.context.selectedChannelId();if(!ch)return;try{const data=await firstValueFrom(this.http.get<any[]>('http://localhost:3000/api/v1/channels/'+ch+'/characters',{withCredentials:true}));if(token!==this.generation)return;this.library.set(data.flatMap(c=>c.versions.filter((v:any)=>v.approved&&v.assets.some((a:any)=>a.kind==='sheet')&&v.assets.filter((a:any)=>['three-quarter','profile','back','fear','anger','pose'].includes(a.kind)&&a.metadata?.review==='APPROVED'&&a.metadata?.sourceWardrobeId===v.assets.find((r:any)=>r.kind==='front')?.id&&!!a.metadata?.sourceWardrobeId).length===6).map((v:any)=>({id:v.id,label:c.name+' · v'+v.version}))));}catch(e){if(token===this.generation)this.error.set(this.err(e))}}
+  useLibrary(id:string){const p=this.plan(),versionId=this.libraryChoice[id];if(!p||!versionId||this.dirty())return;const resetLater=p.approvedStages.includes('characters');if(resetLater&&!window.confirm('Linking a character changes the cast and removes later drafts and approvals. Continue?'))return;void this.action('Linking the approved sheet…',()=>this.post('/characters/use-library',{revision:p.revision,characterId:id,versionId,resetLater}),v=>this.apply(v))}
+  refKey(id:string){return (this.stage()==='characters'?'character:':'environment:')+id}
+  fileUrl(key:string,revision:number){return this.url()+'/references/'+encodeURIComponent(key)+'/file?v='+revision}
+  generateReference(key:string){const p=this.plan();if(p)void this.action('Generating reference image. This may take several minutes…',()=>this.post('/references/'+encodeURIComponent(key)+'/generate',{revision:p.revision}),v=>this.apply(v))}
+  uploadReference(key:string,event:Event){const p=this.plan(),file=(event.target as HTMLInputElement).files?.[0];if(!p||!file)return;const body=new FormData();body.append('revision',String(p.revision));body.append('file',file);void this.action('Uploading reference…',()=>this.post('/references/'+encodeURIComponent(key)+'/upload',body),v=>this.apply(v))}
+  reviewReference(key:string,approved:boolean){const p=this.plan();if(p)void this.action('Saving reference review…',()=>this.post('/references/'+encodeURIComponent(key)+'/review',{revision:p.revision,approved}),v=>this.apply(v))}
+  handoff(){const p=this.plan();if(!p||!window.confirm('Send this approved episode to production? The creative plan will be locked and editing can continue in the project workspace.'))return;
+    void this.action('Preparing the production project…',()=>this.post<{scriptId:string}>('/handoff',{revision:p.revision}),()=>void this.load())}
+}

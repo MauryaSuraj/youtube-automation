@@ -15,6 +15,7 @@ interface OllamaGenerateResponse {
   prompt_eval_count?: number;
   eval_count?: number;
   total_duration?: number;
+  done_reason?: string;
 }
 
 @Injectable()
@@ -150,6 +151,7 @@ export class OllamaTextProvider implements TextGenerationProvider {
         promptTokens: data.prompt_eval_count ?? 0,
         completionTokens: data.eval_count ?? 0,
         durationMs: Date.now() - startedAt,
+        ...(typeof data.done_reason==='string'?{doneReason:data.done_reason}:{}),
       };
     }, 'ollama');
   }

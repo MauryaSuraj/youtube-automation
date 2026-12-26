@@ -14,6 +14,10 @@ manually operate each module in isolation. A configured provider is not proof
 of artistic quality; validate a real video on the target laptop before
 unattended or public publishing.
 
+## Guided cinematic episode studio
+
+For narrated stories, start a new narrated project and follow the [Guided cinematic episode studio](docs/CinematicEpisodeStudio.md): story, character and environment bibles, screenplay, shot storyboard, approved references, and connected production. Before starting an episode, follow the [cinematic quality setup](docs/CinematicQualitySetup.md) for Hindi voices and reference conditioning.
+
 ## Requirements
 
 - Docker Desktop with the WSL 2 engine enabled
@@ -412,3 +416,10 @@ docker compose down -v              # DELETES database, Redis, model and ComfyUI
 - Ollama base URL: `http://ollama:11434`
 
 Do not use `localhost` as the hostname from another container; use the Compose service name.
+
+### Channel workspace and dual-reference cinematic character testing
+
+Open **My Channels**, choose a workspace, then use the channel-specific tools.
+See [Channel workspace acceptance](docs/ChannelWorkspaceAcceptance.md) and
+[Character Studio](docs/CharacterStudio.md) for the safe Docker update, model
+setup, automated checks and the first 30-second pilot.

@@ -1,9 +1,16 @@
+import { CharacterStudioService } from './character-studio.service';
+import { FileInterceptor } from '@nestjs/platform-express';
+import { Response } from 'express';
 import {
   Body,
   Controller,
   Get,
   Param,
   ParseIntPipe,
+  ParseUUIDPipe,
+  Res,
+  UseInterceptors,
+  UploadedFile,
   Patch,
   Post,
   Query,
@@ -23,7 +30,7 @@ import { ReviewApprovalDto } from './dto/approval.dto';
 @Controller({ path: '', version: '1' })
 @UseGuards(SessionGuard)
 export class CreativeController {
-  constructor(private readonly creative: CreativeService) {}
+  constructor(private readonly creative: CreativeService,private readonly studio:CharacterStudioService) {}
 
   @Get('channels/:channelId/characters')
   characters(
@@ -50,6 +57,33 @@ export class CreativeController {
     @Body() dto: CreateCharacterDto,
   ) {
     return this.creative.newCharacterVersion(user.id, channelId, characterId, dto);
+  }
+
+  @Post('channels/:channelId/characters/draft-profile')
+  draftProfile(@CurrentUser() u:AuthenticatedUser,@Param('channelId',ParseUUIDPipe)c:string,@Body() body:unknown){
+    return this.studio.draft(u.id,c,body);
+  }
+  @Post('channels/:channelId/characters/:id/versions/:version/views/:view/generate')
+  generateView(@CurrentUser()u:AuthenticatedUser,@Param('channelId',ParseUUIDPipe)c:string,@Param('id',ParseUUIDPipe)i:string,@Param('version',ParseIntPipe)v:number,@Param('view')view:string,@Body()body:unknown){
+    return this.studio.generate(u.id,c,i,v,view,body);
+  }
+  @Post('channels/:channelId/characters/:id/versions/:version/views/:view/upload')
+  @UseInterceptors(FileInterceptor('file',{limits:{fileSize:15*1024*1024,files:1,fields:1,parts:3}}))
+  uploadView(@CurrentUser()u:AuthenticatedUser,@Param('channelId',ParseUUIDPipe)c:string,@Param('id',ParseUUIDPipe)i:string,@Param('version',ParseIntPipe)v:number,@Param('view')view:string,@Body('revision')revision:string,@UploadedFile()f?:{buffer:Buffer}){
+    return this.studio.upload(u.id,c,i,v,view,revision,f?.buffer);
+  }
+  @Post('channels/:channelId/characters/:id/versions/:version/views/:view/review')
+  reviewView(@CurrentUser()u:AuthenticatedUser,@Param('channelId',ParseUUIDPipe)c:string,@Param('id',ParseUUIDPipe)i:string,@Param('version',ParseIntPipe)v:number,@Param('view')view:string,@Body()body:unknown){
+    return this.studio.review(u.id,c,i,v,view,body);
+  }
+  @Post('channels/:channelId/characters/:id/versions/:version/compile-sheet')
+  compile(@CurrentUser()u:AuthenticatedUser,@Param('channelId',ParseUUIDPipe)c:string,@Param('id',ParseUUIDPipe)i:string,@Param('version',ParseIntPipe)v:number,@Body()body:unknown){
+    return this.studio.compile(u.id,c,i,v,body);
+  }
+  @Get('channels/:channelId/characters/:id/assets/:assetId/file')
+  async assetFile(@CurrentUser()u:AuthenticatedUser,@Param('channelId',ParseUUIDPipe)c:string,@Param('id',ParseUUIDPipe)i:string,@Param('assetId',ParseUUIDPipe)a:string,@Res()res:Response){
+    const {file,mime}=await this.studio.file(u.id,c,i,a);
+    res.setHeader('X-Content-Type-Options','nosniff');res.type(mime).sendFile(file);
   }
 
   @Post('channels/:channelId/characters/:characterId/versions/:version/assets')

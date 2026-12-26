@@ -1,3 +1,10 @@
+import { selectShotReference } from '../episode/shot-reference';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { generateEpisodeVoice } from './episode-voice';
+import { SpeechSchema } from '../episode/speech';
+import { episodeShot } from '../episode/episode-shot';
+import { writeSilentShot } from './silent-shot';
 import {
   BadRequestException,
   ConflictException,
@@ -36,6 +43,10 @@ interface ImageJobPayload extends Prisma.InputJsonObject {
   width: number;
   height: number;
   characterReferencePaths: string[];
+  requireReference?: boolean;
+  referenceHashes?: Prisma.InputJsonObject;
+  freshReference?: boolean;
+  selectedCharacterView?: string;
   promptInstructions?: string;
   promptModel?: string;
   seed?: number;
@@ -44,6 +55,8 @@ interface ImageJobPayload extends Prisma.InputJsonObject {
 }
 
 interface VoiceJobPayload extends Prisma.InputJsonObject {
+  silenceSeconds?: number;
+  speech?: Prisma.InputJsonArray;
   assetId: string;
   text: string;
   language: string;
@@ -61,6 +74,7 @@ interface VideoJobPayload extends Prisma.InputJsonObject {
   characterReferencePaths?:string[];
   templateShot?:Prisma.InputJsonObject;
   videoPreset?: VideoPreset;
+  aspectRatio?:'16:9'|'9:16';
   referenceImageAssetId?: string;
   referenceImageSha256?: string;
   negativePrompt: string;
@@ -124,7 +138,9 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
   async requestSceneVideo(ownerId: string, channelId: string, scriptId: string, sceneId: string, workflowClaim?: WorkflowMediaClaim, requestedPreset?: VideoPreset) {
     if (!this.videoConfigured() && !this.imageProvider.videoConfigured(requestedPreset)) throw new BadRequestException('Configure the local video provider, or import an MP4 clip');
     const { scene, script } = await this.ensureScene(ownerId, channelId, scriptId, sceneId);
-    if (script.productionMode !== 'VISUAL_STORY' || !scene.animationDirection?.trim()) {
+    const cinematic = episodeShot(script.content, scene.id);
+    if(cinematic&&scene.characterIds.length>1)throw new BadRequestException('For group shots, import a reviewed clip or use stable still-camera motion.');
+    if ((script.productionMode !== 'VISUAL_STORY' && cinematic?.engine !== 'ltx') || !scene.animationDirection?.trim()) {
       throw new BadRequestException('A visual story with a motion direction is required');
     }
     const templateShot=decodeTemplateShot(scene.animationDirection,scene.durationSeconds);
@@ -136,6 +152,8 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
       throw new BadRequestException('Bundled LTX presets support shots up to 5 seconds; use 3-second shots for the validated laptop profile');
     }
     const provider=templateShot?'cpu-template':'comfyui-video';
+    const ratio=cinematic? (script.content as {episode?:{brief?:{aspectRatio?:string}}}).episode?.brief?.aspectRatio:undefined;
+    const aspectRatio=ratio==='16:9'||ratio==='9:16'?ratio:undefined;
     const revision = sceneRevision(scene);
     if (workflowClaim && (revision !== workflowClaim.sceneRevision || script.version !== workflowClaim.scriptVersion)) {
       throw new ConflictException('Workflow inputs changed');
@@ -143,11 +161,11 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     const guide=(script.content as {characterGuide?:string})?.characterGuide;
     const identity=typeof guide==='string'?' Character guide: '+guide:'';
     const initialImagePrompt = (scene.imagePrompt || scene.visualDescription)+identity;
-    const characters=scene.characterIds.length?await this.prisma.character.findMany({where:{ownerId,channelId,id:{in:scene.characterIds}},include:{versions:{where:{approved:true},orderBy:{version:'desc'},take:1,include:{assets:true}}}}):[];
-    const characterReferencePaths=characters.flatMap(c=>c.versions[0]?.assets??[]).filter(a=>a.relativePath).map(a=>a.relativePath);
+    const characters=scene.characterIds.length?await this.prisma.character.findMany({where:{ownerId,channelId,id:{in:scene.characterIds}},include:{versions:{where:{approved:true,...(cinematic?{id:{in:cinematic.characterVersionIds}}:{})},orderBy:{version:'desc'},take:1,include:{assets:true}}}}):[];
+    const characterReferencePaths=characters.flatMap(c=>c.versions[0]?.assets??[]).filter(a=>a.kind==='reference'&&a.relativePath).map(a=>a.relativePath);
 
     let referenceImage: { referenceImageAssetId: string; referenceImageSha256: string } | undefined;
-    if (videoPreset === 'fast' || videoPreset === 'quality') {
+    if (videoPreset === 'fast' || videoPreset === 'quality' || cinematic) {
       const images = await this.prisma.mediaAsset.findMany({
         where: { ownerId, channelId, scriptId, sceneId, kind: 'SCENE_IMAGE', status: 'READY' },
         orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
@@ -164,18 +182,46 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
       }
     }
 
-    const prompt = scene.visualDescription + identity + '. Motion: ' + scene.animationDirection +
-      '. Consistent character appearance, natural motion, clear anatomy, cinematic vertical framing.';
+    if(cinematic && !referenceImage) throw new BadRequestException('Approve the shot reference image before generating its cinematic video clip');
+    const prompt = scene.visualDescription + identity + (cinematic
+      ? '. Preserve the exact approved initial frame and character identity. Very subtle camera movement only, restrained atmospheric motion, stable faces and hands, no walking, gestures, talking or body deformation.'
+      : '. Motion: ' + scene.animationDirection + '. Consistent character appearance, natural motion, clear anatomy, cinematic framing.');
     const negativePrompt = 'deformed faces, fused bodies, duplicate limbs, text, watermark, flicker, jitter';
     return this.dispatchMediaJob<VideoJobPayload>({
       ownerId, channelId, scriptId, sceneId, queueName: 'video-generation', jobType: 'scene-video',
-      inputKey: JSON.stringify({ revision, version: script.version, provider, videoPreset, referenceImage }),
+      inputKey: JSON.stringify({ revision, version: script.version, provider, videoPreset, referenceImage,aspectRatio }),
       assetData: { ownerId, channelId, scriptId, sceneId, kind: 'SCENE_VIDEO', status: 'PENDING', providerName: provider,
         metadata: { scriptVersion: script.version, sceneRevision: revision, ...(videoPreset?{videoPreset}:{}), ...referenceImage } },
-      payload: assetId => ({ assetId, prompt, initialImagePrompt, ...(videoPreset?{videoPreset}:{}), ...referenceImage, negativePrompt, characterReferencePaths, ...(templateShot?{templateShot}:{}), durationSeconds: scene.durationSeconds,
+      payload: assetId => ({ assetId, prompt, initialImagePrompt, ...(videoPreset?{videoPreset}:{}),...(aspectRatio?{aspectRatio}:{}), ...referenceImage, negativePrompt, characterReferencePaths, ...(templateShot?{templateShot}:{}), durationSeconds: scene.durationSeconds,
         scriptVersion: script.version, sceneRevision: revision }),
       backoff: 30000, workflowClaim, maxAttempts: 2,
     });
+  }
+
+  async importSceneImage(ownerId:string,channelId:string,scriptId:string,sceneId:string,buffer?:Buffer){
+    if(!buffer?.length||buffer.length>10*1024*1024)throw new BadRequestException('Choose a PNG/JPEG under 10 MB');
+    const png=buffer.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10]));
+    const jpg=buffer[0]===255&&buffer[1]===216&&buffer[2]===255;
+    if(!png&&!jpg)throw new BadRequestException('Only PNG/JPEG images are accepted');
+    const {scene,script}=await this.ensureScene(ownerId,channelId,scriptId,sceneId);
+    if(!episodeShot(script.content,scene.id))throw new BadRequestException('Image import is available for guided episode shots');
+    const revision=sceneRevision(scene),root=process.env.MEDIA_STORAGE_PATH??path.resolve(process.cwd(),'../storage');
+    const relativePath='imports/'+ownerId+'/'+channelId+'/'+randomUUID()+'.png',dest=path.join(root,relativePath),input=dest+'.upload';
+    await fs.mkdir(path.dirname(dest),{recursive:true});await fs.writeFile(input,buffer,{flag:'wx',mode:0o600});
+    try{
+      const {stdout}=await promisify(execFile)('ffprobe',['-v','error','-select_streams','v:0','-show_entries','stream=width,height,codec_name','-of','json',input],{timeout:10000,maxBuffer:65536});
+      const info=JSON.parse(stdout).streams?.[0];
+      if(!info||!['png','mjpeg'].includes(info.codec_name)||info.width<16||info.height<16||info.width>4096||info.height>4096)throw new BadRequestException('Image must be PNG/JPEG, 16–4096 pixels');
+      await promisify(execFile)('ffmpeg',['-v','error','-xerror','-i',input,'-frames:v','1','-c:v','png',dest],{timeout:15000,maxBuffer:65536});
+      const sha256=createHash('sha256').update(await fs.readFile(dest)).digest('hex');
+      return await this.prisma.$transaction(async tx=>{
+        const latest=await requireApprovedScript(tx,ownerId,channelId,scriptId);
+        const current=await tx.scriptScene.findFirst({where:{id:sceneId,scriptId,ownerId,channelId}});
+        if(latest.version!==script.version||!current||sceneRevision(current)!==revision)throw new ConflictException('Shot changed while importing; try again');
+        return tx.mediaAsset.create({data:{ownerId,channelId,scriptId,sceneId,kind:'SCENE_IMAGE',status:'READY',relativePath,mimeType:'image/png',providerName:'manual-import',metadata:{scriptVersion:script.version,sceneRevision:revision,sha256,width:info.width,height:info.height}}});
+      },{isolationLevel:Prisma.TransactionIsolationLevel.Serializable});
+    }catch(error){await fs.rm(dest,{force:true});if(error instanceof BadRequestException||error instanceof ConflictException)throw error;throw new BadRequestException('Unable to decode or import image; choose a valid PNG/JPEG and try again')}
+    finally{await fs.rm(input,{force:true})}
   }
 
   async importSceneVideo(ownerId: string, channelId: string, scriptId: string, sceneId: string, buffer?: Buffer) {
@@ -183,7 +229,7 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
       throw new BadRequestException('Select an MP4 or WebM file up to 50 MB');
     }
     const { scene, script } = await this.ensureScene(ownerId, channelId, scriptId, sceneId);
-    if (script.productionMode !== 'VISUAL_STORY') throw new BadRequestException('Video clips require a visual story');
+    if (script.productionMode !== 'VISUAL_STORY' && episodeShot(script.content,scene.id)?.engine!=='ltx') throw new BadRequestException('Video clips require a visual story or an LTX episode shot');
     const revision = sceneRevision(scene);
     const storageRoot = process.env.MEDIA_STORAGE_PATH ?? path.resolve(process.cwd(), '../storage');
     const relativePath = 'imports/' + ownerId + '/' + channelId + '/' + randomUUID() + '.mp4';
@@ -239,7 +285,14 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     if (!['16:9', '9:16'].includes(channel.preferredAspectRatio)) {
       throw new BadRequestException('Image generation supports 16:9 landscape and 9:16 portrait channel formats');
     }
-    const imagePrompt = await this.visualPrompts.generate(channel, scene);
+    const cinematic=episodeShot(script.content,scene.id);
+    if(scene.characterIds.length>1) throw new BadRequestException('For consistent faces, use separate one-character shots or import an approved group-shot image in Media.');
+    if(cinematic||scene.characterIds.length){
+      const setup=await this.imageProvider.configurationCheck(await this.imageProvider.healthCheck(),true,undefined,false,!!cinematic&&scene.characterIds.length>0);
+      if(setup.state!=='checks_passed')throw new BadRequestException('Episode reference-image setup: '+setup.detail);
+    }
+    // The approved episode prompt already contains the exact character and environment bible.
+    const imagePrompt = cinematic ? {prompt:scene.imagePrompt || scene.visualDescription,instructions:'Approved episode shot and bibles',model:'episode-studio'} : await this.visualPrompts.generate(channel, scene);
     const characters = await this.prisma.character.findMany({
       where: {
         ownerId,
@@ -248,7 +301,7 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
       },
       include: {
         versions: {
-          where: { approved: true },
+          where: { approved: true, ...(cinematic ? {id:{in:cinematic.characterVersionIds}} : {}) },
           include: { assets: true },
           orderBy: { version: 'desc' },
           take: 1,
@@ -257,11 +310,31 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     });
     const characterReferencePaths = characters
       .flatMap((character) => character.versions[0]?.assets ?? [])
-      .filter((asset) => asset.relativePath)
+      .filter((asset) => asset.kind==='reference'&&asset.relativePath)
       .map((asset) => asset.relativePath);
 
+    const referenceHashes:Record<string,string>={};
+    let selectedCharacterView:string|undefined;
+    if(scene.characterIds.length) {
+      const refs=characters.flatMap(c=>c.versions[0]?.assets??[]).filter(a=>a.kind==='reference');
+      if(refs.length!==1)throw new ConflictException('Approved character reference is unavailable. Complete the character sheet in Character Studio or review the approved episode.');
+      const ref=cinematic?selectShotReference(characters[0].versions[0].assets,cinematic):refs[0],metadata=ref.metadata as {sha256?:string};
+      selectedCharacterView=ref.kind;
+      const filename=await resolveStorageFile(process.env.MEDIA_STORAGE_PATH??path.resolve(process.cwd(),'../storage'),ref.relativePath);
+      const sha=createHash('sha256').update(await fs.readFile(filename)).digest('hex');
+      if(!metadata?.sha256||metadata.sha256!==sha)throw new ConflictException('Approved character reference changed on disk');
+      characterReferencePaths.splice(0,characterReferencePaths.length,ref.relativePath);
+      referenceHashes[ref.relativePath]=sha;
+    }
+    if(cinematic && cinematic.reference.approved){
+      const ref=await resolveStorageFile(process.env.MEDIA_STORAGE_PATH??path.resolve(process.cwd(),'../storage'),cinematic.reference.path);
+      if(createHash('sha256').update(await fs.readFile(ref)).digest('hex')!==cinematic.reference.sha256)throw new ConflictException('Approved location reference changed; review the episode');
+      // The current conditioning workflow accepts exactly one reference. Character has priority; location is used for empty shots.
+      if(!characterReferencePaths.length){characterReferencePaths.push(cinematic.reference.path);referenceHashes[cinematic.reference.path]=cinematic.reference.sha256;}
+    }
     const metadata = {
       characterReferencePaths,
+      ...(selectedCharacterView?{selectedCharacterView}:{}),
       generationPrompt: imagePrompt.prompt,
       promptInstructions: imagePrompt.instructions,
       promptModel: imagePrompt.model,
@@ -295,6 +368,8 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
         width: channel.preferredAspectRatio === '9:16' ? 432 : 768,
         height: channel.preferredAspectRatio === '9:16' ? 768 : 432,
         characterReferencePaths,
+        ...((cinematic||scene.characterIds.length)?{requireReference:true,referenceHashes}:{}),
+        ...(cinematic&&scene.characterIds.length?{freshReference:true,selectedCharacterView:selectedCharacterView??'reference'}:{}),
         seed,
         scriptVersion: script.version,
         sceneRevision: sceneRevision(scene),
@@ -325,12 +400,18 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     if (normalizeVoiceLanguage(script.language) !== language) {
       throw new BadRequestException('Script language does not match the channel language');
     }
-    const provider = await this.voices.select(language);
+    const cinematic=episodeShot(script.content,scene.id);
+    const silent=Boolean(cinematic&&!scene.narration.trim());
+    const provider = silent ? {name:'episode-silence'} : await this.voices.select(language);
+    if(cinematic&&!silent&&provider.name==='espeak-ng'&&process.env.EPISODE_ALLOW_PREVIEW_VOICE!=='true')throw new BadRequestException('Guided episodes require neural voice. Install the local Hindi Piper models and enable VOICE_PROVIDER=piper (preview eSpeak is disabled).');
+    const speech=cinematic?.speech??(cinematic&&!silent?[{speaker:'narrator',text:scene.narration,voiceModel:'default' as const}]:undefined);
+    if(speech&&!silent)await this.voices.requireSpeakers(provider.name,speech.map(s=>s.voiceModel??'default'));
+    if(speech&&speech.map(s=>s.text).join(' ').trim().replace(/\s+/gu,' ')!==scene.narration.trim().replace(/\s+/gu,' '))throw new ConflictException('Approved speaker text changed; review the shot before recording');
     return this.dispatchMediaJob<VoiceJobPayload>({
       ownerId, channelId, scriptId, sceneId,
       queueName: 'voice-generation',
       jobType: 'scene-voice',
-      inputKey: JSON.stringify({ version: script.version, revision: sceneRevision(scene), provider: provider.name, language }),
+      inputKey: JSON.stringify({ version: script.version, revision: sceneRevision(scene), provider: provider.name, language,speech }),
       assetData: {
         ownerId,
         channelId,
@@ -345,6 +426,8 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
       payload: (assetId) => ({
         assetId,
         text: scene.narration,
+        ...(silent?{silenceSeconds:scene.durationSeconds}:{}),
+        ...(speech?{speech:speech as Prisma.InputJsonArray}:{}),
         language,
         providerName: provider.name,
         scriptVersion: script.version,
@@ -624,12 +707,20 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     await this.startAsset(job.id, attempt, payload.assetId);
     await job.updateProgress(20);
 
+    if(payload.requireReference){
+      for(const reference of payload.characterReferencePaths){
+        const filename=await resolveStorageFile(process.env.MEDIA_STORAGE_PATH??path.resolve(process.cwd(),'../storage'),reference);
+        if(createHash('sha256').update(await fs.readFile(filename)).digest('hex')!==payload.referenceHashes?.[reference])throw new ConflictException('Approved reference changed after queuing');
+      }
+    }
     const result = await this.imageProvider.generate({
       prompt: payload.prompt,
       negativePrompt: payload.negativePrompt,
       width: payload.width,
       height: payload.height,
       characterReferencePaths: payload.characterReferencePaths,
+      requireReference: payload.requireReference,
+      freshReference:payload.freshReference,
       seed: payload.seed,
     }, () => this.cancellationRequested(jobId, attempt));
 
@@ -649,6 +740,7 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
           promptInstructions: payload.promptInstructions ?? null,
           promptModel: payload.promptModel ?? null,
           characterReferencePaths: payload.characterReferencePaths,
+          ...(payload.selectedCharacterView?{selectedCharacterView:payload.selectedCharacterView}:{}),
           scriptVersion: payload.scriptVersion ?? null,
           sceneRevision: payload.sceneRevision ?? null,
         } as never,
@@ -699,10 +791,14 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     await this.startAsset(job.id, attempt, payload.assetId);
     await job.updateProgress(20);
 
-    const provider = await this.voices.select(payload.language, payload.providerName ?? 'espeak-ng');
-    const result = await provider.generate(payload);
-
-    const quality=this.quality ? await this.inspectGenerated(result.relativePath,()=>this.quality!.audio(result.relativePath,payload.text,payload.language,provider.name)) : undefined;
+    const silent=payload.providerName==='episode-silence'&&payload.text.trim()===''&&payload.silenceSeconds!==undefined;
+    const root=process.env.MEDIA_STORAGE_PATH??path.resolve(process.cwd(),'../storage');
+    const voiceProvider=silent?undefined:await this.voices.select(payload.language,payload.providerName??'espeak-ng');
+    const result = silent?await writeSilentShot(payload.silenceSeconds!,root):
+      payload.speech?await generateEpisodeVoice(voiceProvider!,SpeechSchema.parse(payload.speech),payload.language,root):
+      await voiceProvider!.generate(payload);
+    const quality=silent?{decision:'PASS',issues:[],sha256:result.metadata.sha256,technical:{intentionalSilence:true}}:
+      this.quality ? await this.inspectGenerated(result.relativePath,()=>this.quality!.audio(result.relativePath,payload.text,payload.language,result.providerName)) : undefined;
     await this.requireCurrentJobInput(payload, 'VOICE_AUDIO');
     await job.updateProgress(90);
     await this.completeAsset(job.id, attempt, payload.assetId, {

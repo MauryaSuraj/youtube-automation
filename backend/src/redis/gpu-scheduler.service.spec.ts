@@ -39,6 +39,26 @@ describe('GpuSchedulerService', () => {
     }
   });
 
+  it('reports the blocking provider and prompt instead of suggesting a blind lock clear', async () => {
+    const previous = process.env.GPU_WAIT_TIMEOUT_MS;
+    process.env.GPU_WAIT_TIMEOUT_MS = '0';
+    try {
+      const client = { status: 'ready', set: jest.fn().mockResolvedValue(null), get: jest.fn().mockResolvedValue('owner-secret') };
+      const prisma = database();
+      prisma.gpuReservation.findUnique.mockResolvedValue({
+        ownerToken: 'owner-secret', provider: 'comfyui', providerJobId: 'blocking-prompt',
+        heartbeatAt: new Date(), createdAt: new Date(),
+      });
+      const scheduler = new GpuSchedulerService({ client } as never, prisma as never);
+      const work = jest.fn();
+      await expect(scheduler.runExclusive(work)).rejects.toThrow(/reservation reserved.*comfyui.*blocking-prompt.*do not clear/i);
+      expect(work).not.toHaveBeenCalled();
+    } finally {
+      if (previous === undefined) delete process.env.GPU_WAIT_TIMEOUT_MS;
+      else process.env.GPU_WAIT_TIMEOUT_MS = previous;
+    }
+  });
+
   it('does not wait a full polling interval when the configured limit is shorter', async () => {
     const previous = process.env.GPU_WAIT_TIMEOUT_MS;
     process.env.GPU_WAIT_TIMEOUT_MS = '250';

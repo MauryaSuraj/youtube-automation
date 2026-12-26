@@ -1,3 +1,4 @@
+import { episodeShot, hasEpisodeVideo } from '../episode/episode-shot';
 import {
   BadRequestException, ConflictException, Injectable, Logger, NotFoundException,
   OnModuleDestroy, OnModuleInit, ServiceUnavailableException, Optional,
@@ -207,9 +208,10 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
     if (workflow.currentStage === 'PUBLISHING_UNAVAILABLE' || workflow.currentStage === 'INPUT_CHANGED') {
       throw new ConflictException('This workflow cannot advance automatically; follow its project instructions');
     }
-    const project = await transaction.videoProject.findFirst({ where: { id: projectId, ownerId, channelId } });
+    const project = await transaction.videoProject.findFirst({ where: { id: projectId, ownerId, channelId }, include:{episodePlan:{select:{handoffScriptId:true}}} });
     if (!project) throw new NotFoundException('Video project not found');
     if (!project.scriptId) {
+      if(project.episodePlan)throw new ConflictException('Complete the guided episode studio and send its shots to production first');
       if (['PREVIEW_RENDER', 'FINAL_RENDERING'].includes(workflow.currentStage)) {
         return this.handleInvalidRenderInput(transaction, workflowId, ownerId, channelId, workflow.currentStage === 'FINAL_RENDERING');
       }
@@ -325,12 +327,12 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
         }
         if (!final && (workflow.currentStage === 'FINAL_REVIEW' && startStage || workflow.mode === 'AUTOMATIC')) {
           const assets = await transaction.mediaAsset.findMany({
-            where: { ownerId, channelId, scriptId: script.id, status: 'READY', kind: { in: requiredMediaKinds(script.productionMode) } },
+            where: { ownerId, channelId, scriptId: script.id, status: 'READY', kind: { in: requiredMediaKinds(script.productionMode,hasEpisodeVideo(script.content)?'ltx':undefined) } },
             select: { id: true, sceneId: true, kind: true, relativePath: true, metadata: true },
           });
           try {
             if (!output.manifest || !output.aspectRatio) throw new ConflictException('Preview does not have a frozen asset manifest');
-            selectRenderManifest(current, assets, script.version, script.productionMode, output.manifest);
+            selectRenderManifest(current, assets, script.version, script.productionMode, output.manifest,script.content);
           } catch (error) {
             return transaction.productionWorkflow.update({
               where: { id: workflowId },
@@ -363,12 +365,12 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
           });
         }
         const assets = await transaction.mediaAsset.findMany({
-          where: { ownerId, channelId, scriptId: script.id, status: 'READY', kind: { in: requiredMediaKinds(script.productionMode) } },
+          where: { ownerId, channelId, scriptId: script.id, status: 'READY', kind: { in: requiredMediaKinds(script.productionMode,hasEpisodeVideo(script.content)?'ltx':undefined) } },
           select: { id: true, sceneId: true, kind: true, relativePath: true, metadata: true, providerName: true },
           orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
         });
         if (workflow.mode === 'AUTOMATIC') {
-          for (const scene of current) for (const kind of requiredMediaKinds(script.productionMode)) {
+          for (const scene of current) for (const kind of requiredMediaKinds(script.productionMode,episodeShot(script.content,scene.id)?.engine)) {
             const asset = assets.find(item => item.sceneId === scene.id && item.kind === kind && item.relativePath &&
               isCurrentAsset(item.metadata, script.version, scene.revision));
             if (!asset || asset.providerName === 'espeak-ng' || isApprovedAsset(asset.metadata, script.version, scene.revision)) continue;
@@ -382,7 +384,7 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
             asset.metadata = approved;
           }
         }
-        const allApproved = current.every(scene => requiredMediaKinds(script.productionMode).every(kind =>
+        const allApproved = current.every(scene => requiredMediaKinds(script.productionMode,episodeShot(script.content,scene.id)?.engine).every(kind =>
           assets.some(asset => asset.sceneId === scene.id && asset.kind === kind && Boolean(asset.relativePath) &&
             isApprovedAsset(asset.metadata, script.version, scene.revision)),
         ));
@@ -410,6 +412,8 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
               message = 'Media jobs are queued or generating. Review them in Media Library when ready.';
             } else if (latest.some(job => job.status === 'FAILED' || job.status === 'CANCELLED')) {
               message = 'Some media jobs failed or were cancelled. Inspect their errors and regenerate missing assets from the project.';
+            } else if(hasEpisodeVideo(script.content)) {
+              message = 'Approve shot images and voices; generate or import and approve the selected LTX clips in project media.';
             }
           }
           return transaction.productionWorkflow.update({
@@ -646,7 +650,10 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
         const job = await this.media.requestSceneVoice(ownerId, channelId, input.scriptId, scene.id, mediaClaim);
         jobs.push(job.id);
       }
-      if (!hasCurrent('SCENE_IMAGE')) {
+      if(episodeShot(initial.content,scene.id)?.engine==='ltx'&&current.characterIds.length<=1&&!hasCurrent('SCENE_VIDEO')&&this.media.videoConfigured()&&assets.some(a=>a.kind==='SCENE_IMAGE'&&isApprovedAsset(a.metadata,input.scriptVersion,scene.revision))){
+        const job=await this.media.requestSceneVideo(ownerId,channelId,input.scriptId,scene.id,mediaClaim);jobs.push(job.id);
+      }
+      if (!hasCurrent('SCENE_IMAGE') && !(episodeShot(initial.content,scene.id)&&current.characterIds.length>1)) {
         const job = await this.media.requestSceneImage(ownerId, channelId, input.scriptId, scene.id, undefined, mediaClaim);
         jobs.push(job.id);
       }
@@ -674,7 +681,7 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
         status: 'WAITING_APPROVAL', stage: 'MEDIA_REVIEW',
         message: script.productionMode === 'VISUAL_STORY'
           ? 'Local video requests submitted where configured. Review or import scene clips.'
-          : 'Media requests submitted. Review and approve the results when ready.',
+          : 'Media requests submitted. Review and approve results. For multi-character episode shots, import an approved group image in Media; individual shots can generate automatically.',
       });
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   }

@@ -42,9 +42,9 @@ interface RenderProject {
   imports: [ReactiveFormsModule, RouterLink],
   template: `
     <div class="page">
-      <header><p>VIDEO PRODUCTION</p><h1>Render Studio</h1><a routerLink="/render-settings">Channel editing preferences</a></header>
+      <header><p>VIDEO PRODUCTION</p><h1>Render Studio</h1><a [routerLink]="['/channels',context.selectedChannelId(),'render-settings']">Channel editing preferences</a></header>
       @if (selectedProject(); as selected) {
-        <p>Project: <a routerLink="/video-projects" [queryParams]="{ projectId: selected.id }">{{ selected.title }}</a></p>
+        <p>Project: <a [routerLink]="['/channels',context.selectedChannelId(),'video-projects']" [queryParams]="{ projectId: selected.id }">{{ selected.title }}</a></p>
         @if (!selected.scriptId) { <p>This project has no script to render.</p> }
       }
       @if (error()) { <p class="error">{{ error() }}</p> }

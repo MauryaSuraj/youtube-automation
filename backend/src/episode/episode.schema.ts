@@ -1,0 +1,145 @@
+import { z } from 'zod';
+import { VoiceModelSchema, assignSpeech } from './speech';
+
+const text = (max = 2000) => z.string().trim().min(1).max(max);
+const list = (max = 30) => z.array(text()).max(max);
+const id = z.string().regex(/^[A-Z][A-Z0-9_-]{1,23}$/);
+export const STAGES = ['story', 'characters', 'environments', 'screenplay', 'shots'] as const;
+export type Stage = typeof STAGES[number];
+export const StageSchema = z.enum(STAGES);
+export const BriefSchema = z.object({
+  premise: text(5000), genre: text(100), durationSeconds: z.number().int().min(15).max(1800),
+  style: text(500), language: text(35), aspectRatio: z.enum(['16:9','9:16']),
+}).strict();
+export const PlotSceneSchema = z.object({
+  id, title: text(200), durationSeconds: z.number().int().min(5).max(180),
+  event: text(), purpose: text(), emotion: text(150),
+}).strict();
+export const StorySchema = z.object({
+  title: text(200), logline: text(), treatment: text(18000),
+  ending: text(4000), rules: list(), clues: z.array(z.object({ setup:text(), payoff:text() })).max(30),
+  scenes: z.array(PlotSceneSchema).min(1).max(30),
+}).strict();
+export const CharacterSchema = z.object({
+  id, name: text(150), role: text(), age: text(150), appearance: text(), clothing: text(),
+  hairstyle: text(300), skinTone: text(200), personality: text(), voice: text(), voiceModel:VoiceModelSchema.optional(),
+  expressions: list(10), poses: list(10),
+}).strict();
+export const CharactersSchema = z.array(CharacterSchema).max(20);
+export const EnvironmentSchema = z.object({
+  id, name: text(150), description: text(), lighting: text(), palette: text(250),
+  timeOfDay: text(120), props: list(20), continuity: text(),
+}).strict();
+export const EnvironmentsSchema = z.array(EnvironmentSchema).min(1).max(20);
+export const DialogueSchema = z.object({ characterId: id, text: text(3000) }).strict();
+export const ScreenplaySceneSchema = z.object({
+  sceneId: id, environmentIds: z.array(id).min(1).max(10), characterIds: z.array(id).max(20),
+  narration: z.string().trim().max(8000), dialogues: z.array(DialogueSchema).max(40),
+  action: text(), continuity: text(),
+}).strict();
+export const ScreenplaySchema = z.array(ScreenplaySceneSchema).max(30);
+export const ShotSchema = z.object({
+  id, durationSeconds: z.number().int().min(1).max(30), environmentId: id, characterIds: z.array(id).max(20),
+  action: text(), emotion: text(150), framing: z.enum(['wide','medium','close-up','detail','over-the-shoulder']),
+  characterView: z.enum(['auto','reference','front','three-quarter','profile','back','fear','anger','pose']).optional(),
+  camera: z.enum(['static','slow-push','slow-pull','pan-left','pan-right']),
+  imagePrompt: text(3000), motionPrompt: text(1500), narration: z.string().trim().max(3000),
+  soundCues: z.array(z.object({ description:text(300), offsetSeconds:z.number().int().min(0), effect:z.enum(['phone-vibration','clock-tick','footstep','electrical-hum','wind','none']).optional() })).max(12),
+  continuity: text(), engine: z.enum(['still-motion','ltx']),
+}).strict();
+export const ShotGroupSchema = z.object({sceneId:id, shots:z.array(ShotSchema).min(1).max(40)}).strict();
+export const ShotsSchema = z.array(ShotGroupSchema).max(30);
+export const ContentSchema = z.object({
+  story: StorySchema.optional(), characters: CharactersSchema.optional(), environments: EnvironmentsSchema.optional(),
+  screenplay: ScreenplaySchema.optional(), shots: ShotsSchema.optional(),
+}).strict();
+export type Content = z.infer<typeof ContentSchema>;
+export type Brief = z.infer<typeof BriefSchema>;
+export const StageSchemas = {story:StorySchema, characters:CharactersSchema, environments:EnvironmentsSchema, screenplay:ScreenplaySchema, shots:ShotsSchema};
+export const ReferenceSchema = z.record(z.string(), z.object({
+  path: text(700), mimeType: z.enum(['image/png','image/jpeg']), approved: z.boolean(), sha256: z.string().regex(/^[a-f0-9]{64}$/), libraryVersionId: z.string().uuid().optional(),
+}));
+export type References = z.infer<typeof ReferenceSchema>;
+export function unique(values: string[], label: string) {
+  if(new Set(values).size !== values.length) throw new Error('Duplicate ' + label);
+}
+export function validateStage(stage: Stage, content: Content, brief: Brief, complete = false): void {
+  const story=content.story;
+  if (stage==='story') {
+    if(!story)throw new Error('Develop the story first');
+    unique(story.scenes.map(x=>x.id),'plot scene IDs');
+    if (story.scenes.reduce((n,s)=>n+s.durationSeconds,0)!==brief.durationSeconds) throw new Error('Plot scene durations must add up to the target duration');
+  }
+  if(stage==='characters') unique((content.characters??[]).map(x=>x.id),'character IDs');
+  if(stage==='environments') unique((content.environments??[]).map(x=>x.id),'location IDs');
+  const cast=new Set((content.characters??[]).map(x=>x.id)), locations=new Set((content.environments??[]).map(x=>x.id));
+  const plot=new Map(story?.scenes.map(x=>[x.id,x])??[]);
+  if(stage==='screenplay'){
+    const scenes=content.screenplay??[];
+    unique(scenes.map(x=>x.sceneId),'screenplay scene IDs');
+    if(complete && scenes.length!==plot.size)throw new Error('Write the screenplay for every plot scene');
+    for(const scene of scenes){
+      if(!plot.has(scene.sceneId))throw new Error('Unknown plot scene '+scene.sceneId);
+      unique(scene.characterIds,'screenplay character IDs'); unique(scene.environmentIds,'screenplay location IDs');
+      if(scene.characterIds.some(x=>!cast.has(x))||scene.environmentIds.some(x=>!locations.has(x)))throw new Error('Use only characters and locations from the approved bibles');
+      if(scene.dialogues.some(d=>!scene.characterIds.includes(d.characterId)))throw new Error('Dialogue speaker must appear in the screenplay scene');
+      if(!scene.narration && !scene.dialogues.length)throw new Error('Screenplay scene needs narration or dialogue');
+      const spoken=[scene.narration,...scene.dialogues.map(x=>x.text)].join(' ');
+      if (/^hi(?:-|$)|^hindi$/i.test(brief.language)) {
+        const letters=spoken.match(/\p{L}/gu)??[];const hindi=letters.filter(x=>/\p{Script=Devanagari}/u.test(x));
+        if(!letters.length||hindi.length/letters.length<.75)throw new Error('Hindi screenplay must be primarily in Devanagari');
+      }
+    }
+  }
+  if(stage==='shots'){
+    const groups=content.shots??[];
+    unique(groups.map(x=>x.sceneId),'shot group scene IDs');
+    const all=groups.flatMap(x=>x.shots);
+    unique(all.map(x=>x.id),'shot IDs');
+    if(all.length>300)throw new Error('Limit one episode to 300 shots');
+    if(complete && groups.length!==plot.size)throw new Error('Plan shots for every plot scene');
+    for(const group of groups){
+      const p=plot.get(group.sceneId), screenplay=content.screenplay?.find(x=>x.sceneId===group.sceneId);
+      if(!p||!screenplay)throw new Error('Shot group requires a screenplay scene');
+      if(group.shots.reduce((n,x)=>n+x.durationSeconds,0)!==p.durationSeconds)throw new Error('Shot durations must total '+p.durationSeconds+' seconds for '+p.id);
+      for(const shot of group.shots){
+        unique(shot.characterIds,'shot character IDs');
+        if(!screenplay.environmentIds.includes(shot.environmentId)||shot.characterIds.some(x=>!screenplay.characterIds.includes(x)))throw new Error('Shot references a character or location not in its screenplay scene');
+        if(shot.engine==='ltx' && shot.durationSeconds>5)throw new Error('Local LTX shots must be at most 5 seconds');
+        if(shot.soundCues.some(x=>x.offsetSeconds>=shot.durationSeconds))throw new Error('Sound cue falls outside its shot');
+      }
+      // Do not silently drop, duplicate or rewrite approved spoken text. Whitespace is insignificant.
+      const normalize=(s:string)=>s.normalize('NFC').replace(/\s+/gu,' ').trim();
+      const expected=[screenplay.narration,...screenplay.dialogues.map(x=>x.text)].join(' ');
+      if(normalize(group.shots.map(x=>x.narration).join(' '))!==normalize(expected))
+        throw new Error('Shots must preserve the approved narration and dialogue in order for '+p.id);
+      assignSpeech([{speaker:'narrator',text:screenplay.narration},...screenplay.dialogues.map(d=>({speaker:d.characterId,text:d.text}))],group.shots.map(s=>s.narration));
+    }
+  }
+}
+export function pruneAfter(stage: Stage, content: Content, approvals: string[]): {content:Content;approvedStages:string[]} {
+  const index=STAGES.indexOf(stage);
+  const updated={...content};
+  for(const next of STAGES.slice(index+1))delete updated[next];
+  return {content:updated,approvedStages:approvals.filter(x=>STAGES.indexOf(x as Stage)<index)};
+}
+
+
+/** Assign contiguous approved text to shots; the model never rewrites recording text.
+ * Prefer sentence boundaries near the timing-proportional split. The final words
+ * are allocated to the last shot; a short screenplay may have silent shots.
+ */
+export function partitionSpokenText(text:string,durations:number[]):string[]{
+  const words=text.trim().split(/\s+/u).filter(Boolean);
+  const total=durations.reduce((a,b)=>a+b,0);let cursor=0,elapsed=0;
+  return durations.map((duration,index)=>{
+    elapsed+=duration;
+    if(index===durations.length-1){const s=words.slice(cursor).join(' ');cursor=words.length;return s}
+    let end=Math.max(cursor,Math.min(words.length,Math.round(words.length*elapsed/total)));
+    for(let delta=0;delta<=2;delta++){
+      const candidate=end-delta;
+      if(candidate>cursor&&/[।!?।.]$/u.test(words[candidate-1]??'')){end=candidate;break}
+    }
+    const s=words.slice(cursor,end).join(' ');cursor=end;return s;
+  });
+}

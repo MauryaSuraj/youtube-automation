@@ -23,7 +23,7 @@ interface Publication {
     @for(project of projects();track project.id){<option [value]="project.id">{{project.title}}</option>}
   </select></label>
   @if(selectedId()){
-    <a routerLink="/video-projects" [queryParams]="{projectId:selectedId()}">Back to video project</a>
+    <a [routerLink]="['/channels',context.selectedChannelId(),'video-projects']" [queryParams]="{projectId:selectedId()}">Back to video project</a>
     @if (publication(); as p) {
       <section><h2>{{p.status.replaceAll('_',' ')}}</h2><p>SEO source: {{p.metadataSource}}</p>
         @if(p.errorMessage){<p class="error">{{p.errorMessage}}</p>}

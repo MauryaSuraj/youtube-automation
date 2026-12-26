@@ -1,4 +1,4 @@
-import { Component, inject, signal } from '@angular/core';
+import { Component, DestroyRef, inject, signal } from '@angular/core';
 import { HttpClient, HttpHeaders } from '@angular/common/http';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { EMPTY, catchError, finalize, switchMap, timer } from 'rxjs';
@@ -13,6 +13,11 @@ interface ProviderHealth {
     checkpoint?: string;
     sampler?: string;
   };
+  episodeReferenceConfiguration?:{state:string; detail:string;workflow?:string};
+  characterViewConfiguration?:{state:string; detail:string;workflow?:string};
+  characterFrontConfiguration?:{state:string; detail:string;workflow?:string};
+  cinematicReferenceConfiguration?:{state:string; detail:string;workflow?:string};
+  characterPoseConfiguration?:{state:string; detail:string;workflow?:string};
   videoConfiguration?: {state:string;detail:string;preset?:string;outputWidth?:number;outputHeight?:number};
   voice: { status: 'healthy' | 'unhealthy'; provider: string; detail?: string };
   storage?: {
@@ -54,6 +59,21 @@ interface GpuStatus {
           @if (health(); as status) {
             <small>{{ status.image.status }}</small>
             @if (status.image.detail) { <small>{{ status.image.detail }}</small> }
+            @if (status.episodeReferenceConfiguration; as ref) {
+              <small>Episode identity workflow: {{ref.state==='checks_passed'?'checks passed':ref.state}} · {{ref.workflow||'not configured'}}</small>
+              <small>{{ref.detail}}</small>
+            }
+            @if (status.characterFrontConfiguration; as front) {<small>Wardrobe master: {{front.state}} · {{front.workflow}}</small><small>{{front.detail}}</small>}
+            @if (status.cinematicReferenceConfiguration; as fresh) {<small>Cinematic shot reference: {{fresh.state}} · {{fresh.workflow}}</small><small>{{fresh.detail}}</small>}
+            @if (status.characterViewConfiguration; as cv) {
+              <small>Dual-reference angles &amp; expressions: {{cv.state==='checks_passed'?'checks passed':cv.state}} · {{cv.workflow||'not configured'}}</small><small>{{cv.detail}}</small>
+            }
+            @if (status.characterPoseConfiguration; as cp) {
+              <small>Dual-reference back &amp; seated views: {{cp.state==='checks_passed'?'checks passed':cp.state}} · {{cp.workflow||'not configured'}}</small><small>{{cp.detail}}</small>
+            }
+            @if (status.characterViewConfiguration?.state==='blocked'||status.characterPoseConfiguration?.state==='blocked'||status.characterFrontConfiguration?.state==='blocked'||status.cinematicReferenceConfiguration?.state==='blocked') {
+              <small>Install the compatible IPAdapter Plus node package, then run scripts/setup-character-views.ps1 on your Docker host to download the required models.</small>
+            }
             @if (status.imageConfiguration; as configuration) {
               <small>Configuration: {{ configuration.state === 'checks_passed' ? 'checks passed' : configuration.state }}</small>
               @if (configuration.workflow) { <small>Workflow: {{ configuration.workflow }}</small> }
@@ -78,6 +98,14 @@ interface GpuStatus {
           @if (health(); as status) {
             <small>{{ status.voice.provider }} · {{ status.voice.status }}</small>
             @if (status.voice.detail) { <small>{{ status.voice.detail }}</small> }
+            @if (status.voice.provider==='piper' && status.voice.status==='healthy') {
+              <label>Listen to a Hindi voice
+                <select #voice><option value="default">Default narrator</option><option value="hi_IN-rohan-medium">Rohan</option><option value="hi_IN-pratham-medium">Pratham</option><option value="hi_IN-priyamvada-medium">Priyamvada</option></select>
+              </label>
+              <button type="button" [disabled]="voiceLoading()" (click)="previewVoice(voice.value)">{{voiceLoading()?'Recording sample…':'Generate voice sample'}}</button>
+              @if(voicePreviewUrl()){<audio [src]="voicePreviewUrl()" controls preload="metadata"></audio>}
+              @if(voiceError()){<small role="alert">{{voiceError()}}</small>}
+            }
           } @else if (healthError()) {
             <small role="alert">{{ healthError() }}</small>
           } @else { <small>Checking...</small> }
@@ -134,6 +162,10 @@ export class ProvidersPageComponent {
   readonly modelLoading = signal(true);
   readonly modelError = signal('');
   readonly health = signal<ProviderHealth | null>(null);
+  readonly voiceLoading=signal(false);
+  readonly voicePreviewUrl=signal('');
+  readonly voiceError=signal('');
+  private readonly destroyRef=inject(DestroyRef);
   readonly healthError = signal('');
   readonly healthLoading = signal(false);
   readonly gpu = signal<GpuStatus | null>(null);
@@ -143,6 +175,7 @@ export class ProvidersPageComponent {
   readonly recoveryMessage = signal('');
 
   constructor() {
+    this.destroyRef.onDestroy(()=>{if(this.voicePreviewUrl())URL.revokeObjectURL(this.voicePreviewUrl())});
     this.http.get<Array<{ name: string; isDefault: boolean }>>(
       'http://localhost:3000/api/v1/ai/models', { withCredentials: true },
     ).subscribe({
@@ -165,6 +198,15 @@ export class ProvidersPageComponent {
     });
   }
 
+  previewVoice(voice:string):void{
+    if(this.voiceLoading())return;
+    this.voiceLoading.set(true);this.voiceError.set('');
+    if(this.voicePreviewUrl()){URL.revokeObjectURL(this.voicePreviewUrl());this.voicePreviewUrl.set('')}
+    this.http.post('http://localhost:3000/api/v1/media/providers/voice-preview',{voice},{responseType:'blob',withCredentials:true,headers:new HttpHeaders({'X-CSRF-Token':this.context.csrfToken()})})
+      .pipe(takeUntilDestroyed(this.destroyRef),finalize(()=>this.voiceLoading.set(false))).subscribe({
+        next:blob=>this.voicePreviewUrl.set(URL.createObjectURL(blob)),
+        error:async err=>{try{this.voiceError.set(JSON.parse(await err.error.text()).message??'Preview failed')}catch{this.voiceError.set('Preview failed; refresh provider checks.')}}});
+  }
   refreshHealth(): void {
     if (this.healthLoading()) return;
     this.healthLoading.set(true);

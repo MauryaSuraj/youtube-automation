@@ -23,7 +23,7 @@ interface Asset {
   status: 'PENDING' | 'PROCESSING' | 'READY' | 'FAILED' | 'CANCELLED' | 'ARCHIVED';
   relativePath: string | null;
   mimeType: string | null;
-  metadata: { quality?:{decision:string;issues:string[]};scriptVersion?: number; sceneRevision?: string; durationSeconds?: number; review?: { status?: string } } | null;
+  metadata: { selectedCharacterView?:string; quality?:{decision:string;issues:string[]};scriptVersion?: number; sceneRevision?: string; durationSeconds?: number; review?: { status?: string } } | null;
 }
 
 @Component({
@@ -33,22 +33,22 @@ interface Asset {
     <div class="page">
       <header><p>CHANNEL MEDIA</p><h1>Media Library</h1><button type="button" (click)="load()">Refresh media</button></header>
       @if (project(); as selected) {
-        <p>Project: <a routerLink="/video-projects" [queryParams]="{ projectId: selected.id }">{{ selected.title }}</a></p>
+        <p>Project: <a [routerLink]="['/channels',context.selectedChannelId(),'video-projects']" [queryParams]="{ projectId: selected.id }">{{ selected.title }}</a></p>
         @if (!selected.scriptId) { <p>This project has no script or media yet.</p> }
       }
       @if (error()) { <p role="alert">{{ error() }}</p> }
       @if (!context.selectedChannel()) {
         <div class="empty">Select a channel first.</div>
       } @else {
-        @if (project()?.script?.productionMode === 'VISUAL_STORY') {
+        @if (project()?.script?.productionMode === 'VISUAL_STORY' || hasCinematicShots()) {
           <section class="import-panel">
             <h2>Import scene clips</h2>
-            <p>Choose an original or authorized H.264 MP4 or WebM (max 50 MB, 60 seconds). WebM is converted to MP4. Each clip must be at least as long as its shot. Visual-story export is silent and preserves framing.</p>
+            <p>Choose an original or authorized H.264 MP4 or WebM (max 50 MB, 60 seconds). WebM is converted to MP4. Each clip must be at least as long as its shot. Visual-only stories export silently; cinematic episode clips use the approved narration track.</p>
             @if (project()?.script?.status !== 'APPROVED') {
               <p>Approve the storyboard before importing media.</p>
-              <a routerLink="/approvals" [queryParams]="{projectId: project()?.id}">Review storyboard</a>
+              <a [routerLink]="['/channels',context.selectedChannelId(),'approvals']" [queryParams]="{projectId: project()?.id}">Review storyboard</a>
             } @else {
-              @for (scene of project()?.scenes ?? []; track scene.id) {
+              @for (scene of videoShots(); track scene.id) {
                 <article>
                   <strong>{{scene.sceneNumber}}. {{scene.title}} · {{scene.durationSeconds}}s</strong>
                   @if (scene.animationDirection) { <p>{{scene.animationDirection}}</p> }
@@ -56,6 +56,13 @@ interface Asset {
                 </article>
               } @empty { <p>Create storyboard scenes in the project first.</p> }
               @if (uploading()) { <p>Uploading and validating video…</p> }
+            }
+          </section>
+        }
+        @if (project()?.script?.status === 'APPROVED' && episodeShots().length) {
+          <section class="import-panel"><h2>Import approved shot images</h2><p>Use this for group shots or when generated faces do not match. Imported images must be reviewed before rendering.</p>
+            @for (scene of episodeShots(); track scene.id) {
+              <article><strong>{{scene.sceneNumber}}. {{scene.title}}</strong><label>PNG or JPEG (max 10 MB) <input type="file" accept="image/png,image/jpeg" [disabled]="uploading()" (change)="importVideo(scene.id,$event,'image')"></label></article>
             }
           </section>
         }
@@ -105,6 +112,7 @@ interface Asset {
                     <button type="button" (click)="downloadAsset(asset)">Download</button>
                   }
                 </div>
+                @if(asset.metadata?.selectedCharacterView;as view){<p><strong>Character reference:</strong> {{view.replaceAll('-',' ')}}</p>}
                 @if(asset.metadata?.quality;as quality){<p><strong>Quality review: {{quality.decision.replaceAll('_',' ')}}</strong></p>@for(issue of quality.issues;track $index){<small>{{issue}}</small>}}
                 @if (asset.relativePath) {
                   <code>{{ asset.relativePath }}</code>
@@ -153,7 +161,7 @@ export class MediaPageComponent {
   readonly context = inject(ChannelContextService);
   readonly project = signal<{ id: string; title: string; scriptId: string | null;
     script?: { productionMode?: string; version: number; status: string } | null;
-    scenes?: Array<{id: string; revision: string; title: string; sceneNumber: number; durationSeconds: number; animationDirection?: string; videoApproved: boolean}>;
+    scenes?: Array<{id: string; revision: string; title: string; sceneNumber: number; durationSeconds: number; animationDirection?: string; videoApproved: boolean; shotEngine?:string}>;
   } | null>(null);
   readonly uploading = signal(false);
   readonly jobs = signal<Job[]>([]);
@@ -243,6 +251,9 @@ export class MediaPageComponent {
     });
   }
 
+  episodeShots(){return (this.project()?.scenes??[]).filter(s=>s.shotEngine)}
+  hasCinematicShots(){return this.project()?.scenes?.some(s=>s.shotEngine==='ltx')??false}
+  videoShots(){return (this.project()?.scenes??[]).filter(s=>this.project()?.script?.productionMode==='VISUAL_STORY'||s.shotEngine==='ltx')}
   assetLabel(asset: Asset): string {
     const scene = this.project()?.scenes?.find(item => item.id === asset.sceneId);
     const label = asset.kind === 'SCENE_VIDEO' ? 'Video clip' : asset.kind === 'SCENE_IMAGE' ? 'Scene image' :
@@ -262,15 +273,15 @@ export class MediaPageComponent {
       asset.metadata?.sceneRevision === scene.revision);
   }
 
-  importVideo(sceneId: string, event: Event): void {
+  importVideo(sceneId: string, event: Event, kind:'image'|'video'='video'): void {
     const input = event.target as HTMLInputElement;
     const file = input.files?.[0];
     const channelId = this.context.selectedChannelId();
     const scriptId = this.scriptId;
     const version = this.scopeVersion;
     if (!file || !channelId || !scriptId || this.uploading() || !this.scopeReady) return;
-    if (file.size > 50 * 1024 * 1024) {
-      this.error.set('The selected file exceeds 50 MB.');
+    if (file.size > (kind==='image'?10:50) * 1024 * 1024) {
+      this.error.set(kind==='image'?'The selected image exceeds 10 MB.':'The selected video exceeds 50 MB.');
       input.value = '';
       return;
     }
@@ -279,11 +290,11 @@ export class MediaPageComponent {
     this.error.set('');
     this.uploading.set(true);
     this.http.post(
-      `http://localhost:3000/api/v1/channels/${channelId}/scripts/${scriptId}/scenes/${sceneId}/import-video`, body,
+      `http://localhost:3000/api/v1/channels/${channelId}/scripts/${scriptId}/scenes/${sceneId}/import-${kind}`, body,
       { withCredentials: true, headers: new HttpHeaders({ 'X-CSRF-Token': this.context.csrfToken() }) },
     ).pipe(finalize(() => { this.uploading.set(false); input.value = ''; })).subscribe({
       next: () => { if (this.scopeVersion === version) this.load(); },
-      error: error => { if (this.scopeVersion === version) this.error.set(error.error?.message ?? 'Video import failed.'); },
+      error: error => { if (this.scopeVersion === version) this.error.set(error.error?.message ?? 'Media import failed.'); },
     });
   }
 

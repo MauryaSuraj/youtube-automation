@@ -412,6 +412,7 @@ model VideoProject {
   automationRun AutomationRun?
   publication ProjectPublication?
   workflows  ProductionWorkflow[]
+  episodePlan EpisodePlan?
   createdAt  DateTime         @default(now()) @map("created_at")
   updatedAt  DateTime         @updatedAt @map("updated_at")
 
@@ -581,6 +582,8 @@ model CharacterVersion {
   hairstyle      String
   skinTone       String   @map("skin_tone")
   personality    String
+  profile        Json     @default("{}")
+  sheetRevision  Int      @default(0) @map("sheet_revision")
   voiceProfile   Json     @default("{}") @map("voice_profile")
   expressions    Json     @default("[]")
   poses          Json     @default("[]")
@@ -948,4 +951,32 @@ model AutomationRun {
   @@unique([channelId, plannedDate])
   @@index([status, updatedAt])
   @@map("automation_runs")
+}
+
+
+/// One guided creative workspace per existing video project.
+model EpisodePlan {
+  projectId String @id @map("project_id") @db.Uuid
+  project VideoProject @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  revision Int @default(0)
+  brief Json
+  content Json @default("{}")
+  approvedStages String[] @default([]) @map("approved_stages")
+  references Json @default("{}")
+  handoffScriptId String? @map("handoff_script_id") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+  revisions EpisodeRevision[]
+  @@map("episode_plans")
+}
+
+model EpisodeRevision {
+  projectId String @map("project_id") @db.Uuid
+  plan EpisodePlan @relation(fields: [projectId], references: [projectId], onDelete: Cascade)
+  revision Int
+  stage String
+  snapshot Json
+  createdAt DateTime @default(now()) @map("created_at")
+  @@id([projectId, revision])
+  @@map("episode_revisions")
 }

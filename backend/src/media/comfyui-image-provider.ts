@@ -1,4 +1,5 @@
-import { ConflictException, Injectable, ServiceUnavailableException } from '@nestjs/common';
+import { CHARACTER_VIEW_SETTINGS, CharacterDerivedView, characterPosePng } from './character-view';
+import { ConflictException, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 import { randomInt, randomUUID } from 'node:crypto';
@@ -31,6 +32,50 @@ export class ImageGenerationCancelled extends GpuExecutionFinishedError {
 @Injectable()
 export class ComfyUiImageProvider implements ImageGenerationProvider {
   readonly name = 'comfyui';
+  private readonly logger = new Logger(ComfyUiImageProvider.name);
+
+  private positiveTimeout(name: string, fallback: number, minimum: number, maximum: number): number {
+    const raw = process.env[name]?.trim();
+    if (!raw) return fallback;
+    const value = Number(raw);
+    if (!Number.isInteger(value) || value < minimum || value > maximum) {
+      throw new ServiceUnavailableException(name + ' must be an integer between ' + minimum + ' and ' + maximum + ' milliseconds');
+    }
+    return value;
+  }
+
+  /**
+   * Retry only idempotent monitoring GETs after an ambiguous network failure.
+   * Never retry a prompt submission or cancellation; the original POST may
+   * already have reached ComfyUI. Keep the scheduler reservation throughout.
+   */
+  private async monitorJson<T>(endpoint: string, label: string, deadline: number): Promise<T> {
+    const timeout = this.positiveTimeout('COMFYUI_MONITOR_REQUEST_TIMEOUT_MS', 30_000, 1000, 120_000);
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new ServiceUnavailableException('ComfyUI ' + label + ': generation monitoring deadline reached; verify provider state');
+      try {
+        const response = await fetch(this.baseUrl + endpoint, { signal: AbortSignal.timeout(Math.min(timeout, remaining)) });
+        if (!response.ok) {
+          // An explicit HTTP failure does not establish terminal execution.
+          throw new ServiceUnavailableException('ComfyUI ' + label + ' failed (' + response.status + '): ' + await response.text());
+        }
+        return await response.json() as T;
+      } catch (error) {
+        if (error instanceof ServiceUnavailableException) throw error;
+        // DOMException may come from a different JS realm (fetch/Undici or tests).
+        const name = error && typeof error === 'object' && 'name' in error ? String(error.name) : '';
+        const reason = error && typeof error === 'object' && 'message' in error ? String(error.message) : String(error);
+        const transient = ['TimeoutError', 'AbortError', 'TypeError'].includes(name);
+        if (!transient || attempt === 3 || deadline <= Date.now()) {
+          throw new ServiceUnavailableException('ComfyUI GET ' + endpoint + ' (' + label + ') failed after ' + attempt + ' attempt(s): ' + reason);
+        }
+        this.logger.warn('ComfyUI GET ' + endpoint + ' (' + label + ') attempt ' + attempt + ' failed: ' + reason + '; retrying same prompt');
+        await new Promise(resolve => setTimeout(resolve, Math.min(attempt * 1000, Math.max(0, deadline - Date.now()))));
+      }
+    }
+    throw new ServiceUnavailableException('ComfyUI ' + label + ' monitoring failed');
+  }
 
   constructor(private readonly gpu: GpuSchedulerService) {}
 
@@ -57,19 +102,36 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     }
   }
 
+  private imageWorkflowPath(episodeReference:boolean,view?:CharacterDerivedView,dual=false,fresh=false):string|undefined{
+    const base=process.env.COMFYUI_WORKFLOW_PATH;
+    if(view){
+      const pose=CHARACTER_VIEW_SETTINGS[view].pose;
+      if(dual)return base?path.join(path.dirname(base),'character-dual-pose.json'):undefined;
+      const override=pose?process.env.COMFYUI_CHARACTER_POSE_WORKFLOW_PATH:process.env.COMFYUI_CHARACTER_VIEW_WORKFLOW_PATH;
+      return override?.trim()||(base?path.join(path.dirname(base),pose?'character-view-pose.json':'character-view-ipadapter.json'):undefined);
+    }
+    if(fresh&&base)return path.join(path.dirname(base),'episode-reference-ipadapter.json');
+    return episodeReference&&base?(process.env.COMFYUI_EPISODE_REFERENCE_WORKFLOW_PATH?.trim()||path.join(path.dirname(base),'episode-reference-img2img.json')):base;
+  }
+
   async configurationCheck(
     connectivity: { status: 'healthy' | 'unhealthy'; detail?: string },
+    episodeReference=false,
+    characterView?:CharacterDerivedView,
+    dual=!!characterView&&characterView!=='front',
+    fresh=false,
   ): Promise<ComfyUiConfigurationCheck> {
     if ((process.env.COMFYUI_ENABLED ?? 'false').toLowerCase() !== 'true') {
       return { state: 'blocked', detail: 'ComfyUI is disabled' };
     }
-    const workflowPath = process.env.COMFYUI_WORKFLOW_PATH;
+    const workflowPath=this.imageWorkflowPath(episodeReference,characterView,dual,fresh);
     if (!workflowPath) return { state: 'blocked', detail: 'COMFYUI_WORKFLOW_PATH is not configured' };
 
     let prepared: ReturnType<ComfyUiImageProvider['prepareWorkflow']>;
     try {
       const raw = await fs.readFile(workflowPath, 'utf8');
-      prepared = this.prepareWorkflow(JSON.parse(raw), { prompt: 'Configuration check',referenceFilename:'reference.png' });
+      prepared = this.prepareWorkflow(JSON.parse(raw), { prompt: 'Configuration check',referenceFilename:'reference.png',poseFilename:'pose.png',wardrobeFilename:dual?'wardrobe.png':undefined,requireReference:episodeReference||!!characterView,characterView,freshReference:fresh });
+      if(episodeReference&&!prepared.settings.referenceConditioning)throw new Error('Episode reference graph does not connect the image to the sampler');
     } catch (error) {
       return {
         state: 'blocked',
@@ -122,6 +184,11 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     if (!samplerChoices.includes(settings.sampler)) {
       return { ...settings, state: 'blocked', detail: `Configured sampler is not available: ${settings.sampler}` };
     }
+    for(const value of Object.values(prepared.workflow)){
+      const node=value as {class_type:string;inputs:Record<string,unknown>};
+      const name=node.class_type==='CLIPVisionLoader'?'clip_name':node.class_type==='IPAdapterModelLoader'?'ipadapter_file':node.class_type==='ControlNetLoader'?'control_net_name':undefined;
+      if(name&&!this.nodeChoices(nodes[node.class_type],name)?.includes(String(node.inputs[name])))return {...settings,state:'blocked',detail:'Missing or unavailable model: '+String(node.inputs[name])};
+    }
     return {
       ...settings, state: 'checks_passed',
       detail: 'Required workflow nodes and placeholders, checkpoint and sampler were checked; execution and image quality were not tested',
@@ -135,8 +202,10 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     const required = (input as { required?: unknown }).required;
     if (!required || typeof required !== 'object' || Array.isArray(required)) return null;
     const spec = (required as Record<string, unknown>)[name];
-    if (!Array.isArray(spec) || !Array.isArray(spec[0])) return null;
-    const choices: unknown[] = spec[0];
+    if (!Array.isArray(spec)) return null;
+    const options=spec[0]==='COMBO'&&spec[1]&&typeof spec[1]==='object'?(spec[1] as {options?:unknown}).options:undefined;
+    const choices:unknown[]=Array.isArray(spec[0])?spec[0]:Array.isArray(options)?options:[];
+    if(!Array.isArray(spec[0])&&!Array.isArray(options))return null;
     if (!choices.every((item): item is string => typeof item === 'string')) return null;
     return choices;
   }
@@ -220,7 +289,7 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
       throw new ServiceUnavailableException(health.detail ?? 'ComfyUI unavailable');
     }
 
-    const workflowPath = process.env.COMFYUI_WORKFLOW_PATH;
+    const workflowPath = this.imageWorkflowPath(!!request.requireReference, request.characterView,!!request.wardrobeReferencePath,!!request.freshReference);
     if (!workflowPath) {
       throw new ServiceUnavailableException(
         'COMFYUI_WORKFLOW_PATH is required to submit a scene image workflow',
@@ -231,15 +300,24 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     let settings: Record<string, string | number | boolean>;
     try {
       const raw = await fs.readFile(workflowPath, 'utf8');
-      const preview=this.prepareWorkflow(JSON.parse(raw),{...request,referenceFilename:'reference.png'});
+      const preview=this.prepareWorkflow(JSON.parse(raw),{...request,referenceFilename:'reference.png',poseFilename:'pose.png',wardrobeFilename:request.wardrobeReferencePath?'wardrobe.png':undefined});
       let referenceFilename:string|undefined;
+      if(request.requireReference&&!preview.settings.referenceConditioning)throw new Error('Episode image workflow must consume the approved reference image');
       if(preview.settings.referenceConditioning){
         const referencePath=request.characterReferencePaths?.[0];
         if(!referencePath)throw new Error('Reference-conditioned workflow requires an approved character reference image');
         const reference=await resolveStorageFile(process.env.MEDIA_STORAGE_PATH??path.resolve(process.cwd(),'../storage'),referencePath);
         referenceFilename=await this.uploadImage(reference);
       }
-      ({ workflow, settings } = this.prepareWorkflow(JSON.parse(raw), {...request,referenceFilename}));
+      let wardrobeFilename:string|undefined;
+      if(request.wardrobeReferencePath){
+        const wardrobe=await resolveStorageFile(process.env.MEDIA_STORAGE_PATH??path.resolve(process.cwd(),'../storage'),request.wardrobeReferencePath);
+        wardrobeFilename=await this.uploadImage(wardrobe);
+      }
+      let poseFilename:string|undefined;
+      const pose=request.characterView?CHARACTER_VIEW_SETTINGS[request.characterView].pose:undefined;
+      if(pose)poseFilename=await this.uploadImageBytes(characterPosePng(pose,request.width??448,request.height??672),'.png');
+      ({ workflow, settings } = this.prepareWorkflow(JSON.parse(raw), {...request,referenceFilename,poseFilename,wardrobeFilename}));
     } catch (error) {
       throw new ServiceUnavailableException(
         `Unable to load ComfyUI workflow: ${error instanceof Error ? error.message : 'Unknown error'}`,
@@ -310,14 +388,20 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     } catch (error) { return { state: 'blocked', detail: error instanceof Error ? error.message : String(error) }; }
   }
 
-  async generateVideo(request: VideoWorkflowRequest & { initialImagePrompt: string;characterReferencePaths?:string[];videoPreset?:VideoPreset;referenceImagePath?:string }, cancelled: () => Promise<boolean>) {
+  async generateVideo(request: VideoWorkflowRequest & { initialImagePrompt: string;characterReferencePaths?:string[];videoPreset?:VideoPreset;referenceImagePath?:string;aspectRatio?:'16:9'|'9:16' }, cancelled: () => Promise<boolean>) {
     const preset = resolveVideoPreset(request.videoPreset);
     if (!preset) throw new ServiceUnavailableException('Local video workflow is not configured; import a clip instead');
     if (request.durationSeconds > preset.maxDurationSeconds) throw new Error('Selected video preset supports shots of up to ' + preset.maxDurationSeconds + ' seconds');
+    const environment={...preset.environment};
+    if(request.aspectRatio==='16:9'&&preset.mode!=='custom'){
+      [environment.COMFYUI_VIDEO_WIDTH,environment.COMFYUI_VIDEO_HEIGHT]=[environment.COMFYUI_VIDEO_HEIGHT,environment.COMFYUI_VIDEO_WIDTH];
+    }
     const rawText = await fs.readFile(preset.workflowPath, 'utf8');
     const raw = JSON.parse(rawText);
-    const check = prepareVideoWorkflow(raw, { ...request, imageFilename: 'reference.png' }, preset.environment);
+    const check = prepareVideoWorkflow(raw, { ...request, imageFilename: 'reference.png' }, environment);
     const storageRoot = process.env.MEDIA_STORAGE_PATH ?? path.resolve(process.cwd(), '../storage');
+    if(request.aspectRatio && !check.settings.referenceConditioning)throw new Error('Cinematic episode clips require an image-to-video workflow');
+    if(request.aspectRatio && ((request.aspectRatio==='16:9') !== (check.settings.width>check.settings.height)))throw new Error('The configured video workflow aspect ratio does not match this episode');
     let initialImagePath = check.settings.referenceConditioning ? request.referenceImagePath : undefined;
     let generatedReference = false;
     let imageFilename: string | undefined;
@@ -332,7 +416,7 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     }
     try {
       if (initialImagePath) imageFilename = await this.uploadImage(initialImagePath);
-      const prepared = prepareVideoWorkflow(raw, { ...request, imageFilename }, preset.environment);
+      const prepared = prepareVideoWorkflow(raw, { ...request, imageFilename }, environment);
       const { submitted, output } = await this.submitWorkflow(prepared.graph, cancelled, true);
       const relativePath = 'generated/videos/' + randomUUID() + '.mp4';
       const destination = path.join(storageRoot, relativePath);
@@ -364,10 +448,11 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
   }
 
   private async uploadImage(file:string):Promise<string>{
-    const bytes=await fs.readFile(file);
+    return this.uploadImageBytes(await fs.readFile(file),path.extname(file).toLowerCase());
+  }
+  private async uploadImageBytes(bytes:Buffer,ext:string):Promise<string>{
     if(bytes.length>20*1024*1024)throw new Error('Reference image exceeds 20 MB');
     const form=new FormData();
-    const ext=path.extname(file).toLowerCase();
     if(!['.png','.jpg','.jpeg','.webp'].includes(ext))throw new Error('Unsupported reference image format');
     form.append('image',new Blob([new Uint8Array(bytes)],{type:ext==='.png'?'image/png':ext==='.webp'?'image/webp':'image/jpeg'}),randomUUID()+ext);
     form.append('type','input');
@@ -379,18 +464,27 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
   }
 
   private async submitWorkflow(workflow: Record<string, unknown>, isCancellationRequested: () => Promise<boolean>, video = false) {
+    const submitTimeout = this.positiveTimeout('COMFYUI_SUBMIT_TIMEOUT_MS', 90_000, 1000, 180_000);
+    const generationTimeout = this.generationTimeout(video);
+    this.positiveTimeout('COMFYUI_MONITOR_REQUEST_TIMEOUT_MS', 30_000, 1000, 120_000);
     return this.gpu.runExclusive(async (reservation) => {
       if (await isCancellationRequested()) throw new ImageGenerationCancelled();
       const requestedPromptId = randomUUID();
       await reservation.recordProviderJob(requestedPromptId);
-      const submit = await fetch(`${this.baseUrl}/prompt`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prompt: workflow, prompt_id: requestedPromptId }),
-        signal: AbortSignal.timeout(30_000),
-      });
+      let submit: Response;
+      try {
+        submit = await fetch(`${this.baseUrl}/prompt`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ prompt: workflow, prompt_id: requestedPromptId }),
+          signal: AbortSignal.timeout(submitTimeout),
+        });
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        throw new ServiceUnavailableException('ComfyUI POST /prompt submission for ' + requestedPromptId + ' failed: ' + reason + '; submission outcome unknown, no automatic resubmission');
+      }
       if (!submit.ok) {
-        const detail = await submit.text();
+        const detail = await submit.text().catch(error => 'Could not read submission response: ' + String(error));
         if ([400, 404, 422].includes(submit.status)) {
           throw new GpuExecutionFinishedError(`ComfyUI rejected prompt (${submit.status}): ${detail}`);
         }
@@ -399,15 +493,19 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
         );
       }
 
-      const submitted = await submit.json() as { prompt_id?: string };
-      if (!submitted.prompt_id) {
+      let submitted: { prompt_id?: string };
+      try { submitted = await submit.json() as { prompt_id?: string }; }
+      catch (error) {
+        throw new ServiceUnavailableException('ComfyUI POST /prompt response for ' + requestedPromptId + ' could not be read: ' + String(error) + '; no automatic resubmission');
+      }
+      if (!submitted || typeof submitted.prompt_id !== 'string' || !submitted.prompt_id.trim()) {
         throw new ServiceUnavailableException('ComfyUI did not return a prompt ID');
       }
       if (submitted.prompt_id !== requestedPromptId) {
         await reservation.recordProviderJob(submitted.prompt_id);
       }
 
-      const output = await this.waitForOutput(submitted.prompt_id, isCancellationRequested, video);
+      const output = await this.waitForOutput(submitted.prompt_id, isCancellationRequested, video, generationTimeout);
       return { submitted, output };
     }, 'comfyui', this.baseUrl);
   }
@@ -419,13 +517,13 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
   } {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Workflow must be a JSON object');
     const workflow = raw as Record<string, unknown>;
-    const nodes = Object.values(workflow).map((value) => {
+    const nodes = Object.entries(workflow).map(([id,value]) => {
       if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid workflow node');
       const node = value as { class_type?: unknown; inputs?: unknown };
       if (typeof node.class_type !== 'string' || !node.inputs || typeof node.inputs !== 'object' || Array.isArray(node.inputs)) {
         throw new Error('Invalid workflow node inputs');
       }
-      return { type: node.class_type, inputs: node.inputs as Record<string, unknown> };
+      return { id, type: node.class_type, inputs: node.inputs as Record<string, unknown> };
     });
     const one = (type: string) => {
       const matches = nodes.filter((node) => node.type === type);
@@ -439,7 +537,74 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
       references[0].inputs.image=request.referenceFilename;
     }
     const sampler = one('KSampler');
-    const latent = one('EmptyLatentImage');
+    if(references.length){
+      // A LoadImage placeholder alone is not proof of conditioning. Trace actual sampler inputs.
+      const byId=new Map(nodes.map(n=>[n.id,n]));
+      const visited=new Set<string>();
+      const depends=(input:unknown):boolean=>{
+        if(!Array.isArray(input)||input.length!==2||typeof input[0]!=='string'||typeof input[1]!=='number')return false;
+        const id=input[0];
+        if(id===references[0].id)return true;
+        if(visited.has(id))return false;
+        visited.add(id);
+        const node=byId.get(id);
+        return !!node&&Object.values(node.inputs).some(depends);
+      };
+      if(![sampler.model,sampler.latent_image,sampler.positive].some(depends))throw new Error('Reference image is disconnected from the sampler');
+    }
+    const latentNodes = nodes.filter(node=>node.type==='EmptyLatentImage');
+    const scales = nodes.filter(node=>node.type==='ImageScale');
+    // img2img uses LoadImage -> ImageScale -> VAEEncode -> KSampler. IPAdapter uses EmptyLatentImage.
+    const encoded = nodes.some(node=>node.type==='VAEEncode');
+    if (encoded && (references.length!==1 || scales.length!==1 || latentNodes.length!==0)) throw new Error('Invalid img2img reference workflow');
+    const latent = encoded ? scales[0].inputs : one('EmptyLatentImage');
+    if(encoded && (typeof sampler.denoise!=='number' || sampler.denoise<=0 || sampler.denoise>.65))throw new Error('Reference img2img denoise must be >0 and <=0.65');
+    let poseGuided=false;
+    let wardrobeConditioned=false;
+    if(request.freshReference){
+      const adapter=nodes.find(n=>n.type==='IPAdapterAdvanced');
+      if(!references.length||encoded||sampler.denoise!==1||!adapter||JSON.stringify(sampler.model)!==JSON.stringify([adapter.id,0])||JSON.stringify(adapter.inputs.image)!==JSON.stringify([references[0].id,0]))throw new Error('Cinematic shot requires a fresh reference adapter graph');
+      Object.assign(adapter.inputs,{weight:.55,end_at:.75});
+    }
+    let characterReferenceWeight:number|undefined;
+    if(request.characterView){
+      const view=CHARACTER_VIEW_SETTINGS[request.characterView];
+      const adapterNodes=nodes.filter(n=>n.type==='IPAdapterAdvanced');
+      const adapter=adapterNodes.find(n=>JSON.stringify(n.inputs.image)===JSON.stringify([references[0]?.id,0]));
+      const wardrobes=nodes.filter(n=>n.type==='LoadImage'&&n.inputs.image==='{{wardrobe_image}}');
+      const dual=!!request.wardrobeFilename;
+      const wardrobeAdapter=adapterNodes.find(n=>n!==adapter);
+      const link=(value:unknown,id:string,index=0)=>Array.isArray(value)&&value.length===2&&value[0]===id&&value[1]===index;
+      if(encoded||sampler.denoise!==1||latentNodes.length!==1||!link(sampler.latent_image,latentNodes[0].id)||
+        references.length!==1||adapterNodes.length!==(dual?2:1)||!adapter||
+        !link(sampler.model,dual?wardrobeAdapter?.id??'':adapter.id)||!link(adapter.inputs.image,references[0].id)){
+        throw new Error('Character views require a fresh EmptyLatentImage and a connected IPAdapterAdvanced identity reference; img2img cannot change framing reliably');
+      }
+      // The face-focused adapter avoids treating the entire portrait as the composition target.
+      const loader=nodes.find(n=>n.type==='IPAdapterModelLoader'&&link(adapter.inputs.ipadapter,n.id));
+      const vision=nodes.find(n=>n.type==='CLIPVisionLoader');
+      if(!loader||!vision||!link(adapter.inputs.ipadapter,loader.id)||!link(adapter.inputs.clip_vision,vision.id))throw new Error('Character identity adapter model/vision encoder is disconnected');
+      if(!link(adapter.inputs.model,nodes.find(n=>n.type==='CheckpointLoaderSimple')?.id??''))throw new Error('Identity adapter checkpoint disconnected');
+      if(dual){
+        const wardrobeLoader=nodes.find(n=>n.type==='IPAdapterModelLoader'&&n.inputs.ipadapter_file==='ip-adapter-plus_sd15.safetensors');
+        if(wardrobes.length!==1||!wardrobeAdapter||!wardrobeLoader||!link(wardrobeAdapter.inputs.image,wardrobes[0].id)||!link(wardrobeAdapter.inputs.model,adapter.id)||!link(wardrobeAdapter.inputs.ipadapter,wardrobeLoader.id)||!link(wardrobeAdapter.inputs.clip_vision,vision.id))throw new Error('Wardrobe adapter disconnected from identity/sampler');
+        wardrobes[0].inputs.image=request.wardrobeFilename;
+        Object.assign(wardrobeAdapter.inputs,{weight:(request.characterView==='back'||request.characterView==='pose') ? .62 : .42,start_at:0,end_at:.72});
+        wardrobeConditioned=true;
+      }else if(wardrobes.length)throw new Error('Wardrobe reference filename required');
+      Object.assign(adapter.inputs,{weight:view.weight,start_at:0,end_at:view.endAt});
+      characterReferenceWeight=view.weight;
+      const poses=nodes.filter(n=>n.type==='LoadImage'&&n.inputs.image==='{{pose_image}}');
+      if(view.pose){
+        const control=nodes.find(n=>n.type==='ControlNetApplyAdvanced'),controlLoader=nodes.find(n=>n.type==='ControlNetLoader');
+        if(poses.length!==1||!request.poseFilename||!control||!controlLoader||
+          !link(control.inputs.control_net,controlLoader.id)||!link(control.inputs.image,poses[0].id)||
+          !link(sampler.positive,control.id)||!link(sampler.negative,control.id,1))throw new Error('Character body-view pose guide must be connected through ControlNet to both sampler conditionings');
+        poses[0].inputs.image=request.poseFilename;
+        Object.assign(control.inputs,{strength:view.controlStrength,start_percent:0,end_percent:0.8});
+        poseGuided=true;
+      }else if(poses.length)throw new Error('Expression/angle graph must not use a body pose placeholder');
+    }
     const checkpoint = one('CheckpointLoaderSimple');
     const positive = nodes.filter((node) => node.type === 'CLIPTextEncode' && node.inputs.text === '{{prompt}}');
     const negative = nodes.filter((node) => node.type === 'CLIPTextEncode' && node.inputs.text === '{{negative_prompt}}');
@@ -465,20 +630,27 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     checkpoint.ckpt_name = checkpointName;
     return {
       workflow,
-      settings: { width, height, seed, steps, sampler: samplerName, checkpoint: checkpointName, referenceConditioning:references.length===1 },
+      settings: { width, height, seed, steps, sampler: samplerName, checkpoint: checkpointName, referenceConditioning:references.length===1, referenceMethod:encoded?'img2img':references.length?'adapter':'none',...(request.characterView?{characterView:request.characterView,poseGuided,wardrobeConditioned,characterReferenceWeight:characterReferenceWeight!}: {}) },
       nodeTypes: [...new Set(nodes.map((node) => node.type))],
     };
+  }
+
+  private generationTimeout(video: boolean): number {
+    return this.positiveTimeout(video ? 'COMFYUI_VIDEO_GENERATION_TIMEOUT_MS' : 'COMFYUI_IMAGE_GENERATION_TIMEOUT_MS',
+      video ? 1_800_000 : 600_000, 1000, 3_600_000);
   }
 
   private async waitForOutput(
     promptId: string,
     isCancellationRequested: () => Promise<boolean> = async () => false,
     video = false,
+    timeout = this.generationTimeout(video),
   ): Promise<{ bytes: Buffer; filename?: string }> {
     let cancellationAccepted = false;
-    for (let attempt = 0; attempt < (video ? 600 : 120); attempt += 1) {
+    const deadline = Date.now() + timeout;
+    while (Date.now() < deadline) {
       if (cancellationAccepted) {
-        if (!(await this.isPromptQueued(promptId))) throw new ImageGenerationCancelled();
+        if (!(await this.isPromptQueued(promptId, deadline))) throw new ImageGenerationCancelled();
       } else if (await isCancellationRequested()) {
         const cancel = await fetch(`${this.baseUrl}/api/jobs/${encodeURIComponent(promptId)}/cancel`, {
           method: 'POST',
@@ -494,79 +666,77 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
         }
         cancellationAccepted = (result as { cancelled: boolean }).cancelled;
         if (cancellationAccepted) {
-          if (!(await this.isPromptQueued(promptId))) throw new ImageGenerationCancelled();
+          if (!(await this.isPromptQueued(promptId, deadline))) throw new ImageGenerationCancelled();
           await new Promise((resolve) => setTimeout(resolve, 3000));
           continue;
         }
       }
-      const response = await fetch(`${this.baseUrl}/history/${promptId}`, {
-        signal: AbortSignal.timeout(10_000),
-      });
-      if (!response.ok) {
-        throw new ServiceUnavailableException(`ComfyUI history request failed (${response.status}): ${await response.text()}`);
-      }
-      if (response.ok) {
-        const history = await response.json() as Record<string, {
+      {
+        const history = await this.monitorJson<Record<string, {
           outputs?: Record<string, Record<string, Array<{ filename: string; subfolder?: string; type?: string }>>>;
           status?: { status_str?: string; completed?: boolean; messages?: unknown };
-        }>;
+        }>>('/history/' + encodeURIComponent(promptId), 'history request for prompt ' + promptId, deadline);
         const promptHistory = history[promptId];
         if (promptHistory?.status?.status_str === 'error') {
           const message = `ComfyUI execution failed: ${JSON.stringify(promptHistory.status.messages ?? [])}`;
-          if (!(await this.isPromptQueued(promptId))) throw new GpuExecutionFinishedError(message);
-          throw new ServiceUnavailableException(`${message}; prompt is still queued`);
+          if (!(await this.isPromptQueued(promptId, deadline))) throw new GpuExecutionFinishedError(message);
+          // ComfyUI can publish error history just before removing the running prompt.
+          // Keep monitoring it rather than abandoning a still-active reservation.
+          await new Promise((resolve) => setTimeout(resolve, 3000));
+          continue;
         }
         const image = Object.values(promptHistory?.outputs ?? {})
           .flatMap((output) => (video ? ['videos','gifs','images'] : ['images']).flatMap(key=>Array.isArray(output[key])?output[key]:[]))
           .find((item) => item && typeof item.filename === 'string' && item.filename && (!video || /\.(mp4|webm)$/i.test(item.filename)));
-        if (image && promptHistory?.status?.status_str === 'success' &&
-            promptHistory.status.completed === true && !(await this.isPromptQueued(promptId))) {
-          const params = new URLSearchParams({
-            filename: image.filename,
-            subfolder: image.subfolder ?? '',
-            type: image.type ?? 'output',
-          });
-          const download = await fetch(`${this.baseUrl}/view?${params.toString()}`, {
-            signal: AbortSignal.timeout(30_000),
-          });
-          if (!download.ok) {
-            throw new ServiceUnavailableException(
-              `ComfyUI output download failed (${download.status})`,
-            );
+        if (promptHistory?.status?.status_str === 'success' &&
+            promptHistory.status.completed === true && !(await this.isPromptQueued(promptId, deadline))) {
+          // The execution is already terminal and the tracked prompt is no longer in the queue.
+          // Missing or failed output downloads cannot make that execution active again.
+          if (!image) {
+            throw new GpuExecutionFinishedError(video
+              ? 'Local video workflow completed without an MP4 or WebM output'
+              : 'Local image workflow completed without an image output');
           }
-          if (!video) return { bytes: Buffer.from(await download.arrayBuffer()) };
-          const reader = download.body?.getReader();
-          if (!reader) throw new GpuExecutionFinishedError('Video output has no body');
-          const chunks: Buffer[] = [];
-          let size = 0;
-          while (true) {
-            const chunk = await reader.read();
-            if (chunk.done) break;
-            size += chunk.value.byteLength;
-            if (size > MAX_SCENE_VIDEO_BYTES) {
-              await reader.cancel();
-              throw new GpuExecutionFinishedError('Generated clip exceeds 50 MB');
+          try {
+            const params = new URLSearchParams({
+              filename: image.filename,
+              subfolder: image.subfolder ?? '',
+              type: image.type ?? 'output',
+            });
+            const download = await fetch(`${this.baseUrl}/view?${params.toString()}`, {
+              signal: AbortSignal.timeout(30_000),
+            });
+            if (!download.ok) throw new Error(`HTTP ${download.status}`);
+            if (!video) return { bytes: Buffer.from(await download.arrayBuffer()) };
+            const reader = download.body?.getReader();
+            if (!reader) throw new Error('Video output has no body');
+            const chunks: Buffer[] = [];
+            let size = 0;
+            while (true) {
+              const chunk = await reader.read();
+              if (chunk.done) break;
+              size += chunk.value.byteLength;
+              if (size > MAX_SCENE_VIDEO_BYTES) {
+                await reader.cancel();
+                throw new Error('Generated clip exceeds 50 MB');
+              }
+              chunks.push(Buffer.from(chunk.value));
             }
-            chunks.push(Buffer.from(chunk.value));
+            return { bytes: Buffer.concat(chunks), filename: image.filename };
+          } catch (error) {
+            const reason = error instanceof Error ? error.message : String(error);
+            throw new GpuExecutionFinishedError(`ComfyUI output download failed after prompt ${promptId} completed: ${reason}`);
           }
-          return { bytes: Buffer.concat(chunks), filename: image.filename };
-        }
-        if (video && promptHistory?.status?.status_str === 'success' && promptHistory.status.completed &&
-            !image && !(await this.isPromptQueued(promptId))) {
-          throw new GpuExecutionFinishedError('Local video workflow completed without an MP4 or WebM output');
         }
       }
       await new Promise((resolve) => setTimeout(resolve, 3000));
     }
-    throw new ServiceUnavailableException('ComfyUI generation timed out; verify provider state');
+    throw new ServiceUnavailableException('ComfyUI generation monitoring timed out after ' + timeout + ' ms for prompt ' + promptId + '; verify provider state');
   }
 
-  private async isPromptQueued(promptId: string): Promise<boolean> {
-    const response = await fetch(`${this.baseUrl}/queue`, { signal: AbortSignal.timeout(10_000) });
-    if (!response.ok) {
-      throw new ServiceUnavailableException(`ComfyUI queue check failed (${response.status})`);
-    }
-    const queue = await response.json() as { queue_running?: unknown; queue_pending?: unknown };
+  private async isPromptQueued(promptId: string, deadline: number): Promise<boolean> {
+    const queue = await this.monitorJson<{ queue_running?: unknown; queue_pending?: unknown }>(
+      '/queue', 'queue check for prompt ' + promptId, deadline);
     const valid = (value: unknown): value is Array<[unknown, string, ...unknown[]]> =>
       Array.isArray(value) && value.every((item) => Array.isArray(item) && typeof item[1] === 'string');
     if (!valid(queue.queue_running) || !valid(queue.queue_pending)) {
