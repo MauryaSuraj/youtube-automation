@@ -1,3 +1,4 @@
+import { renderNarratedStory } from './narrated-renderer';
 import { effectWav, soundCues } from '../episode/sound-cues';
 import { episodeShot, hasEpisodeVideo } from '../episode/episode-shot';
 import {
@@ -724,16 +725,20 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
       const srtPath = path.join(outputDir, 'subtitles.srt');
       if (!visualStory) await fs.writeFile(srtPath, this.buildSrt(timeline), 'utf8');
 
-      const remotionTempPath = path.join(outputDir, '.remotion-output.mp4');
+      const assembledPath = path.join(outputDir, '.assembled-output.mp4');
       const mp4Path = path.join(outputDir, 'output.mp4');
-      if (visualStory) await renderVisualStory(timeline, project, publicDir, remotionTempPath);
-      else await this.renderWithRemotion(project, timeline, publicDir, remotionTempPath,editing.config);
+      const renderEngine=visualStory?'ffmpeg-visual':process.env.NARRATED_RENDER_ENGINE==='remotion'?'remotion':'ffmpeg-narrated';
+      if (visualStory) await renderVisualStory(timeline, project, publicDir, assembledPath);
+      else if(renderEngine==='remotion')await this.renderWithRemotion(project, timeline, publicDir, assembledPath,editing.config);
+      else await renderNarratedStory(timeline,project,publicDir,assembledPath,editing.config,
+        async(done,total)=>this.updateProgress(job,attempt!,20+Math.floor(60*done/total)));
       await this.updateProgress(job, attempt, 85);
 
-      if(editing.config.music||editing.config.cue)await mixEditingAudio(remotionTempPath,mp4Path,timeline,!visualStory,editing);
-      else await this.runFfmpeg(['-y','-i',remotionTempPath,'-c','copy','-movflags','+faststart',mp4Path]);
+      if(editing.config.music||editing.config.cue)await mixEditingAudio(assembledPath,mp4Path,timeline,!visualStory,editing);
+      else await this.runFfmpeg(['-y','-i',assembledPath,'-c','copy','-movflags','+faststart',mp4Path]);
 
-      await this.runFfmpeg(['-v', 'error', '-xerror', '-i', mp4Path, '-f', 'null', '-']);
+      await fs.rm(assembledPath,{force:true});
+      await this.runFfmpeg(['-v', 'error', '-xerror', '-threads', '1', '-i', mp4Path, '-f', 'null', '-']);
       const ffprobe = await this.runFfprobe([
         '-v',
         'error',
@@ -747,6 +752,7 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
         ffprobe, project.width, project.height, project.fps,
         timeline.reduce((total, scene) => total + scene.durationSeconds, 0), !visualStory||!!editing.config.music||!!(editing.config.cue&&timeline.length>1),
       );
+      quality.details.renderEngine=renderEngine;
       if (!quality.passed) throw new Error('Rendered video failed quality checks');
 
       const thumbnailPath = path.join(outputDir, 'thumbnail.jpg');

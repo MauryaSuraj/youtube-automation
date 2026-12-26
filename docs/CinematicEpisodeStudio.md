@@ -150,3 +150,23 @@ relevant reference card; approving an image is separate from approving the
 character/location text, and does not reset the screenplay or storyboard. The
 handoff button remains disabled until all required references and creative steps
 are approved. The backend independently checks approvals and file integrity.
+
+## Local narrated render assembly
+
+The default narrated render engine is FFmpeg, processing one shot at a time.
+It does not launch Chromium or Remotion's native compositor, avoiding the
+observed compositor SIGSEGV path. Approved cinematic clips are decoded and
+cropped to the output aspect ratio, then hold their last frame if narration
+extends them. Still shots retain static/pan/push/pull animation, cuts/fades,
+Hindi-capable libass captions and original approved voice/cues. Shot video
+segments are joined with exact durations; PCM audio is concatenated before a
+single AAC encode. Progress advances during assembly, and an individual shot
+failure reports its title. The normal final decode and metadata quality checks
+remain mandatory. Caption styling may differ from the old browser renderer.
+
+Set `NARRATED_RENDER_ENGINE=remotion` only if intentionally using the legacy
+renderer; FFmpeg is the default. Restart production from the video project after
+a failed managed render; unchanged approved assets are reused. For a manual
+render, retry its failed render project. Confirm any previously running render
+has actually stopped before recovering a stale job. No database reset, model
+download or media regeneration is required for this change.

@@ -207,16 +207,20 @@ current script and scene revision; legacy assets without revision metadata
 remain accessible but must be regenerated for production. Editing a scene
 creates a new draft script revision and requires reapproval. If voice audio is
 longer than its scene, the rendered scene extends to the next whole second to
-preserve the audio; the saved storyboard duration is unchanged. Rendering uses
-local Remotion, Chromium and FFmpeg from the backend image, not paid APIs.
+preserve the audio; the saved storyboard duration is unchanged. Narrated renders
+use sequential local FFmpeg shot assembly by default. Remotion/Chromium remains
+an optional legacy renderer (`NARRATED_RENDER_ENGINE=remotion`), and visual
+stories continue to use verified video clips with FFmpeg. No paid APIs are used
+for assembly.
 
 The project page reports queue state and errors and links to the MP4, thumbnail
-and SRT through authenticated endpoints. The video includes one subtitle per
-scene; cues use scene boundaries, not word-level narration timing. Current
-renders use one voice track per scene: music, separate dialogue and sound effect
-mixing are not yet supported. Review the picture, voice and subtitle timing
-manually; the automated checks validate decoding, streams, format and duration,
-not artistic quality.
+and SRT through authenticated endpoints. Narrated rendering preserves the approved
+media, motion, captions, held final clip frames, narration and timed effects.
+The local editing audio library can mix creator-provided licensed tracks. Caption
+timings are estimated from narration duration, not speech-aligned word timestamps;
+the FFmpeg caption styling differs slightly from the Remotion browser styling.
+Review the whole picture, voice and subtitle timing manually; the automated
+checks validate decoding, streams, format and duration, not artistic quality.
 
 Files are stored in the media volume under
 `projects/<project-id>/renders/<job-id>/output/`. Successful rerenders replace
