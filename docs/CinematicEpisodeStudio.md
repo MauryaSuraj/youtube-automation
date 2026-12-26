@@ -112,3 +112,23 @@ All endpoints are authenticated, channel and project scoped under
 Stages: story, characters, environments, screenplay, shots. References use
 `character:ID` or `environment:ID`. Mutations include the latest revision
 (except initial creation). Refresh after a conflict.
+
+## Recovery from incomplete local story JSON
+
+Story development no longer requests an entire long episode as one response.
+The API first drafts the premise and ending, world rules, and clues (separately
+for longer episodes), then a compact ordered plot outline and up to four
+detailed plot scenes at a time. The backend assigns stable scene IDs and exact
+runtime (retaining already-correct proposed timings). The full reviewable
+story is committed atomically at the original episode revision; no partial
+results replace existing drafts. A completed invalid batch is retried with a
+bounded larger budget and, when needed, two smaller scene groups. Transport
+timeouts and uncertain GPU reservations are not retried automatically.
+
+Hindi drafts must primarily use Devanagari. This is a structural check, not a
+guarantee of fluent language, story quality or fidelity to an externally
+approved canon. Review the result before approval. Existing story editor
+imports and manual edits are unchanged. Large episodes on a CPU may require
+several minutes per pass; keep the page open. The interface identifies the
+failed substep if the model cannot complete it. If a scheduler timeout occurs,
+check provider state rather than clearing the reservation blindly.

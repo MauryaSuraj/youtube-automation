@@ -19,6 +19,17 @@ describe('Ollama GPU reservations', () => {
     expect(client.eval).toHaveBeenCalledTimes(releases);
   });
 
+  it('preserves Ollama completion reason and token counts for truncation-aware callers', async () => {
+    const provider = new OllamaTextProvider({ runExclusive: async (fn:any) => fn() } as never);
+    const fetch=jest.spyOn(global, 'fetch').mockResolvedValue(new Response(JSON.stringify({
+      response:'{"title":"Incomplete',done:true,done_reason:'length',prompt_eval_count:420,eval_count:2400,
+    })));
+    await expect(provider.generate({model:'local',prompt:'story',numPredict:2400,numCtx:8192})).resolves.toMatchObject({
+      text:'{"title":"Incomplete',doneReason:'length',completionTokens:2400,promptTokens:420,
+    });
+    expect(JSON.parse(String(fetch.mock.calls[0][1]?.body))).toMatchObject({stream:false,keep_alive:0,options:{num_predict:2400,num_ctx:8192}});
+  });
+
   it('requires a valid empty Ollama model list before stopped-work recovery', async () => {
     const provider = new OllamaTextProvider({} as never);
     const fetch = jest.spyOn(global, 'fetch');

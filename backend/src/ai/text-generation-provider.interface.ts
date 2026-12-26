@@ -17,6 +17,7 @@ export interface TextGenerationResult {
   promptTokens: number;
   completionTokens: number;
   durationMs: number;
+  doneReason?: string; // e.g. Ollama stop or length (token budget exhausted)
 }
 
 export interface TextGenerationProvider {
