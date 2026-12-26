@@ -9,7 +9,7 @@ const exec=promisify(execFile);
 const TrackName=z.string().max(150).regex(/^[a-zA-Z0-9][a-zA-Z0-9 _.-]*\.(wav|mp3|ogg|m4a)$/i);
 export const EditingConfigSchema=z.object({music:TrackName.nullable().default(null),musicVolume:z.number().min(0).max(.3).default(.12),
   cue:TrackName.nullable().default(null),cueVolume:z.number().min(0).max(.35).default(.12),licensed:z.boolean().default(false),
-  captions:z.boolean().default(true),transition:z.enum(['cut','fade']).default('fade'),animateStills:z.boolean().default(true)}).strict()
+  captions:z.boolean().default(true),transition:z.enum(['cut','fade']).default('cut'),animateStills:z.boolean().default(true)}).strict()
   .refine(x=>!(x.music||x.cue)||x.licensed,'Confirm rights to use selected audio');
 export const EditingSnapshotSchema=z.object({config:EditingConfigSchema,musicSha256:z.string().regex(/^[a-f0-9]{64}$/).nullable(),cueSha256:z.string().regex(/^[a-f0-9]{64}$/).nullable()}).strict()
   .refine(s=>Boolean(s.config.music)===Boolean(s.musicSha256)&&Boolean(s.config.cue)===Boolean(s.cueSha256),'Editing snapshot track mismatch');
@@ -35,7 +35,15 @@ export async function freezeEditing(value:unknown):Promise<EditingSnapshot>{
 export function captionCues(text:string,duration:number){
   const words=text.trim().split(/\s+/u).filter(Boolean);if(!words.length||duration<=0)return [];
   const result:Array<{text:string;start:number;end:number}>=[];
-  for(let i=0;i<words.length;i+=6)result.push({text:words.slice(i,i+6).join(' '),start:duration*i/words.length,end:duration*Math.min(i+6,words.length)/words.length});
+  let cursor=0;
+  while(cursor<words.length){
+    const limit=Math.min(cursor+6,words.length);let end=limit;
+    // Prefer a complete sentence or clause. Never split an individual Hindi word.
+    for(let i=limit;i>cursor;i--)if(/[।!?…]$|\.$/u.test(words[i-1])){end=i;break;}
+    if(end===limit)for(let i=limit;i>cursor+1;i--)if(/[,;:]$/u.test(words[i-1])){end=i;break;}
+    result.push({text:words.slice(cursor,end).join(' '),start:duration*cursor/words.length,end:duration*end/words.length});
+    cursor=end;
+  }
   return result;
 }
 /** Local licensed audio only; keep original video stream and exact timeline length. */

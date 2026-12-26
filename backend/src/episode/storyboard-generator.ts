@@ -75,13 +75,13 @@ export async function generateStoryboard(writer:Writer,request:Request):Promise<
   const reserve=(content.story?.scenes??[]).filter(s=>s.id!==scene.id&&!storyboarded.has(s.id)).reduce((sum,s)=>sum+Math.ceil(s.durationSeconds/30),0);
   const min=Math.ceil(scene.durationSeconds/30),max=Math.min(40,scene.durationSeconds,300-usedIds.size-reserve);
   if(max<min)throw new BadRequestException('Not enough remaining episode shot capacity (300 shots). Reduce existing shot counts or edit the storyboard manually.');
-  const recommended=Math.max(min,Math.min(max,Math.ceil(scene.durationSeconds/8)));
+  const recommended=Math.max(min,Math.min(max,Math.ceil(scene.durationSeconds/(brief.durationSeconds<=60?6:8))));
   const cast=(content.characters??[]).filter(c=>screenplay.characterIds.includes(c.id));
   const locations=(content.environments??[]).filter(e=>screenplay.environmentIds.includes(e.id));
   const spoken=[screenplay.narration,...screenplay.dialogues.map(d=>d.text)].join(' ');
   const setting={scene,style:brief.style,genre:brief.genre,aspectRatio:brief.aspectRatio,language:brief.language};
   const outline=await draft(writer,request,'shot outline',z.object({beats:z.array(beatSchema).min(min).max(max)}).strict(),
-    'Plan the complete scene in chronological visual beats. Use '+min+'–'+max+' shots, preferably around '+recommended+' (unless creator specifies another feasible count). Each shot 1–30 seconds, total '+scene.durationSeconds+' seconds. Use only listed environment and cast IDs; at most one visible character per shot (shot/reverse-shot), or none for inserts. Keep each beat to one concise sentence. Match the approved spoken text and action; do not rewrite dialogue.',
+    'Plan the complete scene in chronological visual beats. Use '+min+'–'+max+' shots, preferably around '+recommended+' (unless creator specifies another feasible count). Each shot 1–30 seconds, total '+scene.durationSeconds+' seconds. Use only listed environment and cast IDs; at most one visible character per shot (shot/reverse-shot), or none for inserts. Prefer a new visual event every 5–8 seconds; never use multiple shots merely to restate the same pose. Establish the setting, reveal specific objects/clues and cut to reactions. Use no character IDs for unoccupied location/object shots. Keep each beat to one concise sentence. Match the approved spoken text and action; do not rewrite dialogue.',
     {...setting,screenplay,cast:cast.map(c=>({id:c.id,name:c.name,role:c.role})),locations:locations.map(e=>({id:e.id,name:e.name}))},
     Math.min(3200,Math.max(1000,recommended*120+600)),value=>{
       for(const b of value.beats){
@@ -106,11 +106,11 @@ export async function generateStoryboard(writer:Writer,request:Request):Promise<
     try{
       const value=await draft(writer,request,'shots '+targets[0].id+'–'+targets.at(-1)!.id,
         z.object({shots:z.array(detailSchema).length(targets.length)}).strict(),
-        'Expand ONLY target shots in order. Return exact IDs, no duration, environment, character or narration fields; the application adds those. Use the fixed visible person, location, beat and spoken segment to choose camera/framing and a specific image prompt in English. Respect appearance and costume; preserve scene lighting and props. Default to still-motion; LTX only for shots up to 5 seconds with simple movement. CharacterView must match visible angle/expression; auto for empty shots. Sound cues optional, maximum three with offsets strictly inside the shot. No filenames. Do not echo the full episode or invent dialogue.',
+        'Expand ONLY target shots in order. Return exact IDs, no duration, environment, character or narration fields; the application adds those. Use the fixed visible person, location, beat and spoken segment to choose camera/framing and a specific image prompt in English. Respect appearance and costume; preserve scene lighting and props. Vary framing deliberately: establishing wide, object detail, medium action, close-up reaction, over-the-shoulder where appropriate. Prioritize the exact subject, composition and action at the beginning of imagePrompt. For empty shots show only the object or location, no faces or hands. Do not repeat the previous composition. Default to still-motion; LTX only for shots up to 5 seconds with subtle camera or ambient movement, no complex hand action. CharacterView must match visible angle/expression; auto for empty shots. Sound cues optional, maximum three with offsets strictly inside the shot. No filenames. Do not echo the full episode or invent dialogue.',
         {...setting,action:screenplay.action,continuity:screenplay.continuity,
           cast:cast.filter(c=>selectedCast.has(c.id)).map(c=>({id:c.id,name:c.name,appearance:c.appearance,clothing:c.clothing,hairstyle:c.hairstyle,skinTone:c.skinTone,age:c.age})),
           locations:locations.filter(e=>selectedLocations.has(e.id)),
-          priorShot:shots.at(-1)?{id:shots.at(-1)!.id,action:shots.at(-1)!.action,continuity:shots.at(-1)!.continuity}:null,
+          priorShot:shots.at(-1)?{id:shots.at(-1)!.id,action:shots.at(-1)!.action,framing:shots.at(-1)!.framing,imagePrompt:shots.at(-1)!.imagePrompt,continuity:shots.at(-1)!.continuity}:null,
           precedingBeat:plan[start-1]?.beat??null,targets,followingBeat:plan[end]?.beat??null},
         700+targets.length*650, value=>{
           value.shots.forEach((s,i)=>{

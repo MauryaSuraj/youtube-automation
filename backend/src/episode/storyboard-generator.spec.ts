@@ -18,7 +18,7 @@ const input={model:'local',brief,content,scene:content.story!.scenes[0],screenpl
 const answer=(value:unknown,doneReason='stop'):TextGenerationResult=>({text:JSON.stringify(value),model:'local',promptTokens:100,completionTokens:100,durationMs:20,doneReason});
 const truncated={...answer({},'length'),text:'{"shots":[{"id":"SC001-SH01", "action":"unfinished',completionTokens:3300};
 const beats=(n=8)=>({beats:Array.from({length:n},(_,i)=>({beat:'Visual beat '+(i+1),durationSeconds:8,environmentId:'ENV001',characterIds:i%2?[]:['CHAR001']}))});
-const detail=(n:number)=>({id:'SC001-SH'+String(n).padStart(2,'0'),action:'Visual action '+n,emotion:'fear',framing:'wide',camera:'static',imagePrompt:'a cold empty platform',motionPrompt:'slow camera push',soundCues:[],continuity:'charcoal jacket',engine:'still-motion'});
+const detail=(n:number)=>({id:'SC001-SH'+String(n).padStart(2,'0'),action:'Visual action '+n,emotion:'fear',framing:n%2?'wide':'detail',camera:'static',imagePrompt:'a cold empty platform at distinct angle '+n,motionPrompt:'slow camera push',soundCues:[],continuity:'charcoal jacket',engine:'still-motion'});
 const details=(...ns:number[])=>({shots:ns.map(detail)});
 
 describe('bounded local storyboard generation',()=>{

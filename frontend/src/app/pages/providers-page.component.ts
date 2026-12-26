@@ -64,7 +64,7 @@ interface GpuStatus {
               <small>{{ref.detail}}</small>
             }
             @if (status.characterFrontConfiguration; as front) {<small>Wardrobe master: {{front.state}} · {{front.workflow}}</small><small>{{front.detail}}</small>}
-            @if (status.cinematicReferenceConfiguration; as fresh) {<small>Cinematic shot reference: {{fresh.state}} · {{fresh.workflow}}</small><small>{{fresh.detail}}</small>}
+            @if (status.cinematicReferenceConfiguration; as fresh) {<small>Fresh cinematic character &amp; location shots: {{fresh.state}} · {{fresh.workflow}}</small><small>{{fresh.detail}}</small>}
             @if (status.characterViewConfiguration; as cv) {
               <small>Dual-reference angles &amp; expressions: {{cv.state==='checks_passed'?'checks passed':cv.state}} · {{cv.workflow||'not configured'}}</small><small>{{cv.detail}}</small>
             }

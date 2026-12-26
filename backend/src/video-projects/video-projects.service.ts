@@ -1,8 +1,8 @@
-import { episodeShot } from '../episode/episode-shot';
+import { episodeShot, isGuidedEpisode } from '../episode/episode-shot';
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { isUUID } from 'class-validator';
-import { isApprovedAsset, sceneRevision } from '../common/production-prerequisites';
+import { isApprovedAsset, isHumanApprovedAsset, sceneRevision } from '../common/production-prerequisites';
 import { VisualStoryboardSchema, mediaRequirement } from '../common/visual-story';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateVideoProjectDto, UpdateVideoProjectDto } from './dto/create-video-project.dto';
@@ -257,7 +257,7 @@ export class VideoProjectsService {
       const revision = sceneRevision(scene);
       const approved = (kind: 'SCENE_IMAGE' | 'VOICE_AUDIO' | 'SCENE_VIDEO') => assets.some(
         (asset) => asset.sceneId === scene.id && asset.kind === kind && Boolean(asset.relativePath) &&
-          isApprovedAsset(asset.metadata, script.version, revision),
+          (isGuidedEpisode(script.content)?isHumanApprovedAsset:isApprovedAsset)(asset.metadata, script.version, revision),
       );
       return {
         id: scene.id, revision, sceneNumber: scene.sceneNumber, title: scene.sceneTitle,

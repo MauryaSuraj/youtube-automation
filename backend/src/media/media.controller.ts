@@ -211,6 +211,11 @@ export class MediaController {
     return this.media.approveAsset(user.id, channelId, assetId);
   }
 
+  @Post('channels/:channelId/media/assets/:assetId/reject')
+  rejectAsset(@CurrentUser() user: AuthenticatedUser,@Param('channelId') channelId:string,@Param('assetId') assetId:string){
+    return this.media.approveAsset(user.id,channelId,assetId,false);
+  }
+
   @Get('channels/:channelId/media/assets/:assetId/file')
   @Header('Cache-Control', 'private, max-age=3600')
   async getAssetFile(

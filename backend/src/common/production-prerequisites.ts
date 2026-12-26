@@ -39,3 +39,9 @@ export function sceneRevision(scene: ScriptScene): string {
     subtitleText, imagePrompt, continuityNotes,
   })).digest('hex');
 }
+/** A decoded file is not a visual or listening review. Existing owner reviews include reviewerId. */
+export function isHumanApprovedAsset(metadata: Prisma.JsonValue,scriptVersion:number,revision:string):boolean{
+  if(!isApprovedAsset(metadata,scriptVersion,revision)||!metadata||typeof metadata!=='object'||Array.isArray(metadata))return false;
+  const review=metadata.review;
+  return !!review&&typeof review==='object'&&!Array.isArray(review)&&typeof review.reviewerId==='string'&&!!review.reviewerId&&review.method!=='automatic-quality-validation';
+}

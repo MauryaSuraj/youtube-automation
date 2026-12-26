@@ -33,12 +33,18 @@ describe('frozen preview manifest', () => {
 
 describe('cinematic episode manifest',()=>{
   const scenes=[{id:'a',revision:'r'}];
-  const approved={scriptVersion:1,sceneRevision:'r',review:{status:'APPROVED'}};
+  const approved={scriptVersion:1,sceneRevision:'r',review:{status:'APPROVED',reviewerId:'owner'}};
   const image={id:'image-new',sceneId:'a',kind:'SCENE_IMAGE',relativePath:'image.png',metadata:approved};
   const voice={...image,id:'voice',kind:'VOICE_AUDIO',relativePath:'voice.wav'};
   const oldClip={...image,id:'clip-old',kind:'SCENE_VIDEO',relativePath:'old.mp4',metadata:{...approved,referenceImageAssetId:'image-old'}};
   const newClip={...oldClip,id:'clip-new',metadata:{...approved,referenceImageAssetId:image.id}};
   const content={episode:{},scenes:[{id:'a',episodeShot:{id:'SH1',plotSceneId:'S1',engine:'ltx',environmentId:'E1',reference:{path:'reference.png',sha256:'hash',approved:true,mimeType:'image/png'},characterVersionIds:[]}}]};
+  it('requires owner review, not automatic technical approval, on guided episodes',()=>{
+    const auto={...image,metadata:{...approved,review:{status:'APPROVED',method:'automatic-quality-validation'}}};
+    expect(()=>selectRenderManifest(scenes,[auto,voice,newClip],1,'NARRATED_STORY',undefined,content)).toThrow();
+    const rejected={...image,metadata:{...approved,review:{status:'REJECTED',reviewerId:'owner'}}};
+    expect(()=>selectRenderManifest(scenes,[rejected,voice,newClip],1,'NARRATED_STORY',undefined,content)).toThrow();
+  });
   it('requires approved image, voice and a matching clip for an LTX narrated shot',()=>{
     expect(()=>selectRenderManifest(scenes,[image,voice,oldClip],1,'NARRATED_STORY',undefined,content)).toThrow('selected shot image');
     const manifest=selectRenderManifest(scenes,[image,voice,oldClip,newClip],1,'NARRATED_STORY',undefined,content);

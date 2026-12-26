@@ -1,4 +1,4 @@
-import { episodeShot, hasEpisodeVideo } from '../episode/episode-shot';
+import { episodeShot, hasEpisodeVideo, isGuidedEpisode } from '../episode/episode-shot';
 import {
   BadRequestException, ConflictException, Injectable, Logger, NotFoundException,
   OnModuleDestroy, OnModuleInit, ServiceUnavailableException, Optional,
@@ -9,7 +9,7 @@ import Redis from 'ioredis';
 import { z } from 'zod';
 import { AiService } from '../ai/ai.service';
 import { CreativeService } from '../creative/creative.service';
-import { isApprovedAsset, isCurrentAsset, sceneRevision } from '../common/production-prerequisites';
+import { isApprovedAsset, isHumanApprovedAsset, isCurrentAsset, sceneRevision } from '../common/production-prerequisites';
 import { MediaService } from '../media/media.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { mediaRequirement, requiredMediaKinds } from '../common/visual-story';
@@ -232,6 +232,7 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
       }
       throw new ConflictException('Project script is unavailable in this channel');
     }
+    const guided=isGuidedEpisode(script.content);
     let approval = await transaction.approval.findFirst({
       where: { ownerId, entityId: script.id, entityType: 'SCRIPT', version: script.version, status: 'APPROVED' },
       select: { id: true },
@@ -325,7 +326,7 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
             data: { status: 'FAILED', message: 'Render did not pass its quality checks; inspect Render Studio.' },
           });
         }
-        if (!final && (workflow.currentStage === 'FINAL_REVIEW' && startStage || workflow.mode === 'AUTOMATIC')) {
+        if (!final && (workflow.currentStage === 'FINAL_REVIEW' && startStage || (!guided && workflow.mode === 'AUTOMATIC'))) {
           const assets = await transaction.mediaAsset.findMany({
             where: { ownerId, channelId, scriptId: script.id, status: 'READY', kind: { in: requiredMediaKinds(script.productionMode,hasEpisodeVideo(script.content)?'ltx':undefined) } },
             select: { id: true, sceneId: true, kind: true, relativePath: true, metadata: true },
@@ -369,7 +370,7 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
           select: { id: true, sceneId: true, kind: true, relativePath: true, metadata: true, providerName: true },
           orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
         });
-        if (workflow.mode === 'AUTOMATIC') {
+        if (workflow.mode === 'AUTOMATIC' && !guided) {
           for (const scene of current) for (const kind of requiredMediaKinds(script.productionMode,episodeShot(script.content,scene.id)?.engine)) {
             const asset = assets.find(item => item.sceneId === scene.id && item.kind === kind && item.relativePath &&
               isCurrentAsset(item.metadata, script.version, scene.revision));
@@ -386,10 +387,10 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
         }
         const allApproved = current.every(scene => requiredMediaKinds(script.productionMode,episodeShot(script.content,scene.id)?.engine).every(kind =>
           assets.some(asset => asset.sceneId === scene.id && asset.kind === kind && Boolean(asset.relativePath) &&
-            isApprovedAsset(asset.metadata, script.version, scene.revision)),
+            (guided?isHumanApprovedAsset:isApprovedAsset)(asset.metadata, script.version, scene.revision)),
         ));
         if (!allApproved) {
-          let message = 'Review and approve the current ' + mediaRequirement(script.productionMode) + ' for every scene. Automatic approval requires successful quality checks.';
+          let message = guided?'Review every current shot image, voice and selected clip manually. Technical checks cannot verify faces, anatomy, Hindi or cinematic motion.':'Review and approve the current ' + mediaRequirement(script.productionMode) + ' for every scene. Automatic approval requires successful quality checks.';
           if (script.productionMode === 'VISUAL_STORY') {
             const jobs = await transaction.mediaJob.findMany({
               where: { ownerId, channelId, scriptId: script.id, jobType: 'scene-video' },
@@ -650,7 +651,7 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
         const job = await this.media.requestSceneVoice(ownerId, channelId, input.scriptId, scene.id, mediaClaim);
         jobs.push(job.id);
       }
-      if(episodeShot(initial.content,scene.id)?.engine==='ltx'&&current.characterIds.length<=1&&!hasCurrent('SCENE_VIDEO')&&this.media.videoConfigured()&&assets.some(a=>a.kind==='SCENE_IMAGE'&&isApprovedAsset(a.metadata,input.scriptVersion,scene.revision))){
+      if(episodeShot(initial.content,scene.id)?.engine==='ltx'&&current.characterIds.length<=1&&!hasCurrent('SCENE_VIDEO')&&this.media.videoConfigured()&&assets.some(a=>a.kind==='SCENE_IMAGE'&&isHumanApprovedAsset(a.metadata,input.scriptVersion,scene.revision))){
         const job=await this.media.requestSceneVideo(ownerId,channelId,input.scriptId,scene.id,mediaClaim);jobs.push(job.id);
       }
       if (!hasCurrent('SCENE_IMAGE') && !(episodeShot(initial.content,scene.id)&&current.characterIds.length>1)) {

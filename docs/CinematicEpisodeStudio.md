@@ -100,6 +100,7 @@ All endpoints are authenticated, channel and project scoped under
 |---|---|---|
 | GET | / | Get brief, saved stages, approval progress |
 | POST | / | Start with brief |
+| POST | /pilot | Seed a new 45-second original Hindi pilot (drafts only, no AI/media calls) |
 | POST | /stages/:stage/generate | Generate a validated draft (revision, optional sceneId/instructions) |
 | POST | /stages/:stage/save | Save structured draft (revision, data, optional resetLater) |
 | POST | /stages/:stage/approve | Validate and approve the current draft |
@@ -170,3 +171,54 @@ a failed managed render; unchanged approved assets are reused. For a manual
 render, retry its failed render project. Confirm any previously running render
 has actually stopped before recovering a stale job. No database reset, model
 download or media regeneration is required for this change.
+
+## Creative quality acceptance and 45-second pilot
+
+The guided studio now runs conservative deterministic checks on saved drafts and
+shows blockers and warnings beside the corresponding creative step. Corrupted
+words (e.g. Hindi and Latin letters fused together), repetitive scene events or
+spoken sentences, excessively dense narration (>2.6 words/sec) and repetitive
+shot prompts/framing block the respective approval and handoff. Short narration
+and long shot holds are warnings, since intentional silence is valid. These
+checks do not prove grammatical or semantic quality. A separate bounded local
+AI editorial pass evaluates newly generated story and screenplay; failed drafts
+are not saved. Screenplay generation can rewrite once with the review feedback.
+Set OLLAMA_SCRIPT_REVIEW_MODEL only if a suitable alternative reviewer is already
+installed; otherwise the configured writing model performs the second pass. A
+small model may still approve bad prose or reject good prose. Always read it.
+Manual/imported drafts can be corrected and approved without another model call.
+
+**Test without generating another full episode:**
+
+1. In a Hindi channel, create a new narrated video project without a script.
+2. Open Guided episode studio and select **Load cinematic test pilot**. It seeds
+   unapproved story, character, environment, screenplay and eight shots at 45
+   planned seconds, with one optional LTX headlight shot and timed local sound cues.
+   This is an original test, not the full Platform Number 0 story. No provider
+   calls or paid credits are used by the load action.
+3. Read and approve all five creative steps; approve images for the character
+   and location using Generate image or Upload image. For this preloaded pilot,
+   upload a matching portrait rather than linking a different character revision:
+   changing or regenerating an upstream step invalidates its dependent drafts.
+   The UI warns before doing so.
+4. In AI Models verify the local neural voice (listen to its Hindi sample) and
+   Fresh cinematic character & location shots. Then send to production and start
+   the Hybrid workflow.
+5. Inspect the images and listen to the audio for each shot. Media has explicit
+   Review & approve and Reject actions. A rejected asset cannot render; generate
+   a replacement in the video project or import your own authorized image/clip.
+   If LTX distorts the headlight or train, use stable camera motion instead.
+6. Review the generated preview before requesting final production. Technical
+   FFmpeg checks never substitute for creator review: guided episodes require
+   human approvals even if Automatic is selected, including the final-preview
+   checkpoint. Subtitle cues favor sentence and clause boundaries; timing is
+   estimated, not speech aligned. Clean cuts are the default for new editing
+   settings; existing explicitly saved fades are preserved.
+
+Confirm coherent Hindi, consistent face/wardrobe, good hand anatomy, distinct
+visual beats, readable captions and acceptable voice before starting a long
+episode. Existing handed-off projects and media are retained; these changes
+will not rewrite old stories or repair already-generated pictures. No new DB
+migration, paid API, or mandatory model download is introduced beyond the
+existing IPAdapter/Piper setup. The actual cinematic result must be tested on
+your local providers.

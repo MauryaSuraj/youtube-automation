@@ -34,3 +34,8 @@ export function hasEpisodeVideo(content:unknown):boolean{
   if(!content||typeof content!=='object'||!('scenes' in content)||!Array.isArray(content.scenes))return false;
   return content.scenes.some((s:{id?:string})=>typeof s?.id==='string'&&episodeShot(content,s.id)?.engine==='ltx');
 }
+
+/** Identify guided episodes even when no shot uses LTX. */
+export function isGuidedEpisode(content:unknown):boolean{
+  return !!content&&typeof content==='object'&&'episode' in content&&!!content.episode;
+}

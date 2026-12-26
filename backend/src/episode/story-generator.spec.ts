@@ -97,7 +97,7 @@ describe('bounded cinematic story generation',()=>{
   });
 
   it('commits a successful story once under the original optimistic revision',async()=>{
-    const generate=jest.fn().mockResolvedValueOnce(answer(foundation)).mockResolvedValueOnce(answer(beats(1,30))).mockResolvedValueOnce(answer(details('SC001')));
+    const generate=jest.fn().mockResolvedValueOnce(answer(foundation)).mockResolvedValueOnce(answer(beats(1,30))).mockResolvedValueOnce(answer(details('SC001'))).mockResolvedValueOnce(answer({decision:'pass',issues:[]}));
     const plan={projectId:'project',revision:4,approvedStages:[],handoffScriptId:null,brief,content:{},references:{}};
     const tx={episodePlan:{updateMany:jest.fn().mockResolvedValue({count:1}),findUniqueOrThrow:jest.fn().mockResolvedValue({...plan,revision:5})},episodeRevision:{create:jest.fn()}};
     const prisma={videoProject:{findFirst:jest.fn().mockResolvedValue({id:'project',episodePlan:plan})},$transaction:jest.fn(async(fn:any)=>fn(tx))};

@@ -35,23 +35,19 @@ engine is used for legacy projects.
 
 ## 2. Real reference image conditioning
 
-**Default (no extra AI model download):** `episode-reference-img2img.json`
-uses the existing SD 1.5 checkpoint and approved image as input: LoadImage →
-ImageScale → VAEEncode → KSampler (0.38 denoise) → VAEDecode → SaveImage. It
-preserves the source composition reasonably well; large changes of pose or camera
-angle may be difficult. Use clean, centered character portraits and approved
-location references. A single-character shot uses the pinned character reference;
-an empty location shot uses that location's image. The code checks image hashes
-before and after queuing, checks node availability and verifies that reference links
-actually reach the sampler. It will not silently switch to text-only generation.
-The base scene-image.json is retained for inventing new reference images.
+**Guided shots use fresh-latent IPAdapter composition by default.** Character
+shots use a pinned approved identity/view; empty shots use the approved location
+at lower weight, so a clock detail or prop insert can change framing instead of
+copying the original establishing view. The shot's framing and action lead the
+prompt, followed by cast appearance, wardrobe and environment. This requires the
+compatible IPAdapter Plus nodes and models already used by Character Studio.
+The base scene-image.json generates new reference images; the legacy img2img
+workflow remains available for non-guided reference-image flows, but guided shots
+do not silently fall back to copying the image.
 
-**Optional stronger composition/identity control:** `episode-reference-ipadapter.json`
-uses a CLIP vision encoder and IP-Adapter Plus SD1.5 image embeddings. This is
-an optional advanced workflow (not the default). It needs about 2.63 GB of
-additional model files and the compatible ComfyUI_IPAdapter_plus custom node
-package. RTX 3060 6 GB may offload to RAM; start at 432×768 or 768×432. There is
-no requirement for that additional download to use the default workflow.
+If AI Models → Fresh cinematic character & location shots reports blocked, install
+the compatible custom nodes and existing model files as follows. On RTX 3060 6 GB
+start at 432×768 or 768×432; offloading may be necessary.
 
 1. Install the compatible [ComfyUI_IPAdapter_plus](https://github.com/cubiq/ComfyUI_IPAdapter_plus)
    package through ComfyUI Manager; inspect the repository first. The upstream
@@ -62,10 +58,8 @@ no requirement for that additional download to use the default workflow.
    `ComfyUI/models/clip_vision/`, and [IP-Adapter Plus SD1.5](https://huggingface.co/h94/IP-Adapter/resolve/main/models/ip-adapter-plus_sd15.safetensors)
    (98.2 MB) into `ComfyUI/models/ipadapter/`. These are the upstream recommended
    filenames. For Docker use the persisted models folder, not an ephemeral layer.
-3. Restart ComfyUI; set UI backend .env:
-   `COMFYUI_EPISODE_REFERENCE_WORKFLOW_PATH=/data/comfyui/workflows/episode-reference-ipadapter.json`.
-   Recreate backend: `docker compose up -d backend`.
-4. In AI Models, refresh and confirm **Episode identity workflow: checks passed**.
+3. Restart ComfyUI and recreate the backend if its configuration changed. The guided workflow is selected automatically.
+4. In AI Models, refresh and confirm **Fresh cinematic character & location shots: checks_passed**.
    This checks nodes and model filenames, not actual inference quality.
 
 For several visible characters in one frame, automatic generation is now
@@ -73,7 +67,7 @@ intentionally blocked rather than silently conditioning the first face. Prefer
 shot/reverse-shot, or import an authorized PNG/JPEG for group shots in Media.
 The upload remains pending human approval; LTX cannot bypass its review.
 
-Character Studio now uses separate fresh-latent face-conditioning and OpenPose guides for its multi-view sheets. See [Character Studio setup](CharacterStudio.md#correcting-portrait-like-derivative-views); these models are required for generated derived views, while episode references keep the separately configured workflow.
+Character Studio now uses separate fresh-latent face-conditioning and OpenPose guides for its multi-view sheets. See [Character Studio setup](CharacterStudio.md#correcting-portrait-like-derivative-views); these models are required for generated derived views, and guided episode shots use fresh IPAdapter composition with their pinned character or location image.
 
 ## 3. Stable animation and selective regeneration
 
@@ -104,8 +98,7 @@ full text and final character/environment bible were not retrieved. They are not
 invented; the rules and clues arrays are intentionally empty. Scene titles are
 working Hindi labels, not claimed as original exact titles. This is **not an
 approved complete canon**. Import it with target duration 870 seconds, expand
-the narrative and verify against the original before approving. Keep the short
-60-second example for a separate pilot.
+the narrative and verify against the original before approving. Use the built-in 45-second original Hindi test pilot for a separate project. It is not the approved Platform Number 0 canon.
 
 ## Technical checks vs. visual acceptance
 

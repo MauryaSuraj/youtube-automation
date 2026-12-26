@@ -1,6 +1,6 @@
 import { renderNarratedStory } from './narrated-renderer';
 import { effectWav, soundCues } from '../episode/sound-cues';
-import { episodeShot, hasEpisodeVideo } from '../episode/episode-shot';
+import { episodeShot, hasEpisodeVideo, isGuidedEpisode } from '../episode/episode-shot';
 import {
   ConflictException,
   Injectable,
@@ -17,7 +17,7 @@ import * as path from 'node:path';
 import { resolveStorageFile } from '../common/storage-path';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import { isApprovedAsset, requireApprovedScript, sceneRevision } from '../common/production-prerequisites';
+import { isApprovedAsset, isHumanApprovedAsset, requireApprovedScript, sceneRevision } from '../common/production-prerequisites';
 import { renderVisualStory, probeSceneVideo } from '../media/scene-video';
 import { audioLibrary,captionCues,defaultEditing,EditingConfigSchema,EditingSnapshot,EditingSnapshotSchema,freezeEditing,mixEditingAudio } from './editing';
 import { RenderManifest, selectRenderManifest } from './render-manifest';
@@ -612,7 +612,7 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
         const frozen = manifest?.find(row => row.sceneId === scene.id);
         const matches = (asset: { id: string; metadata: Prisma.JsonValue }, kind: string) =>
           (!manifest || frozen?.assets.some(item => item.kind === kind && item.id === asset.id)) &&
-          isApprovedAsset(asset.metadata, script.version, revision);
+          (isGuidedEpisode(script.content)?isHumanApprovedAsset:isApprovedAsset)(asset.metadata, script.version, revision);
         if (visualStory) {
           const videoAssets = await this.prisma.mediaAsset.findMany({
             where: { ownerId: payload.ownerId, channelId: payload.channelId, scriptId: project.scriptId,

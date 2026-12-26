@@ -23,7 +23,7 @@ interface Asset {
   status: 'PENDING' | 'PROCESSING' | 'READY' | 'FAILED' | 'CANCELLED' | 'ARCHIVED';
   relativePath: string | null;
   mimeType: string | null;
-  metadata: { selectedCharacterView?:string; quality?:{decision:string;issues:string[]};scriptVersion?: number; sceneRevision?: string; durationSeconds?: number; review?: { status?: string } } | null;
+  metadata: { selectedCharacterView?:string; quality?:{decision:string;issues:string[]};scriptVersion?: number; sceneRevision?: string; durationSeconds?: number; review?: { status?: string; method?: string; reviewerId?: string } } | null;
 }
 
 @Component({
@@ -104,11 +104,12 @@ interface Asset {
             @for (asset of assets(); track asset.id) {
               <article class="asset-card">
                 <div class="asset-heading">
-                  <div><strong>{{ assetLabel(asset) }}</strong><small>{{ asset.status }} · {{ !isCurrent(asset) ? 'Previous revision' : asset.metadata?.review?.status === 'APPROVED' ? 'Approved' : 'Not approved' }}</small></div>
+                  <div><strong>{{ assetLabel(asset) }}</strong><small>{{ asset.status }} · {{ !isCurrent(asset) ? 'Previous revision' : asset.metadata?.review?.status === 'APPROVED' ? (asset.metadata?.review?.method==='automatic-quality-validation'?'Technical approval — review manually':'Approved') : asset.metadata?.review?.status==='REJECTED'?'Rejected':'Needs review' }}</small></div>
                   @if (asset.status === 'READY') {
-                    @if ((asset.kind === 'SCENE_IMAGE' || asset.kind === 'VOICE_AUDIO' || asset.kind === 'SCENE_VIDEO') && isCurrent(asset) && asset.metadata?.review?.status !== 'APPROVED') {
-                      <button type="button" (click)="approveAsset(asset)">Approve</button>
+                    @if ((asset.kind === 'SCENE_IMAGE' || asset.kind === 'VOICE_AUDIO' || asset.kind === 'SCENE_VIDEO') && isCurrent(asset) && (asset.metadata?.review?.status !== 'APPROVED'||asset.metadata?.review?.method==='automatic-quality-validation')) {
+                      <button type="button" (click)="approveAsset(asset)">Review & approve</button>
                     }
+                    @if (isCurrent(asset) && asset.metadata?.review?.status!=='REJECTED' && ['SCENE_IMAGE','VOICE_AUDIO','SCENE_VIDEO'].includes(asset.kind)) {<button type="button" (click)="approveAsset(asset,false)">Reject</button>}
                     <button type="button" (click)="downloadAsset(asset)">Download</button>
                   }
                 </div>
@@ -383,12 +384,14 @@ export class MediaPageComponent {
     });
   }
 
-  approveAsset(asset: Asset): void {
+  approveAsset(asset: Asset,approve=true): void {
     const channelId = this.context.selectedChannelId();
     if (!channelId) return;
+    const checklist=asset.kind==='VOICE_AUDIO'?'Listen to the full clip: clear Hindi, correct pronunciation, natural pace and no irritating artifacts.':asset.kind==='SCENE_VIDEO'?'Watch the entire clip: character identity, body and hand movement, stable objects, intended camera direction.':'Inspect the image: correct visible character count, identity, clothing, normal faces/hands, intended action, angle and location.';
+    if(!window.confirm(approve?checklist+' Confirm that this asset passes your review?':'Reject this asset? It will no longer be eligible for rendering. Generate or upload a replacement.'))return;
     this.error.set('');
     this.http.post(
-      `http://localhost:3000/api/v1/channels/${channelId}/media/assets/${asset.id}/approve`,
+      `http://localhost:3000/api/v1/channels/${channelId}/media/assets/${asset.id}/${approve?"approve":"reject"}`,
       {},
       { withCredentials: true, headers: new HttpHeaders({ 'X-CSRF-Token': this.context.csrfToken() }) },
     ).subscribe({

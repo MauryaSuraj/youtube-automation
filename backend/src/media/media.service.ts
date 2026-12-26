@@ -1,3 +1,4 @@
+import { shotNegativePrompt } from '../episode/shot-direction';
 import { selectShotReference } from '../episode/shot-reference';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -31,7 +32,7 @@ import { ComfyUiImageProvider, ImageGenerationCancelled } from './comfyui-image-
 import { VisualPromptService } from './visual-prompt.service';
 import { VoiceRegistryService } from './voice-registry.service';
 import { normalizeVoiceLanguage } from './voice-language';
-import { isApprovedAsset, requireApprovedScript, sceneRevision } from '../common/production-prerequisites';
+import { isApprovedAsset, isHumanApprovedAsset, requireApprovedScript, sceneRevision } from '../common/production-prerequisites';
 import { QueueDispatchService } from '../queue/queue-dispatch.service';
 import { GpuExecutionUncertainError } from '../redis/gpu-scheduler.service';
 import { lockWorkflowClaim, WorkflowMediaClaim } from '../video-projects/workflow-fence';
@@ -46,6 +47,7 @@ interface ImageJobPayload extends Prisma.InputJsonObject {
   requireReference?: boolean;
   referenceHashes?: Prisma.InputJsonObject;
   freshReference?: boolean;
+  referenceSubject?: 'character'|'environment';
   selectedCharacterView?: string;
   promptInstructions?: string;
   promptModel?: string;
@@ -170,7 +172,7 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
         where: { ownerId, channelId, scriptId, sceneId, kind: 'SCENE_IMAGE', status: 'READY' },
         orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       });
-      const approvedImage = images.find(asset => asset.relativePath && isApprovedAsset(asset.metadata, script.version, revision));
+      const approvedImage = images.find(asset => asset.relativePath && (cinematic?isHumanApprovedAsset:isApprovedAsset)(asset.metadata, script.version, revision));
       if (approvedImage?.relativePath) {
         const root = process.env.MEDIA_STORAGE_PATH ?? path.resolve(process.cwd(), '../storage');
         const file = await resolveStorageFile(root, approvedImage.relativePath);
@@ -183,9 +185,9 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     }
 
     if(cinematic && !referenceImage) throw new BadRequestException('Approve the shot reference image before generating its cinematic video clip');
-    const prompt = scene.visualDescription + identity + (cinematic
-      ? '. Preserve the exact approved initial frame and character identity. Very subtle camera movement only, restrained atmospheric motion, stable faces and hands, no walking, gestures, talking or body deformation.'
-      : '. Motion: ' + scene.animationDirection + '. Consistent character appearance, natural motion, clear anatomy, cinematic framing.');
+    const prompt = cinematic
+      ? 'Motion: '+scene.animationDirection+'. '+scene.visualDescription+identity+'. Preserve the approved initial frame. Very subtle camera and atmospheric motion; '+(scene.characterIds.length?'stable faces, wardrobe and hands, no walking, gestures, talking or body deformation.':'no people, stable architecture and objects, no new objects or deformation.')
+      : scene.visualDescription+identity+'. Motion: '+scene.animationDirection+'. Consistent character appearance, natural motion, clear anatomy, cinematic framing.';
     const negativePrompt = 'deformed faces, fused bodies, duplicate limbs, text, watermark, flicker, jitter';
     return this.dispatchMediaJob<VideoJobPayload>({
       ownerId, channelId, scriptId, sceneId, queueName: 'video-generation', jobType: 'scene-video',
@@ -288,7 +290,7 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     const cinematic=episodeShot(script.content,scene.id);
     if(scene.characterIds.length>1) throw new BadRequestException('For consistent faces, use separate one-character shots or import an approved group-shot image in Media.');
     if(cinematic||scene.characterIds.length){
-      const setup=await this.imageProvider.configurationCheck(await this.imageProvider.healthCheck(),true,undefined,false,!!cinematic&&scene.characterIds.length>0);
+      const setup=await this.imageProvider.configurationCheck(await this.imageProvider.healthCheck(),true,undefined,false,!!cinematic);
       if(setup.state!=='checks_passed')throw new BadRequestException('Episode reference-image setup: '+setup.detail);
     }
     // The approved episode prompt already contains the exact character and environment bible.
@@ -363,13 +365,13 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
         prompt: imagePrompt.prompt,
         promptInstructions: imagePrompt.instructions,
         promptModel: imagePrompt.model,
-        negativePrompt:
+        negativePrompt: cinematic?shotNegativePrompt(scene.characterIds.length):
           'blurry, distorted faces, duplicate limbs, deformed hands, extra fingers, duplicate characters, text, watermark, low resolution, low detail',
         width: channel.preferredAspectRatio === '9:16' ? 432 : 768,
         height: channel.preferredAspectRatio === '9:16' ? 768 : 432,
         characterReferencePaths,
         ...((cinematic||scene.characterIds.length)?{requireReference:true,referenceHashes}:{}),
-        ...(cinematic&&scene.characterIds.length?{freshReference:true,selectedCharacterView:selectedCharacterView??'reference'}:{}),
+        ...(cinematic?{freshReference:true,referenceSubject:scene.characterIds.length?'character' as const:'environment' as const,...(scene.characterIds.length?{selectedCharacterView:selectedCharacterView??'reference'}:{})}:{}),
         seed,
         scriptVersion: script.version,
         sceneRevision: sceneRevision(scene),
@@ -546,7 +548,7 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
-  async approveAsset(ownerId: string, channelId: string, assetId: string) {
+  async approveAsset(ownerId: string, channelId: string, assetId: string, approve=true) {
     const asset = await this.prisma.mediaAsset.findFirst({
       where: { id: assetId, ownerId, channelId, status: 'READY' },
     });
@@ -566,12 +568,12 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
       data: {
         metadata: {
           ...metadata,
-          review: { status: 'APPROVED', reviewerId: ownerId, reviewedAt: new Date().toISOString() },
+          review: { status: approve?'APPROVED':'REJECTED', reviewerId: ownerId, reviewedAt: new Date().toISOString() },
         } as Prisma.InputJsonObject,
       },
     });
     if (!updated.count) throw new BadRequestException('Asset changed during review; refresh and try again');
-    return { id: asset.id, status: 'APPROVED' };
+    return { id: asset.id, status: approve?'APPROVED':'REJECTED' };
   }
 
   async getAssetFile(ownerId: string, channelId: string, assetId: string): Promise<{
@@ -720,11 +722,11 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
       height: payload.height,
       characterReferencePaths: payload.characterReferencePaths,
       requireReference: payload.requireReference,
-      freshReference:payload.freshReference,
+      freshReference:payload.freshReference,referenceSubject:payload.referenceSubject,
       seed: payload.seed,
     }, () => this.cancellationRequested(jobId, attempt));
 
-    const quality=this.quality ? await this.inspectGenerated(result.relativePath,()=>this.quality!.visual(result.relativePath,payload.prompt,undefined,payload.characterReferencePaths)) : undefined;
+    const quality=this.quality ? await this.inspectGenerated(result.relativePath,()=>this.quality!.visual(result.relativePath,payload.prompt,undefined,payload.characterReferencePaths,payload.referenceSubject)) : undefined;
     await this.requireCurrentJobInput(payload, 'SCENE_IMAGE');
     await job.updateProgress(90);
     await this.completeAsset(job.id, attempt, payload.assetId, {
@@ -762,7 +764,7 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
         where: { id: payload.referenceImageAssetId, ownerId: target.ownerId, channelId: target.channelId,
           scriptId: target.scriptId, sceneId: target.sceneId, kind: 'SCENE_IMAGE', status: 'READY' },
       });
-      if (!reference?.relativePath || !isApprovedAsset(reference.metadata, payload.scriptVersion, payload.sceneRevision)) {
+      if (!reference?.relativePath || !(payload.aspectRatio?isHumanApprovedAsset:isApprovedAsset)(reference.metadata, payload.scriptVersion, payload.sceneRevision)) {
         throw new ConflictException('Queued scene reference is no longer approved; generate again');
       }
       referenceImagePath = await resolveStorageFile(process.env.MEDIA_STORAGE_PATH ?? path.resolve(process.cwd(), '../storage'), reference.relativePath);

@@ -1,8 +1,8 @@
-import { episodeShot } from '../episode/episode-shot';
+import { episodeShot, isGuidedEpisode } from '../episode/episode-shot';
 import { ConflictException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { z } from 'zod';
-import { isApprovedAsset } from '../common/production-prerequisites';
+import { isApprovedAsset,isHumanApprovedAsset } from '../common/production-prerequisites';
 import { requiredMediaKinds, mediaRequirement } from '../common/visual-story';
 
 export const RenderManifestSchema = z.array(z.object({
@@ -35,7 +35,7 @@ export function selectRenderManifest(
       const asset = assets.find(candidate =>
         (!preview || (previewId !== undefined && candidate.id === previewId)) &&
         candidate.sceneId === scene.id && candidate.kind === kind && Boolean(candidate.relativePath) &&
-        isApprovedAsset(candidate.metadata, scriptVersion, scene.revision) &&
+        (isGuidedEpisode(content)?isHumanApprovedAsset:isApprovedAsset)(candidate.metadata, scriptVersion, scene.revision) &&
         (!cinematic || kind !== "SCENE_VIDEO" || !candidate.metadata || typeof candidate.metadata !== "object" || Array.isArray(candidate.metadata) ||
           !candidate.metadata.referenceImageAssetId || candidate.metadata.referenceImageAssetId === selectedImageId));
       if (!asset) throw new ConflictException(preview

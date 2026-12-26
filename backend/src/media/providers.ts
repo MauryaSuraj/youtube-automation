@@ -10,6 +10,7 @@ export interface ImageGenerationRequest {
   wardrobeReferencePath?:string;
   wardrobeFilename?:string;
   freshReference?:boolean;
+  referenceSubject?:'character'|'environment';
   characterView?: CharacterDerivedView;
   poseFilename?: string;
   requireReference?: boolean;

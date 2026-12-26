@@ -51,7 +51,7 @@ export function allocatePlotDurations(total:number, proposed:number[]):number[]{
 
 function languageInstruction(language:string){
   return /^hi(?:[-_]|$)|^hindi$/i.test(language)
-    ? 'Write all story prose in fluent, natural Hindi (Devanagari); no literal translation, generic filler or repeated paragraphs. Original names and the title may remain as supplied.'
+    ? 'Write all story prose in fluent, natural Hindi (Devanagari); no literal translation, generic filler or repeated paragraphs. Use simple spoken Hindi, concrete verbs, cause and effect, and a meaningful change in each scene. Example: रात के बारह बज चुके थे। स्टेशन पर अरविंद अकेला था। तभी दूर से ट्रेन की आवाज़ सुनाई दी। Original names and the title may remain as supplied.'
     : 'Write the story prose in the requested language: '+language+'. Use clear natural storytelling and keep names unchanged.';
 }
 function requireHindi(language:string, prose:string){
@@ -142,7 +142,7 @@ export async function generateEpisodeStory(writer:Writer,request:StoryRequest):P
   const recommended=clamp(Math.ceil(brief.durationSeconds/65),minScenes,maxScenes);
   const outline=await draft(writer,request,'ordered plot outline',
     z.object({beats:z.array(BeatSchema).min(minScenes).max(maxScenes)}).strict(),
-    'Create the chronological plot outline from the fixed foundation. Each beat must contain a short title, one very concise specific event (one short sentence, ideally 5–15 words) and suggested durationSeconds. Use '+minScenes+' to '+maxScenes+' scenes (around '+recommended+' unless the creator specifies another feasible count). Preserve any explicitly specified scene timings. End with the foundation resolution. Target '+brief.durationSeconds+' seconds in total. Do not put detailed treatment, dialogue or repeated exposition in beats.',
+    'Create the chronological plot outline from the fixed foundation. Each beat must be a distinct chronological event with a new discovery, decision or consequence, not a rephrasing. Each beat must contain a short title, one very concise specific event (one short sentence, ideally 5–15 words) and suggested durationSeconds. Use '+minScenes+' to '+maxScenes+' scenes (around '+recommended+' unless the creator specifies another feasible count). Preserve any explicitly specified scene timings. End with the foundation resolution. Target '+brief.durationSeconds+' seconds in total. Do not put detailed treatment, dialogue or repeated exposition in beats.',
     foundation,Math.min(3800,Math.max(1400,recommended*150+600)),value=>requireHindi(brief.language,value.beats.map(b=>b.beat).join(' ')));
   const timings=allocatePlotDurations(brief.durationSeconds,outline.beats.map(beat=>beat.durationSeconds));
   const plan=outline.beats.map((beat,i)=>({...beat,id:'SC'+String(i+1).padStart(3,'0'),durationSeconds:timings[i]}));

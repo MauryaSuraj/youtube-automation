@@ -564,7 +564,9 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     if(request.freshReference){
       const adapter=nodes.find(n=>n.type==='IPAdapterAdvanced');
       if(!references.length||encoded||sampler.denoise!==1||!adapter||JSON.stringify(sampler.model)!==JSON.stringify([adapter.id,0])||JSON.stringify(adapter.inputs.image)!==JSON.stringify([references[0].id,0]))throw new Error('Cinematic shot requires a fresh reference adapter graph');
-      Object.assign(adapter.inputs,{weight:.55,end_at:.75});
+      // Empty/object shots use the location as a soft style/layout reference,
+      // not a near-copy of the original establishing image.
+      Object.assign(adapter.inputs,request.referenceSubject==='environment'?{weight:.35,end_at:.55}:{weight:.55,end_at:.75});
     }
     let characterReferenceWeight:number|undefined;
     if(request.characterView){
