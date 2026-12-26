@@ -1,4 +1,4 @@
-import { episodeShot, isGuidedEpisode } from '../episode/episode-shot';
+import { episodeShot, isGuidedEpisode,isClipEngine } from '../episode/episode-shot';
 import { ConflictException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { z } from 'zod';
@@ -25,8 +25,8 @@ export function selectRenderManifest(
     throw new ConflictException('Preview scene inputs changed; restart the workflow and review a new preview');
   }
   return scenes.map((scene, index) => {
-    let selectedImageId: string | undefined;
-    const cinematic = episodeShot(content,scene.id)?.engine === "ltx";
+    let selectedImageId: string | undefined,selectedVoiceId:string|undefined;
+    const cinematic = isClipEngine(episodeShot(content,scene.id)?.engine);
     return ({
     sceneId: scene.id,
     revision: scene.revision,
@@ -37,11 +37,13 @@ export function selectRenderManifest(
         candidate.sceneId === scene.id && candidate.kind === kind && Boolean(candidate.relativePath) &&
         (isGuidedEpisode(content)?isHumanApprovedAsset:isApprovedAsset)(candidate.metadata, scriptVersion, scene.revision) &&
         (!cinematic || kind !== "SCENE_VIDEO" || !candidate.metadata || typeof candidate.metadata !== "object" || Array.isArray(candidate.metadata) ||
-          !candidate.metadata.referenceImageAssetId || candidate.metadata.referenceImageAssetId === selectedImageId));
+          !candidate.metadata.referenceImageAssetId || candidate.metadata.referenceImageAssetId === selectedImageId)&&
+        (!cinematic||kind!=='SCENE_VIDEO'||!candidate.metadata||typeof candidate.metadata!=='object'||Array.isArray(candidate.metadata)||!candidate.metadata.referenceVoiceAssetId||candidate.metadata.referenceVoiceAssetId===selectedVoiceId));
       if (!asset) throw new ConflictException(preview
         ? 'A preview asset is unavailable or no longer approved; restart and review a new preview'
         : cinematic && kind === 'SCENE_VIDEO' ? 'Approve a video clip generated from the selected shot image (or import an approved clip)' : 'Approve the current ' + mediaRequirement(mode) + ' for every scene before rendering');
       if(kind === 'SCENE_IMAGE') selectedImageId = asset.id;
+      if(kind === 'VOICE_AUDIO') selectedVoiceId=asset.id;
       return { id: asset.id, kind };
     }),
   }); });

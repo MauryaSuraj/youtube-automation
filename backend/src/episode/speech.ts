@@ -1,6 +1,7 @@
 import { z } from 'zod';
-export const VoiceModelSchema=z.enum(['default','hi_IN-rohan-medium','hi_IN-pratham-medium','hi_IN-priyamvada-medium']);
-export const SpeechSchema=z.array(z.object({speaker:z.string().min(1),text:z.string().min(1),voiceModel:VoiceModelSchema.optional()})).max(50);
+import { ParlerSpeakers,EmotionSchema,PaceSchema } from './voice-direction';
+export const VoiceModelSchema=z.enum(['default','hi_IN-rohan-medium','hi_IN-pratham-medium','hi_IN-priyamvada-medium',...ParlerSpeakers]);
+export const SpeechSchema=z.array(z.object({speaker:z.string().min(1),text:z.string().min(1),voiceModel:VoiceModelSchema.optional(),emotion:EmotionSchema.optional(),pace:PaceSchema.optional(),spokenText:z.string().max(5000).optional()})).max(50);
 export type SpeechPart=z.infer<typeof SpeechSchema>[number];
 export type VoiceModel=z.infer<typeof VoiceModelSchema>;
 const words=(text:string)=>text.normalize('NFC').trim().split(/\s+/u).filter(Boolean);

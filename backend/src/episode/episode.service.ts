@@ -1,3 +1,5 @@
+import { defaultLayouts,LayeredPlanSchema,SpriteViewSchema,spriteReferenceKey } from './layered-shot';
+import { pronunciation,ParlerSpeakers,StudioVoiceSchema as importVoiceSchema } from './voice-direction';
 import { cinematicPilot } from './cinematic-pilot';
 import { creativeIssues, requireCreativeQuality, reviewGeneratedDraft, isHindi } from './creative-quality';
 import { buildShotPrompt } from './shot-direction';
@@ -46,13 +48,16 @@ export class EpisodeService {
   }
   async get(ownerId:string,channelId:string,projectId:string){
     const project=await this.project(ownerId,channelId,projectId);
-    return {projectId,title:project.title,language:project.channel.language,aspectRatio:project.channel.preferredAspectRatio,
+    const settings=await this.prisma.channelSettings.findUnique({where:{channelId}});
+    const config=(settings?.aiPromptConfig as Record<string,unknown>|null)?.productionStudio;
+    return {studioDefaults:config,projectId,title:project.title,language:project.channel.language,aspectRatio:project.channel.preferredAspectRatio,
       targetDuration:project.channel.defaultVideoDuration,scriptId:project.scriptId,productionMode:project.productionMode,
       plan:project.episodePlan?this.withQuality(project.episodePlan):null};
   }
   async start(ownerId:string,channelId:string,projectId:string,body:unknown,seed?:Content){
-    const brief=parse(BriefSchema,body);
     const project=await this.project(ownerId,channelId,projectId);
+    const brief=parse(BriefSchema,body);
+    if(brief.voice?.provider==='indic-parler'&&!isHindi(brief.language))throw new BadRequestException('Indic Parler Studio supports Hindi. Choose a different voice for this channel.');
     if(project.episodePlan){if(seed)throw new ConflictException('This project already has an episode. Create a new project for the pilot.');return this.withQuality(project.episodePlan);}
     if(project.scriptId||project.productionMode!=='NARRATED_STORY')throw new ConflictException('Create a new narrated project without an attached script to use guided episode production');
     if(brief.language!==project.channel.language||brief.aspectRatio!==project.channel.preferredAspectRatio)throw new BadRequestException('The episode language and aspect ratio must match your channel settings');
@@ -65,12 +70,25 @@ export class EpisodeService {
       return this.withQuality(created);
     },{isolationLevel:Prisma.TransactionIsolationLevel.Serializable});
   }
-  async startPilot(ownerId:string,channelId:string,projectId:string){
+  async startPilot(ownerId:string,channelId:string,projectId:string,body?:unknown){
     const project=await this.project(ownerId,channelId,projectId);
     if(!isHindi(project.channel.language))throw new BadRequestException('The original pilot script is in Hindi. Choose a Hindi channel.');
     const aspect=project.channel.preferredAspectRatio;
     if(aspect!=='16:9'&&aspect!=='9:16')throw new BadRequestException('Choose a supported aspect ratio first');
     const pilot=cinematicPilot(project.channel.language,aspect);
+    const options=parse(z.object({visualMode:z.enum(['cinematic','layered-2d']).optional(),voice:importVoiceSchema.optional()}).strict(),body??{});
+    if(options.voice){pilot.brief.voice=options.voice;this.fillVoiceDefaults('characters',pilot.content,pilot.brief);}
+    if(options.visualMode==='layered-2d'){
+      pilot.brief.visualMode='layered-2d';pilot.brief.style='2D hand-drawn Indian horror illustration, moody indigo night, flat matte ink and painted backgrounds';
+      // Each shot with a materially different location/camera subject gets its own reviewable background.
+      const base=pilot.content.environments![0], environments=[base];
+      for(const group of pilot.content.shots!)for(const shot of group.shots){
+        shot.engine='layered-2d';shot.layers=defaultLayouts(shot.characterIds,shot.framing);shot.voiceEmotion=shot.emotion==='fear'?'fear':'suspense';shot.voicePace='normal';
+        if(!shot.characterIds.length){const id='ENV'+String(environments.length+1).padStart(3,'0');environments.push({...base,id,name:shot.action,description:shot.imagePrompt});shot.environmentId=id;}
+      }
+      pilot.content.environments=environments;
+      for(const scene of pilot.content.screenplay!)scene.environmentIds=[...new Set(pilot.content.shots!.find(g=>g.sceneId===scene.sceneId)!.shots.map(s=>s.environmentId))];
+    }
     return this.start(ownerId,channelId,projectId,pilot.brief,pilot.content);
   }
   private writable(plan:EpisodePlan,revision:unknown,stage?:Stage){
@@ -98,8 +116,8 @@ export class EpisodeService {
   }
   private fillVoiceDefaults(stage:Stage,content:Content,brief:Brief){
     if(stage==='characters'&&content.characters){
-      const voices:VoiceModel[]=['hi_IN-pratham-medium','hi_IN-priyamvada-medium','hi_IN-rohan-medium'];
-      content.characters.forEach((c,i)=>{if(!c.voiceModel)c.voiceModel=brief.language.toLowerCase().startsWith('hi')?voices[i%voices.length]:'default'});
+      const voices:VoiceModel[]=brief.voice?.provider==='indic-parler'?[...ParlerSpeakers.filter(v=>v!==brief.voice?.narrator),...ParlerSpeakers.filter(v=>v===brief.voice?.narrator)]:['hi_IN-pratham-medium','hi_IN-priyamvada-medium','hi_IN-rohan-medium'];
+      content.characters.forEach((c,i)=>{if(!c.voiceModel||(brief.voice?.provider==='indic-parler'&&!ParlerSpeakers.some(v=>v===c.voiceModel)))c.voiceModel=brief.language.toLowerCase().startsWith('hi')?voices[i%voices.length]:'default'});
     }
   }
   private checked(stage:Stage,content:Content,brief:Brief,complete=false){
@@ -123,7 +141,7 @@ export class EpisodeService {
     if(stage==='story'||stage==='characters'||stage==='environments'){
       if(stage==='story')for(const key of Object.keys(references))delete references[key];
       else if(stage==='characters')for(const key of Object.keys(references)){
-        const id=key.startsWith('character:')?key.slice(10):'';
+        const id=key.startsWith('character:')?key.split(':')[1]:'';
         const before=content.characters?.find(c=>c.id===id),after=changed.characters?.find(c=>c.id===id);
         if(!before||!after||JSON.stringify(before)!==JSON.stringify(after))delete references[key];
       }
@@ -176,7 +194,7 @@ export class EpisodeService {
     let schema:z.ZodType<unknown>=StageSchemas[stage] as z.ZodType<unknown>;
     let instruction:string,context:unknown;
     if(stage==='characters'){
-      instruction='Identify all distinct speaking and relevant recurring characters in the story. Use CHAR001 etc. Describe visually distinct fixed appearances, clothing, voice, personality, poses and emotions. Do not add characters without a narrative reason. Visual descriptions in English. For Hindi, select a voiceModel from the provided choices for each speaking character, with distinct choices when available.';
+      instruction='Identify all distinct speaking and relevant recurring characters in the story. Use CHAR001 etc. Describe visually distinct fixed appearances, clothing, voice, personality, poses and emotions. Do not add characters without a narrative reason. Visual descriptions in English. For Hindi, choose a distinct voiceModel per speaking character from the selected provider choices, when available.';
       context={brief,story:content.story};
       schema=z.object({items:StageSchemas.characters});
     }else if(stage==='environments'){
@@ -245,6 +263,26 @@ export class EpisodeService {
     if(!current)throw new NotFoundException('Save the episode cast first');
     const version=await this.prisma.characterVersion.findFirst({where:{id:input.versionId,approved:true,character:{ownerId,channelId,status:'ACTIVE'}},include:{character:true,assets:true}});
     if(!version)throw new NotFoundException('Approved character revision not found in this channel');
+    const brief=parse(BriefSchema,plan.brief);
+    if(brief.visualMode==='layered-2d'){
+      const base=version.assets.find(a=>a.kind==='reference'&&(a.metadata as {visualMode?:string}|null)?.visualMode==='layered-2d');
+      if(!base)throw new BadRequestException('Select a previously approved 2D cutout character, not a photographic sheet.');
+      const refs=parse(ReferenceSchema,plan.references), key='character:'+current.id;
+      if(Object.entries(refs).some(([k,r])=>k!==key&&r.libraryVersionId===version.id))throw new BadRequestException('This character revision is already linked to another cast member');
+      for(const k of Object.keys(refs))if(k.startsWith('environment:')||k===key||k.startsWith(key+':'))delete refs[k];
+      const frozen=async(a:typeof base)=>{
+        const sha=(a.metadata as {sha256?:string}|null)?.sha256;
+        const file=await resolveStorageFile(storageRoot(),a.relativePath);
+        if(!sha||createHash('sha256').update(await fs.readFile(file)).digest('hex')!==sha)throw new ConflictException('Approved sprite changed on disk');
+        return {path:a.relativePath,mimeType:a.mimeType==='image/jpeg'?'image/jpeg' as const:'image/png' as const,sha256:sha,approved:true};
+      };
+      refs[key]={...await frozen(base),libraryVersionId:version.id};
+      for(const a of version.assets)if(a.kind.startsWith('sprite-')&&SpriteViewSchema.safeParse(a.kind.slice(7)).success)refs[key+':'+a.kind.slice(7)]=await frozen(a);
+      const entry=parse(CharacterSchema,{...current,name:(base.metadata as {displayName?:string}).displayName??version.character.name,age:version.ageDescription,appearance:version.appearance,clothing:version.clothing,hairstyle:version.hairstyle,skinTone:version.skinTone,personality:version.personality});
+      const next={...content,characters:content.characters!.map(c=>c.id===current.id?entry:c)};
+      this.checked('characters',next,brief);
+      return this.persist(plan,'link-sprite:'+current.id,{...pruneAfter('characters',next,plan.approvedStages),references:refs});
+    }
     const {master}=await requireCompleteSheet(storageRoot(),version.profile,version.assets);
     const p=parseCharacterProfile(version.profile), fields=characterFields(p);
     const entry=parse(CharacterSchema,{id:current.id,name:version.character.name,role:current.role,age:p.age.slice(0,150),appearance:fields.appearance.slice(0,2000),clothing:fields.clothing.slice(0,2000),hairstyle:p.hair.slice(0,300),skinTone:p.skinTone.slice(0,200),personality:p.personality,voice:p.voiceDirection,voiceModel:p.voiceModel,expressions:p.expressions.slice(0,10),poses:p.poses.slice(0,10)});
@@ -257,10 +295,14 @@ export class EpisodeService {
     return this.persist(plan,'link-character:'+current.id,{...pruneAfter('characters',next,plan.approvedStages),references:refs});
   }
   private referenceEntity(content:Content,key:string){
-    const [kind,id]=key.split(':');
+    const [kind,id,view,...extra]=key.split(':');
+    if(extra.length||(view&&(kind!=='character'||!SpriteViewSchema.safeParse(view).success||view==='base')))throw new BadRequestException('Unknown character sprite view');
     if(kind==='character'){
       const c=content.characters?.find(x=>x.id===id);
-      if(c)return {prompt:`Single subject character reference, neutral pose, clean background. ${c.age}, ${c.appearance}, ${c.clothing}, ${c.hairstyle}, ${c.skinTone}`};
+      if(c){
+        const directions:Record<string,string>={fear:'frightened facial expression, standing',anger:'angry facial expression, standing',profile:'strict side profile, standing',back:'full rear view facing away',seated:'seated in neutral position',speaking:'same neutral standing pose and framing as base, mouth slightly open while speaking, no other change'};
+        return {prompt:`Single subject character reference, ${directions[view??'']??'neutral standing pose'}, clean background. ${c.age}, ${c.appearance}, ${c.clothing}, ${c.hairstyle}, ${c.skinTone}`};
+      }
     }
     if(kind==='environment'){
       const e=content.environments?.find(x=>x.id===id);
@@ -284,6 +326,7 @@ export class EpisodeService {
       await promisify(execFile)('ffmpeg',['-v','error','-xerror','-i',full,'-frames:v','1','-f','null','-'],{timeout:10000,maxBuffer:65536});
     }catch{await fs.rm(full,{force:true});throw new BadRequestException('Reference must be a decodable PNG/JPEG image between 16 and 4096 pixels')}
     const refs=parse(ReferenceSchema,plan.references);
+    if(key.startsWith('character:')&&key.split(':').length===2)for(const k of Object.keys(refs))if(k.startsWith(key+':'))delete refs[k];
     refs[key]={path:relativePath,mimeType:png?'image/png':'image/jpeg',approved:false,sha256:createHash('sha256').update(buffer).digest('hex')};
     try{return await this.persist(plan,'reference:'+key,{references:refs})}
     catch(e){await fs.rm(full,{force:true});throw e}
@@ -298,8 +341,19 @@ export class EpisodeService {
     const {revision}=parse(z.object({revision:revisionSchema}).strict(),body);
     const {plan}=await this.plan(ownerId,channelId,projectId);this.writable(plan,revision);
     const entity=this.referenceEntity(parse(ContentSchema,plan.content),key);
-    const result=await this.images.generate({prompt:entity.prompt+', '+parse(BriefSchema,plan.brief).style,
-      negativePrompt:'deformed face, overlapping faces, duplicate characters, malformed limbs, watermark, text',width:768,height:768});
+    const brief=parse(BriefSchema,plan.brief),layered=brief.visualMode==='layered-2d',character=key.startsWith('character:');
+    const parts=key.split(':'),variant=parts[2];
+    if(variant&&!layered)throw new BadRequestException('Sprite variations are available only for layered episodes');
+    let conditioning:{characterReferencePaths:string[];requireReference:true;freshReference:true;referenceSubject:'character'}|undefined;
+    if(variant){
+      const base=parse(ReferenceSchema,plan.references)[spriteReferenceKey(parts[1])];
+      if(!base?.approved)throw new BadRequestException('Approve the base full-body sprite first');
+      const file=await resolveStorageFile(storageRoot(),base.path);
+      if(createHash('sha256').update(await fs.readFile(file)).digest('hex')!==base.sha256)throw new ConflictException('Base sprite changed; review it again');
+      conditioning={characterReferencePaths:[base.path],requireReference:true,freshReference:true,referenceSubject:'character'};
+    }
+    const result=await this.images.generate({...conditioning,prompt:layered?(character?'2D hand-drawn illustrated animation character, exact full body head to feet, single person, centered isolated on perfectly flat bright pure green (#00ff00) chroma background, no green in clothes, no objects or shadows outside silhouette. ':'2D hand-painted animation background, empty location, no people. ')+entity.prompt+', '+brief.style:entity.prompt+', '+brief.style,
+      negativePrompt:'deformed face, overlapping faces, duplicate characters, malformed limbs, watermark, text'+(layered?', photorealistic, 3D render, CGI, glossy skin, gradient background'+(character?', cropped body, close-up, green clothing':''):''),width:layered&&!character? (brief.aspectRatio==='16:9'?768:448):layered?512:768,height:layered&&!character?(brief.aspectRatio==='16:9'?448:768):768});
     // The provider owns GPU scheduling; retain only the validated reference copy.
     const filename=await resolveStorageFile(storageRoot(),result.relativePath);
     try{return await this.storeReference(plan,key,await fs.readFile(filename))}finally{await fs.rm(filename,{force:true})}
@@ -310,6 +364,12 @@ export class EpisodeService {
     this.referenceEntity(parse(ContentSchema,plan.content),key);
     const refs=parse(ReferenceSchema,plan.references);
     if(!refs[key])throw new NotFoundException('Generate or upload a reference first');
+    if(approved&&key.startsWith('character:')&&parse(BriefSchema,plan.brief).visualMode==='layered-2d'){
+      const source=await resolveStorageFile(storageRoot(),refs[key].path);
+      if(createHash('sha256').update(await fs.readFile(source)).digest('hex')!==refs[key].sha256)throw new ConflictException('Reference changed on disk; upload again');
+      try{await promisify(execFile)('python3',[path.resolve(process.cwd(),'animation/render.py'),'validate-sprite',source],{timeout:20000,maxBuffer:65536})}
+      catch{throw new BadRequestException('This character is not an isolated cutout. Upload a transparent PNG or regenerate on a plain bright-green background; keep the whole body visible.')}
+    }
     refs[key].approved=approved;
     return this.persist(plan,'review-reference:'+key,{references:refs});
   }
@@ -329,7 +389,7 @@ export class EpisodeService {
     for(const stage of STAGES)this.checked(stage,content,brief,true);
     if(project.channel.language!==brief.language||project.channel.preferredAspectRatio!==brief.aspectRatio)throw new ConflictException('Channel language or aspect ratio changed; use a new episode');
     const shotGroups=content.story!.scenes.map(scene=>content.shots!.find(g=>g.sceneId===scene.id)!);
-    const required=new Set(shotGroups.flatMap(g=>g.shots.flatMap(s=>['environment:'+s.environmentId,...s.characterIds.map(c=>'character:'+c)])));
+    const required=new Set(shotGroups.flatMap(g=>g.shots.flatMap(s=>['environment:'+s.environmentId,...s.characterIds.map(c=>'character:'+c),...(s.engine==='layered-2d'?(s.layers??[]).flatMap(l=>[spriteReferenceKey(l.characterId,l.view),...(l.lipSync==='amplitude'?[spriteReferenceKey(l.characterId,'speaking')]:[])]):[])])));
     const missingReferences=[...required].filter(key=>!refs[key]?.approved);
     if(missingReferences.length)throw new BadRequestException({
       message:'Review and approve the storyboard reference images: '+missingReferences.join(', '),
@@ -351,6 +411,11 @@ export class EpisodeService {
         if(linked?.libraryVersionId){
           const version=await tx.characterVersion.findFirst({where:{id:linked.libraryVersionId,approved:true,character:{ownerId,channelId,status:'ACTIVE'}},include:{assets:true}});
           if(!version||!linked.approved)throw new ConflictException('Linked character sheet is no longer approved: '+c.name);
+          if(brief.visualMode==='layered-2d'){
+            const base=version.assets.find(a=>a.kind==='reference'&&(a.metadata as {visualMode?:string}|null)?.visualMode==='layered-2d');
+            if(!base||base.relativePath!==linked.path||(base.metadata as {sha256?:string}).sha256!==linked.sha256)throw new ConflictException('Linked cutout changed; review it again');
+            mapping.set(c.id,{id:version.characterId,versionId:version.id});continue;
+          }
           const {master}=await requireCompleteSheet(storageRoot(),version.profile,version.assets,false);
           if(master.relativePath!==linked.path||assetMeta(master).sha256!==linked.sha256)throw new ConflictException('Linked character reference changed: '+c.name);
           mapping.set(c.id,{id:version.characterId,versionId:version.id});continue;
@@ -361,25 +426,30 @@ export class EpisodeService {
           voiceProfile:json({direction:c.voice,model:c.voiceModel??'default'}),expressions:json(c.expressions),poses:json(c.poses)}});
         mapping.set(c.id,{id:character.id,versionId:version.id});
         const ref=refs['character:'+c.id];
-        if(ref?.approved)await tx.characterAsset.create({data:{characterVersionId:version.id,kind:'reference',relativePath:ref.path,mimeType:ref.mimeType,metadata:json({sha256:ref.sha256,episodeId:projectId})}});
+        if(ref?.approved)await tx.characterAsset.create({data:{characterVersionId:version.id,kind:'reference',relativePath:ref.path,mimeType:ref.mimeType,metadata:json({sha256:ref.sha256,episodeId:projectId,...(brief.visualMode==='layered-2d'?{visualMode:'layered-2d',displayName:c.name}:{})})}});
+        if(brief.visualMode==='layered-2d')for(const [key,sprite] of Object.entries(refs)){
+          if(key.startsWith('character:'+c.id+':')&&sprite.approved)await tx.characterAsset.create({data:{characterVersionId:version.id,kind:'sprite-'+key.split(':')[2],relativePath:sprite.path,mimeType:sprite.mimeType,metadata:json({sha256:sprite.sha256,episodeId:projectId})}});
+        }
         await tx.approval.create({data:{ownerId,entityId:character.id,entityType:'CHARACTER',status:'APPROVED',version:1,reviewerId:ownerId,reviewedAt:new Date()}});
       }
       const scriptId=randomUUID();
-      const availableVoices:VoiceModel[]=['hi_IN-pratham-medium','hi_IN-priyamvada-medium','hi_IN-rohan-medium'];
+      const availableVoices:VoiceModel[]=brief.voice?.provider==='indic-parler'?[...ParlerSpeakers]:['hi_IN-pratham-medium','hi_IN-priyamvada-medium','hi_IN-rohan-medium'];
       const voiceModels=new Map(content.characters!.map((c,i)=>[c.id,c.voiceModel??(brief.language.toLowerCase().startsWith('hi')?availableVoices[i%availableVoices.length]:'default' as VoiceModel)]));
       const rows=shotGroups.flatMap(g=>{
         const screenplay=content.screenplay!.find(s=>s.sceneId===g.sceneId)!;
-        const speech=assignSpeech([{speaker:'narrator',text:screenplay.narration,voiceModel:'default'},...screenplay.dialogues.map(d=>({speaker:d.characterId,text:d.text,voiceModel:voiceModels.get(d.characterId)??'default'}))],g.shots.map(s=>s.narration));
+        const speech=assignSpeech([{speaker:'narrator',text:screenplay.narration,voiceModel:brief.voice?.narrator as VoiceModel??'default'},...screenplay.dialogues.map(d=>({speaker:d.characterId,text:d.text,voiceModel:voiceModels.get(d.characterId)??'default'}))],g.shots.map(s=>s.narration));
         return g.shots.map((s,shotIndex)=>{
         const env=content.environments!.find(e=>e.id===s.environmentId)!;
         const cast=content.characters!.filter(c=>s.characterIds.includes(c.id));
         const prompt=buildShotPrompt(brief,s,env,cast);
+        const layeredPlan=s.engine==='layered-2d'?LayeredPlanSchema.parse({background:refs['environment:'+s.environmentId],layers:(s.layers??defaultLayouts(s.characterIds,s.framing)).map(l=>({...l,reference:refs[spriteReferenceKey(l.characterId,l.view)],...(l.lipSync==='amplitude'?{speakingReference:refs[spriteReferenceKey(l.characterId,'speaking')]}:{})})),camera:s.camera,width:brief.aspectRatio==='16:9'?960:540,height:brief.aspectRatio==='16:9'?540:960,fps:24,durationSeconds:s.durationSeconds}):undefined;
+        const spoken=speech[shotIndex].map(p=>({...p,...(brief.voice?{emotion:s.voiceEmotion??brief.voice.emotion,pace:s.voicePace??brief.voice.pace,spokenText:pronunciation(p.text,brief.voice.pronunciations)}:{})}));
         return {id:randomUUID(),ownerId,channelId,scriptId,sceneNumber:0,sceneTitle:`${g.sceneId} · ${s.id}`,durationSeconds:s.durationSeconds,
           narration:s.narration,dialogues:json(content.screenplay!.find(x=>x.sceneId===g.sceneId)!.dialogues.filter(x=>s.narration.includes(x.text))),
           characterIds:s.characterIds.map(id=>mapping.get(id)!.id),backgroundDescription:env.description,
           visualDescription:prompt,cameraDirection:s.camera,animationDirection:s.motionPrompt,
           soundEffects:json(s.soundCues),subtitleText:s.narration,imagePrompt:prompt,continuityNotes:s.continuity,
-          episodeShot:{id:s.id,plotSceneId:g.sceneId,engine:s.engine,environmentId:s.environmentId,reference:refs['environment:'+s.environmentId],characterVersionIds:s.characterIds.map(id=>mapping.get(id)!.versionId),characterView:s.characterView??'auto',framing:s.framing,action:s.action,emotion:s.emotion,speech:speech[shotIndex]}};
+          episodeShot:{id:s.id,plotSceneId:g.sceneId,engine:s.engine,environmentId:s.environmentId,reference:refs['environment:'+s.environmentId],characterVersionIds:s.characterIds.map(id=>mapping.get(id)!.versionId),characterView:s.characterView??'auto',framing:s.framing,action:s.action,emotion:s.emotion,speech:spoken,...(layeredPlan?{layeredPlan}:{}),...(brief.voice?{voice:brief.voice}:{})}};
       })}).map((r,index)=>({...r,sceneNumber:index+1}));
       const snapshot={title:content.story!.title,language:brief.language,summary:content.story!.logline,episode:{projectId,revision:plan.revision,brief,story:content.story,characters:content.characters,environments:content.environments,screenplay:content.screenplay,shots:content.shots},
         scenes:rows.map(({ownerId:_o,channelId:_c,scriptId:_s,...r})=>r),qualityWarnings:['Episode canon and shot plan approved by creator; media quality still requires review.']};

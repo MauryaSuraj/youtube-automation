@@ -1,3 +1,4 @@
+import { IndicParlerVoiceProvider } from './indic-parler-voice-provider';
 import { MediaQualityService } from './media-quality.service';
 import { Module } from '@nestjs/common';
 import { MediaController } from './media.controller';
@@ -20,7 +21,7 @@ import { HealthModule } from '../health/health.module';
     ComfyUiImageProvider,
     EspeakVoiceProvider,
     VisualPromptService,
-    PiperVoiceProvider,
+    PiperVoiceProvider,IndicParlerVoiceProvider,
     VoiceRegistryService,
     SessionGuard,
   ],

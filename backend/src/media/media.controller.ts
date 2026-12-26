@@ -87,6 +87,13 @@ export class MediaController {
     }finally{this.voicePreviewInProgress=false;if(filename)await fs.rm(filename,{force:true})}
   }
 
+  @Get('channels/:channelId/production-studio')
+  studioDefaults(@CurrentUser() user:AuthenticatedUser,@Param('channelId',ParseUUIDPipe) channelId:string){return this.media.studioDefaults(user.id,channelId)}
+  @Post('channels/:channelId/production-studio')
+  saveStudio(@CurrentUser() user:AuthenticatedUser,@Param('channelId',ParseUUIDPipe) channelId:string,@Body() body:unknown){return this.media.saveStudioDefaults(user.id,channelId,body)}
+  @Post('channels/:channelId/production-studio/voice-preview')
+  async studioPreview(@CurrentUser() user:AuthenticatedUser,@Param('channelId',ParseUUIDPipe) channelId:string,@Body() body:unknown,@Res() res:Response){const bytes=await this.media.previewStudioVoice(user.id,channelId,body);res.setHeader('Cache-Control','private, no-store');res.type('audio/wav').send(bytes)}
+
   @Get('media/providers/gpu')
   gpuStatus() {
     return this.gpu.status();

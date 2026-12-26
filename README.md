@@ -427,3 +427,6 @@ Open **My Channels**, choose a workspace, then use the channel-specific tools.
 See [Channel workspace acceptance](docs/ChannelWorkspaceAcceptance.md) and
 [Character Studio](docs/CharacterStudio.md) for the safe Docker update, model
 setup, automated checks and the first 30-second pilot.
+
+### Layered 2D animation & expressive Hindi voice
+See [Layered 2D & Voice Studio](docs/Layered2DVoiceStudio.md) for channel-level setup, the optional local Indic Parler model, reviewable cutout composition and pilot testing. The existing cinematic pipeline remains available.

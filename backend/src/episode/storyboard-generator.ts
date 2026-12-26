@@ -1,3 +1,4 @@
+import { defaultLayouts } from './layered-shot';
 import { BadRequestException } from '@nestjs/common';
 import { z } from 'zod';
 import { TextGenerationRequest, TextGenerationResult } from '../ai/text-generation-provider.interface';
@@ -116,13 +117,13 @@ export async function generateStoryboard(writer:Writer,request:Request):Promise<
           value.shots.forEach((s,i)=>{
             const target=targets[i];
             if(s.id!==target.id)throw new Error('Return exactly the requested shot IDs in order');
-            if(s.engine==='ltx'&&target.durationSeconds>5)throw new Error('Use still-motion when the shot exceeds five seconds');
+            if(brief.visualMode!=='layered-2d'&&s.engine==='ltx'&&target.durationSeconds>5)throw new Error('Use still-motion when the shot exceeds five seconds');
             if(s.soundCues.some(c=>c.offsetSeconds>=target.durationSeconds))throw new Error('Sound cue must be within the shot duration');
           });
         });
       value.shots.forEach((s,i)=>{
         const {id,durationSeconds,environmentId,characterIds,narration}=targets[i];
-        shots.push(ShotSchema.parse({...s,id,durationSeconds,environmentId,characterIds,narration,characterView:characterIds.length?s.characterView??'auto':'auto'}));
+        shots.push(ShotSchema.parse({...s,...(brief.visualMode==='layered-2d'?{engine:'layered-2d',layers:defaultLayouts(characterIds,s.framing),voiceEmotion:brief.voice?.emotion??'neutral',voicePace:brief.voice?.pace??'normal'}:{}),id,durationSeconds,environmentId,characterIds,narration,characterView:characterIds.length?s.characterView??'auto':'auto'}));
       });
     }catch(e){
       if(!(e instanceof StoryboardDraftError)||targets.length===1)throw e;

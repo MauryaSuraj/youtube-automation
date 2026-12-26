@@ -220,11 +220,11 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
                         }
                       }
                     } @else { <small>Image: {{ scene.imageApproved ? 'Approved' : 'Needs review' }} · Voice: {{ scene.voiceApproved ? 'Approved' : 'Needs review' }}</small>
-                      @if(scene.shotEngine==='ltx'){<small>Cinematic clip: {{scene.videoApproved?'Approved':'Needs review'}}</small><button type="button" [disabled]="busy()" (click)="useStillMotion(project,scene)">Use stable camera motion instead</button>
+                      @if(scene.shotEngine==='layered-2d'){<small>2D animation: {{scene.videoApproved?'Approved':'Needs review'}}</small>@if(project.scriptId&&!scene.videoApproved){<button type="button" [disabled]="busy()||!scene.imageApproved" (click)="generate(project.scriptId,scene.id,'video')">Generate 2D animation</button><a [routerLink]="['/channels',context.selectedChannelId(),'media']" [queryParams]="{projectId:project.id}">Review media</a>}}@else if(scene.shotEngine==='ltx'){<small>Cinematic clip: {{scene.videoApproved?'Approved':'Needs review'}}</small><button type="button" [disabled]="busy()" (click)="useStillMotion(project,scene)">Use stable camera motion instead</button>
                         @if(project.scriptId && !scene.videoApproved){<button type="button" [disabled]="busy()||!scene.imageApproved" (click)="generate(project.scriptId,scene.id,'video')">Generate cinematic clip</button><a [routerLink]="['/channels',context.selectedChannelId(),'media']" [queryParams]="{projectId:project.id}">Import or review clip</a>}}
                     }
                     @if (project.stage === 'MEDIA_REVIEW' && project.script.productionMode !== 'VISUAL_STORY') {
-                      @if (!scene.imageApproved) { <button type="button" [disabled]="busy()" (click)="generate(project.script.id, scene.id, 'image')">Generate image</button> }
+                      @if (!scene.imageApproved) { <button type="button" [disabled]="busy()" (click)="generate(project.script.id, scene.id, 'image')">{{scene.shotEngine==='layered-2d'?'Compose 2D frame':'Generate image'}}</button> }
                       @if (!scene.voiceApproved) { <button type="button" [disabled]="busy()" (click)="generate(project.script.id, scene.id, 'voice')">Generate voice</button> }
                     }
                   </article>
@@ -293,7 +293,7 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
                   <article>
                     <strong>{{ scene.sceneNumber }}. {{ scene.title }}</strong><small>{{ scene.durationSeconds }} seconds</small>
                     <p>{{ scene.narration }}</p><p>{{ scene.visualDescription }}</p>@if (scene.animationDirection) { <p>Motion: {{ scene.animationDirection }}</p> }
-                    <button type="button" [disabled]="busy()" (click)="beginSceneEdit(scene)">Edit scene</button>
+                    @if(scene.shotEngine==='layered-2d'){<small>Approved 2D layout is frozen. Review or import a clip in Media; change creative layout in a new guided episode.</small>}@else{<button type="button" [disabled]="busy()" (click)="beginSceneEdit(scene)">Edit scene</button>}
                     @if (editingSceneId() === scene.id) {
                       <form [formGroup]="sceneForm" (ngSubmit)="saveScene()">
                         <label>Scene title<input formControlName="sceneTitle" maxlength="200"></label>
@@ -342,7 +342,7 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
                         }
                       }
                     } @else { <small>Image: {{ scene.imageApproved ? 'Approved' : 'Needs review' }} · Voice: {{ scene.voiceApproved ? 'Approved' : 'Needs review' }}</small>
-                      @if(scene.shotEngine==='ltx'){<small>Cinematic clip: {{scene.videoApproved?'Approved':'Needs review'}}</small><button type="button" [disabled]="busy()" (click)="useStillMotion(project,scene)">Use stable camera motion instead</button>
+                      @if(scene.shotEngine==='layered-2d'){<small>2D animation: {{scene.videoApproved?'Approved':'Needs review'}}</small>@if(project.scriptId&&!scene.videoApproved){<button type="button" [disabled]="busy()||!scene.imageApproved" (click)="generate(project.scriptId,scene.id,'video')">Generate 2D animation</button><a [routerLink]="['/channels',context.selectedChannelId(),'media']" [queryParams]="{projectId:project.id}">Review media</a>}}@else if(scene.shotEngine==='ltx'){<small>Cinematic clip: {{scene.videoApproved?'Approved':'Needs review'}}</small><button type="button" [disabled]="busy()" (click)="useStillMotion(project,scene)">Use stable camera motion instead</button>
                         @if(project.scriptId && !scene.videoApproved){<button type="button" [disabled]="busy()||!scene.imageApproved" (click)="generate(project.scriptId,scene.id,'video')">Generate cinematic clip</button><a [routerLink]="['/channels',context.selectedChannelId(),'media']" [queryParams]="{projectId:project.id}">Import or review clip</a>}}
                     }</article>
                 } @empty { <p>Create scenes before generating media.</p> }

@@ -9,6 +9,7 @@ const workspace: Routes = [
   { path: 'research', loadComponent: () => import('./pages/research-page.component').then(m => m.ResearchPageComponent) },
   { path: 'calendar', loadComponent: () => import('./pages/calendar-page.component').then(m => m.CalendarPageComponent) },
   { path: 'studio', loadComponent: () => import('./pages/studio-page.component').then(m => m.StudioPageComponent) },
+  { path: 'voice-studio', loadComponent: () => import('./pages/voice-studio-page.component').then(m => m.VoiceStudioPageComponent) },
   { path: 'characters', loadComponent: () => import('./pages/characters-page.component').then(m => m.CharactersPageComponent) },
   { path: 'render-settings', loadComponent: () => import('./pages/render-settings-page.component').then(m => m.RenderSettingsPageComponent) },
   { path: 'production', loadComponent: () => import('./pages/production-page.component').then(m => m.ProductionPageComponent) },

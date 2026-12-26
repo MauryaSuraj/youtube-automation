@@ -209,6 +209,7 @@ export class CreativeService {
           throw new ConflictException('The script changed while editing; refresh the project and try again');
         }
         const cinematic = episodeShot(script.content, sceneId);
+        if(cinematic?.engine==='layered-2d')throw new BadRequestException('2D layer layouts, timing and speech are frozen after handoff. Revise the guided plan before handoff or start a new episode; use reviewed clip imports for corrections.');
         if(shotEngine&&!cinematic)throw new BadRequestException('Still-motion fallback is only available for guided episode shots');
         const currentScene=cinematic?await transaction.scriptScene.findFirst({where:{id:sceneId,scriptId,ownerId,channelId}}):scene;
         if(!currentScene)throw new NotFoundException('Scene not found');

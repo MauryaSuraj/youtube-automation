@@ -30,6 +30,8 @@ export interface VoiceGenerationRequest {
   language: string;
   voiceModelPath?: string;
   speaker?: string;
+  emotion?:string;
+  pace?:string;
 }
 
 export interface VoiceGenerationResult {

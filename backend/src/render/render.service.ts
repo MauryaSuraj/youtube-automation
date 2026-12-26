@@ -1,6 +1,6 @@
 import { renderNarratedStory } from './narrated-renderer';
 import { effectWav, soundCues } from '../episode/sound-cues';
-import { episodeShot, hasEpisodeVideo, isGuidedEpisode } from '../episode/episode-shot';
+import { episodeShot, hasEpisodeVideo, isGuidedEpisode,isClipEngine } from '../episode/episode-shot';
 import {
   ConflictException,
   Injectable,
@@ -684,7 +684,7 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
 
         const cinematic=episodeShot(script.content,scene.id);
         let cinematicClip:{videoPath:string;videoAssetId:string;cinematicClipDuration:number}|undefined;
-        if(cinematic?.engine==='ltx'){
+        if(isClipEngine(cinematic?.engine)){
           const clips=await this.prisma.mediaAsset.findMany({where:{ownerId:payload.ownerId,channelId:payload.channelId,scriptId:project.scriptId,sceneId:scene.id,kind:'SCENE_VIDEO',status:'READY'},orderBy:[{createdAt:'desc'},{id:'desc'}]});
           const clip=clips.find(c=>matches(c,'SCENE_VIDEO'));
           if(!clip?.relativePath)throw new Error('Approve the cinematic clip for '+scene.sceneTitle+' before rendering');

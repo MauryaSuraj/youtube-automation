@@ -1,10 +1,12 @@
 import { z } from 'zod';
+import { LayeredPlanSchema } from './layered-shot';
+import { StudioVoiceSchema } from './voice-direction';
 import { SpeechSchema } from './speech';
 const Meta = z.object({
-  id:z.string(),plotSceneId:z.string(),engine:z.enum(['still-motion','ltx']),
+  id:z.string(),plotSceneId:z.string(),engine:z.enum(['still-motion','ltx','layered-2d']),
   environmentId:z.string(),reference:z.object({path:z.string(),sha256:z.string(),approved:z.boolean(),mimeType:z.string()}),
   characterVersionIds:z.array(z.string().uuid()),
-  speech:SpeechSchema.optional(),
+  speech:SpeechSchema.optional(),layeredPlan:LayeredPlanSchema.optional(),voice:StudioVoiceSchema.optional(),
   characterView:z.enum(['auto','reference','front','three-quarter','profile','back','fear','anger','pose']).optional(),
   framing:z.enum(['wide','medium','close-up','detail','over-the-shoulder']).optional(),
   action:z.string().optional(), emotion:z.string().optional(),
@@ -32,10 +34,12 @@ export function episodeShot(content:unknown, sceneId:string):EpisodeShotMeta|und
 }
 export function hasEpisodeVideo(content:unknown):boolean{
   if(!content||typeof content!=='object'||!('scenes' in content)||!Array.isArray(content.scenes))return false;
-  return content.scenes.some((s:{id?:string})=>typeof s?.id==='string'&&episodeShot(content,s.id)?.engine==='ltx');
+  return content.scenes.some((s:{id?:string})=>typeof s?.id==='string'&&isClipEngine(episodeShot(content,s.id)?.engine));
 }
 
 /** Identify guided episodes even when no shot uses LTX. */
 export function isGuidedEpisode(content:unknown):boolean{
   return !!content&&typeof content==='object'&&'episode' in content&&!!content.episode;
 }
+
+export const isClipEngine=(engine?:string)=>engine==='ltx'||engine==='layered-2d';

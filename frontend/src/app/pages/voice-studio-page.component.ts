@@ -1,0 +1,65 @@
+import { Component, DestroyRef, effect, inject, signal } from '@angular/core';
+import { HttpClient, HttpErrorResponse, HttpHeaders } from '@angular/common/http';
+import { FormsModule } from '@angular/forms';
+import { RouterLink } from '@angular/router';
+import { firstValueFrom } from 'rxjs';
+import { ChannelContextService } from '../channel-context.service';
+type Provider='indic-parler'|'piper'|'espeak-ng';
+export interface StudioVoice {provider:Provider;narrator:string;emotion:string;pace:string;pronunciations?:{original:string;spoken:string}[]}
+export interface StudioPreferences {visualMode:'cinematic'|'layered-2d';voice:StudioVoice}
+export const defaultStudio=():StudioPreferences=>({visualMode:'layered-2d',voice:{provider:'indic-parler',narrator:'parler-rohit',emotion:'suspense',pace:'normal',pronunciations:[]}});
+const choices:Record<Provider,{id:string;label:string}[]>={
+ 'indic-parler':[{id:'parler-rohit',label:'Rohit'},{id:'parler-divya',label:'Divya'},{id:'parler-aman',label:'Aman'},{id:'parler-rani',label:'Rani'}],
+ piper:[{id:'default',label:'Configured default'},{id:'hi_IN-rohan-medium',label:'Rohan'},{id:'hi_IN-pratham-medium',label:'Pratham'},{id:'hi_IN-priyamvada-medium',label:'Priyamvada'}],
+ 'espeak-ng':[{id:'default',label:'System preview'}]
+};
+@Component({standalone:true,imports:[FormsModule,RouterLink],template:`
+<section class="voice-studio">
+  <header><div><h1>Animation & Voice Studio</h1><p>Set defaults for new guided episodes in {{context.selectedChannel()?.name}}.</p></div><button (click)="load()" [disabled]="busy()">Refresh</button></header>
+  @if(error()){<p role="alert" class="error">{{error()}}</p>} @if(message()){<p role="status" class="notice">{{message()}}</p>}
+  <div class="grid">
+    <article><h2>Production style</h2>
+      <label><input type="radio" name="mode" value="layered-2d" [(ngModel)]="form.visualMode"> 2D illustrated cutout</label><p>Approved character cutouts and painted backgrounds; local CPU renders, controlled camera movements, no AI-generated frame deformation.</p>
+      <label><input type="radio" name="mode" value="cinematic" [(ngModel)]="form.visualMode"> Cinematic / AI motion</label><p>Keep the existing ComfyUI still-image and optional LTX video workflow.</p>
+      <h2>Installed voices</h2>
+      @for(p of providers();track p.provider){<div class="provider"><strong>{{p.provider}}</strong><span [class.good]="p.status==='healthy'">{{p.status==='healthy'?'Ready':'Not ready'}}</span><small>{{p.detail}}</small></div>}
+      <p>For expressive local Hindi, start the optional <code>expressive-voice</code> Docker profile. Model loading may take several minutes.</p>
+    </article>
+    <article><h2>Narrator & dialogue delivery</h2>
+      <label>Voice engine<select [(ngModel)]="form.voice.provider" (ngModelChange)="changeProvider()"><option value="indic-parler">Indic Parler · expressive Hindi</option><option value="piper">Piper · local neural</option><option value="espeak-ng">eSpeak · preview only</option></select></label>
+      <label>Narrator<select [(ngModel)]="form.voice.narrator">@for(v of voices();track v.id){<option [value]="v.id">{{v.label}}</option>}</select></label>
+      @if(form.voice.provider==='indic-parler'){
+       <div class="two"><label>Emotion<select [(ngModel)]="form.voice.emotion">@for(e of emotions;track e){<option [value]="e">{{e}}</option>}</select></label>
+       <label>Delivery speed<select [(ngModel)]="form.voice.pace"><option value="slow">Slow</option><option value="normal">Natural</option><option value="fast">Fast</option></select></label></div>
+       <small>Emotion is a model instruction, not guaranteed acting or timing. Audition and approve every recording.</small>
+      }@else{<small>This provider does not support expressive delivery controls.</small>}
+      <label>Pronunciation overrides (optional)<textarea rows="3" [(ngModel)]="pronunciations" placeholder="AI = ए आई&#10;Platform = प्लेटफॉर्म"></textarea></label><small>One exact phrase = spoken replacement per line. The approved written script and subtitles remain unchanged.</small>
+      <label>Test script<textarea rows="4" maxlength="400" [(ngModel)]="sample"></textarea></label>
+      <button (click)="preview()" [disabled]="busy()||!sample.trim()">Generate voice preview</button>
+      @if(audio()){<audio controls [src]="audio()" preload="metadata"></audio>}
+    </article>
+  </div>
+  <div class="actions"><button class="primary" (click)="save()" [disabled]="busy()">Save channel defaults</button><a [routerLink]="['/channels',context.selectedChannelId(),'video-projects']">Open video projects</a></div>
+  <p>Existing approved episodes stay unchanged. Character voices and per-shot delivery can be edited in the guided episode storyboard before handoff.</p>
+</section>`,styles:[`
+:host{display:block}.voice-studio{padding:24px;max-width:1100px;margin:auto;color:#243b50}header,.actions{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}h1{font-size:28px;margin:0}h2{font-size:18px;margin:4px 0 12px}p,small{color:#627789;line-height:1.5}p{margin:8px 0 14px}.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}article{border:1px solid #dfe8ef;border-radius:14px;padding:20px;background:white;display:grid;gap:10px;align-content:start}label{display:grid;gap:5px;font-weight:600;font-size:14px}label:has(input[type=radio]){display:flex;align-items:center;gap:8px}select,textarea{width:100%;box-sizing:border-box;border:1px solid #c5d4e0;padding:10px;border-radius:8px;font:inherit;color:#243b50}textarea{resize:vertical}.two{display:grid;grid-template-columns:1fr 1fr;gap:10px}.provider{display:flex;justify-content:space-between;gap:5px;flex-wrap:wrap;border-bottom:1px solid #e1e9f0;padding:8px 0}.provider small{width:100%}.provider span{color:#a05211}.provider span.good{color:#167846}.actions{margin-top:18px;justify-content:start}button{cursor:pointer;background:white;border:1px solid #c9d8df;color:#146e72;border-radius:8px;padding:10px 15px;font:inherit;font-weight:600}button.primary{background:#0d807b;color:white;border-color:#0d807b}button:disabled{opacity:.55;cursor:wait}a{color:#087977;font-weight:600}audio{width:100%}.notice,.error{padding:10px;border-radius:8px;background:#e7f6f3}.error{background:#fff1f2;color:#9a2531}@media(max-width:780px){.grid{grid-template-columns:1fr}.voice-studio{padding:16px}}
+`]})
+export class VoiceStudioPageComponent{
+ readonly context=inject(ChannelContextService);private http=inject(HttpClient);private destroy=inject(DestroyRef);
+ readonly busy=signal(false);readonly error=signal('');readonly message=signal('');readonly audio=signal('');
+ readonly providers=signal<{provider:string;status:string;detail?:string}[]>([]);
+ readonly emotions=['neutral','suspense','fear','anger','sadness','calm','excited'];
+ form=defaultStudio();sample='रात के बारह बज चुके थे। तभी पीछे से किसी ने धीमी आवाज़ में मेरा नाम पुकारा।';pronunciations='';
+ private sequence=0;private dead=false;
+ constructor(){effect(()=>{const channel=this.context.selectedChannelId();if(channel){this.clearAudio();this.form=defaultStudio();this.pronunciations='';void this.load()}});this.destroy.onDestroy(()=>{this.dead=true;this.sequence++;this.clearAudio()})}
+ private endpoint(){return 'http://localhost:3000/api/v1/channels/'+this.context.selectedChannelId()+'/production-studio'}
+ private headers(){return new HttpHeaders({'X-CSRF-Token':this.context.csrfToken()})}
+ private fail(e:unknown){const err=e as HttpErrorResponse;this.error.set(err.error?.message??err.message??'Request failed. Check local provider logs.')}
+ private clearAudio(){if(this.audio())URL.revokeObjectURL(this.audio());this.audio.set('')}
+ voices(){return choices[this.form.voice.provider]}
+ changeProvider(){this.form.voice.narrator=this.voices()[0].id}
+ async load(){const token=++this.sequence;this.busy.set(true);this.error.set('');this.message.set('');try{const result=await firstValueFrom(this.http.get<{preferences:StudioPreferences|null;providers:{provider:string;status:string;detail?:string}[]}>(this.endpoint(),{withCredentials:true}));if(this.dead||token!==this.sequence)return;this.providers.set(result.providers);if(result.preferences){this.form=result.preferences;this.pronunciations=(this.form.voice.pronunciations??[]).map(p=>p.original+' = '+p.spoken).join('\n')}}catch(e){if(token===this.sequence)this.fail(e)}finally{if(token===this.sequence)this.busy.set(false)}}
+ private data(){const pronunciations=this.pronunciations.split('\n').filter(s=>s.trim()).map(s=>{const i=s.indexOf('=');if(i<1||!s.slice(i+1).trim())throw new Error('Use phrase = pronunciation on each line.');return {original:s.slice(0,i).trim(),spoken:s.slice(i+1).trim()}});return {...this.form,voice:{...this.form.voice,pronunciations}}}
+ async save(){const token=this.sequence;this.busy.set(true);this.error.set('');this.message.set('');try{await firstValueFrom(this.http.post(this.endpoint(),this.data(),{withCredentials:true,headers:this.headers()}));if(token===this.sequence)this.message.set('Saved for new episodes.')}catch(e){if(token===this.sequence)this.fail(e)}finally{if(token===this.sequence)this.busy.set(false)}}
+ async preview(){const token=this.sequence;this.clearAudio();this.busy.set(true);this.error.set('');this.message.set('Recording locally…');try{const blob=await firstValueFrom(this.http.post(this.endpoint()+'/voice-preview',{voice:this.data().voice,text:this.sample},{withCredentials:true,headers:this.headers(),responseType:'blob'}));if(token===this.sequence&&!this.dead){this.audio.set(URL.createObjectURL(blob));this.message.set('Listen and compare delivery before saving.')}}catch(e){if(token===this.sequence){this.fail(e);this.message.set('')}}finally{if(token===this.sequence)this.busy.set(false)}}
+}

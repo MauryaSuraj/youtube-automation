@@ -52,3 +52,17 @@ describe('cinematic episode manifest',()=>{
     expect(selectRenderManifest(scenes,[image,voice,newClip],1,'NARRATED_STORY',manifest,content)).toEqual(manifest);
   });
 });
+
+describe('layered 2D render requires current voice for mouth animation',()=>{
+  const scenes=[{id:'a',revision:'r'}];
+  const approved={scriptVersion:1,sceneRevision:'r',review:{status:'APPROVED',reviewerId:'owner'}};
+  const image={id:'image',sceneId:'a',kind:'SCENE_IMAGE',relativePath:'image.png',metadata:approved};
+  const voice={...image,id:'voice',kind:'VOICE_AUDIO',relativePath:'voice.wav'};
+  const stale={...image,id:'clip-old',kind:'SCENE_VIDEO',relativePath:'old.mp4',metadata:{...approved,referenceImageAssetId:image.id,referenceVoiceAssetId:'voice-old'}};
+  const fresh={...stale,id:'clip-new',metadata:{...stale.metadata,referenceVoiceAssetId:voice.id}};
+  const content={episode:{},scenes:[{id:'a',episodeShot:{id:'SH1',plotSceneId:'S1',engine:'layered-2d',environmentId:'E1',reference:{path:'reference.png',sha256:'hash',approved:true,mimeType:'image/png'},characterVersionIds:[]}}]};
+  it('refuses to reuse an old dialogue-synced clip after a new voice is approved',()=>{
+    expect(()=>selectRenderManifest(scenes,[image,voice,stale],1,'NARRATED_STORY',undefined,content)).toThrow();
+    expect(selectRenderManifest(scenes,[image,voice,stale,fresh],1,'NARRATED_STORY',undefined,content)[0].assets.map(x=>x.id)).toEqual(['image','voice','clip-new']);
+  });
+});

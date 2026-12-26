@@ -1,4 +1,6 @@
 import { z } from 'zod';
+import { VisualModeSchema,LayerLayoutsSchema,defaultLayouts,validateLayouts } from './layered-shot';
+import { StudioVoiceSchema,EmotionSchema,PaceSchema } from './voice-direction';
 import { VoiceModelSchema, assignSpeech } from './speech';
 
 const text = (max = 2000) => z.string().trim().min(1).max(max);
@@ -9,7 +11,7 @@ export type Stage = typeof STAGES[number];
 export const StageSchema = z.enum(STAGES);
 export const BriefSchema = z.object({
   premise: text(5000), genre: text(100), durationSeconds: z.number().int().min(15).max(1800),
-  style: text(500), language: text(35), aspectRatio: z.enum(['16:9','9:16']),
+  visualMode:VisualModeSchema.optional(), voice:StudioVoiceSchema.optional(), style: text(500), language: text(35), aspectRatio: z.enum(['16:9','9:16']),
 }).strict();
 export const PlotSceneSchema = z.object({
   id, title: text(200), durationSeconds: z.number().int().min(5).max(180),
@@ -45,7 +47,7 @@ export const ShotSchema = z.object({
   camera: z.enum(['static','slow-push','slow-pull','pan-left','pan-right']),
   imagePrompt: text(3000), motionPrompt: text(1500), narration: z.string().trim().max(3000),
   soundCues: z.array(z.object({ description:text(300), offsetSeconds:z.number().int().min(0), effect:z.enum(['phone-vibration','clock-tick','footstep','electrical-hum','wind','none']).optional() })).max(12),
-  continuity: text(), engine: z.enum(['still-motion','ltx']),
+  continuity: text(), engine: z.enum(['still-motion','ltx','layered-2d']), layers:LayerLayoutsSchema.optional(), voiceEmotion:EmotionSchema.optional(),voicePace:PaceSchema.optional(),
 }).strict();
 export const ShotGroupSchema = z.object({sceneId:id, shots:z.array(ShotSchema).min(1).max(40)}).strict();
 export const ShotsSchema = z.array(ShotGroupSchema).max(30);
@@ -70,7 +72,11 @@ export function validateStage(stage: Stage, content: Content, brief: Brief, comp
     unique(story.scenes.map(x=>x.id),'plot scene IDs');
     if (story.scenes.reduce((n,s)=>n+s.durationSeconds,0)!==brief.durationSeconds) throw new Error('Plot scene durations must add up to the target duration');
   }
-  if(stage==='characters') unique((content.characters??[]).map(x=>x.id),'character IDs');
+  if(stage==='characters'){
+    unique((content.characters??[]).map(x=>x.id),'character IDs');
+    if(brief.voice?.provider==='indic-parler'&&(content.characters??[]).some(c=>!c.voiceModel?.startsWith('parler-')))throw new Error('Select an Indic Parler voice for every character.');
+    if(brief.voice?.provider==='piper'&&(content.characters??[]).some(c=>c.voiceModel?.startsWith('parler-')))throw new Error('Select a Piper voice for every character.');
+  }
   if(stage==='environments') unique((content.environments??[]).map(x=>x.id),'location IDs');
   const cast=new Set((content.characters??[]).map(x=>x.id)), locations=new Set((content.environments??[]).map(x=>x.id));
   const plot=new Map(story?.scenes.map(x=>[x.id,x])??[]);
@@ -105,6 +111,8 @@ export function validateStage(stage: Stage, content: Content, brief: Brief, comp
       for(const shot of group.shots){
         unique(shot.characterIds,'shot character IDs');
         if(!screenplay.environmentIds.includes(shot.environmentId)||shot.characterIds.some(x=>!screenplay.characterIds.includes(x)))throw new Error('Shot references a character or location not in its screenplay scene');
+        if(shot.engine==='layered-2d') { if(brief.visualMode!=='layered-2d')throw new Error('Choose the layered 2D episode mode first');validateLayouts(shot.characterIds,shot.layers??defaultLayouts(shot.characterIds,shot.framing)); }
+        if(brief.visualMode==='layered-2d'&&shot.engine!=='layered-2d')throw new Error('2D episodes use layered 2D shots; select that engine for every shot');
         if(shot.engine==='ltx' && shot.durationSeconds>5)throw new Error('Local LTX shots must be at most 5 seconds');
         if(shot.soundCues.some(x=>x.offsetSeconds>=shot.durationSeconds))throw new Error('Sound cue falls outside its shot');
       }
@@ -113,7 +121,9 @@ export function validateStage(stage: Stage, content: Content, brief: Brief, comp
       const expected=[screenplay.narration,...screenplay.dialogues.map(x=>x.text)].join(' ');
       if(normalize(group.shots.map(x=>x.narration).join(' '))!==normalize(expected))
         throw new Error('Shots must preserve the approved narration and dialogue in order for '+p.id);
-      assignSpeech([{speaker:'narrator',text:screenplay.narration},...screenplay.dialogues.map(d=>({speaker:d.characterId,text:d.text}))],group.shots.map(s=>s.narration));
+      const speech=assignSpeech([{speaker:'narrator',text:screenplay.narration},...screenplay.dialogues.map(d=>({speaker:d.characterId,text:d.text}))],group.shots.map(s=>s.narration));
+      group.shots.forEach((shot,i)=>{if(shot.engine==='layered-2d'&&shot.layers?.some(l=>l.lipSync==='amplitude'&&!speech[i].some(s=>s.speaker===l.characterId)))throw new Error('Mouth animation on '+shot.id+' requires dialogue spoken by that character in this shot.');});
+
     }
   }
 }

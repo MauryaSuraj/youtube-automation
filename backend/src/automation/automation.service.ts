@@ -1,3 +1,5 @@
+import { EpisodeService } from '../episode/episode.service';
+import { StudioVoiceSchema } from '../episode/voice-direction';
 import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { AutomationRun, Prisma } from '@prisma/client';
@@ -17,7 +19,7 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
   private running?: Promise<void>;
   private stopping = false;
   constructor(private readonly prisma: PrismaService, private readonly research: ResearchService,
-    private readonly workflows: ProductionWorkflowService, private readonly publications: PublicationService) {}
+    private readonly workflows: ProductionWorkflowService, private readonly publications: PublicationService,private readonly episodes?:EpisodeService) {}
   onModuleInit(){ this.timer=setInterval(()=>this.wake(),30_000);this.timer.unref();this.wake(); }
   async onModuleDestroy(){this.stopping=true;clearInterval(this.timer);await this.running;}
   private wake(){
@@ -183,10 +185,23 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
     const config=AutomationConfigSchema.parse(run.config);
     if(!run.projectId)throw new Error('Automation project missing');
     const project=await this.prisma.videoProject.findFirst({where:{id:run.projectId,channelId:run.channelId},
-      include:{channel:true,publication:true,workflows:{take:1,orderBy:{createdAt:'desc'}}}});
+      include:{channel:{include:{settings:true}},episodePlan:true,publication:true,workflows:{take:1,orderBy:{createdAt:'desc'}}}});
     if(!run.projectId||!project)throw new Error('Automation project missing');
     const workflow=project.workflows[0];
-    if(!workflow){await this.workflows.start(project.ownerId,project.channelId,project.id,config.workflowMode);return;}
+    if(!workflow){
+      const studio=(project.channel?.settings?.aiPromptConfig as {productionStudio?:{visualMode?:string;voice?:unknown}}|null)?.productionStudio;
+      const layered=config.productionMode==='NARRATED_STORY'&&studio?.visualMode==='layered-2d';
+      if(!project.scriptId&&(project.episodePlan||layered)){
+        if(!project.episodePlan){
+          if(!this.episodes)throw new Error('Guided Episode Studio not available');
+          const voice=StudioVoiceSchema.safeParse(studio?.voice);
+          await this.episodes.start(project.ownerId,project.channelId,project.id,{premise:project.title,genre:project.channel.niche||'Story',durationSeconds:Math.min(1800,Math.max(15,project.channel.defaultVideoDuration??60)),style:'2D hand-drawn illustration, cohesive matte painted backgrounds, no text',language:project.channel.language,aspectRatio:project.channel.preferredAspectRatio??"16:9",visualMode:'layered-2d',...(voice.success?{voice:voice.data}:{})});
+        }
+        await this.prisma.automationRun.update({where:{id:run.id},data:{message:'Open the guided episode project. Approve story, cast, backgrounds, dialogue and layer layouts, then send to production.'}});
+        return;
+      }
+      await this.workflows.start(project.ownerId,project.channelId,project.id,layered||project.episodePlan?'HYBRID':config.workflowMode);return;
+    }
     if(['FAILED','CANCELLED'].includes(workflow.status))throw new Error(workflow.message??'Production workflow did not complete');
     if(workflow.status!=='COMPLETED')return;
     const publication=project.publication;

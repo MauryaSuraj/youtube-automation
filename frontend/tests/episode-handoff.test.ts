@@ -30,3 +30,13 @@ test('missing creative approval, missing storyboard, or completed handoff cannot
   p.handoffScriptId=null;p.content.shots=[];assert.equal(episodeHandoffReadiness(p).canHandoff,false);
   assert.equal(episodeHandoffReadiness(null).canHandoff,false);
 });
+test('2D variant and speaking cutout approval are required before handoff',()=>{
+  const p=plan();
+  p.references['environment:ENV001'].approved=true;p.references['environment:ENV002']={approved:true};
+  Object.assign(p.content.shots[0].shots[0],{engine:'layered-2d',layers:[{characterId:'CHAR001',view:'base',lipSync:'amplitude'}]});
+  Object.assign(p.content.shots[0].shots[1],{engine:'layered-2d',layers:[{characterId:'CHAR001',view:'fear'}]});
+  const missing=episodeHandoffReadiness(p).missing.map(r=>r.key);
+  assert.deepEqual(missing,['character:CHAR001:speaking','character:CHAR001:fear']);
+  p.references['character:CHAR001:speaking']={approved:true};p.references['character:CHAR001:fear']={approved:true};
+  assert.equal(episodeHandoffReadiness(p).canHandoff,true);
+});

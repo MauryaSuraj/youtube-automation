@@ -285,7 +285,7 @@ export class VideoProjectsService {
     } else if (!sceneStates.length) {
       stage = 'STORYBOARD';
       blocker = 'Create scenes from the approved script.';
-    } else if (sceneStates.some((scene) => script.productionMode === 'VISUAL_STORY' ? !scene.videoApproved : !scene.imageApproved || !scene.voiceApproved || (scene.shotEngine==='ltx'&&!scene.videoApproved))) {
+    } else if (sceneStates.some((scene) => script.productionMode === 'VISUAL_STORY' ? !scene.videoApproved : !scene.imageApproved || !scene.voiceApproved || (['ltx','layered-2d'].includes(scene.shotEngine??'')&&!scene.videoApproved))) {
       stage = 'MEDIA_REVIEW';
       blocker = 'Provide and approve the current ' + mediaRequirement(script.productionMode) + ' for every scene.';
     }

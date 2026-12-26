@@ -16,6 +16,15 @@ describe('automation flow',()=>{
     expect(f.workflows.start).toHaveBeenCalledWith('owner','channel','project','AUTOMATIC');
     expect(f.publications.queue).not.toHaveBeenCalled();
   });
+  it('routes a 2D research project to human-reviewed guided production instead of legacy 3D',async()=>{
+    const f=setup();f.project.workflows=[];
+    Object.assign(f.project,{title:'2D story',scriptId:null,channel:{language:'hi-IN',preferredAspectRatio:'16:9',defaultVideoDuration:30,niche:'Horror',settings:{aiPromptConfig:{productionStudio:{visualMode:'layered-2d'}}}}});
+    const episodes={start:jest.fn().mockResolvedValue({})};Object.assign(f.service,{episodes});
+    await f.service['advance']({...run,config:{...config,productionMode:'NARRATED_STORY'}} as any);
+    expect(episodes.start).toHaveBeenCalledWith('owner','channel','project',expect.objectContaining({visualMode:'layered-2d'}));
+    expect(f.workflows.start).not.toHaveBeenCalled();
+    expect(f.publications.queue).not.toHaveBeenCalled();
+  });
   it('does not queue upload until production and SEO are finished',async()=>{
     const f=setup();f.project.workflows=[{status:'WAITING_APPROVAL'}];
     await f.service['advance'](run as any);

@@ -9,7 +9,7 @@ type HandoffPlan={
   content:{
     characters?:Entity[];
     environments?:Entity[];
-    shots?:{shots:{environmentId:string;characterIds:string[]}[]}[];
+    shots?:{shots:{environmentId:string;characterIds:string[];engine?:string;layers?:{characterId:string;view?:string;lipSync?:string}[]}[]}[];
   };
 };
 
@@ -27,18 +27,19 @@ export type RequiredEpisodeReference={
  * server-side data, file integrity and revision validation still apply. */
 export function episodeHandoffReadiness(plan:HandoffPlan|null){
   const required=new Map<string,RequiredEpisodeReference>();
-  const add=(kind:ReferenceKind,id:string)=>{
-    const key=kind+':'+id;
+  const add=(kind:ReferenceKind,id:string,view?:string)=>{
+    const key=kind+':'+id+(view&&view!=='base'?':'+view:'');
     if(required.has(key)||!plan)return;
     const stage=kind==='character'?'characters':'environments';
     const name=plan.content[stage]?.find(entity=>entity.id===id)?.name??id;
     const existing=plan.references[key];
-    required.set(key,{key,id,name,kind,stage,status:!existing?'missing':existing.approved?'approved':'review'});
+    required.set(key,{key,id,name:name+(view&&view!=='base'?' · '+view:''),kind,stage,status:!existing?'missing':existing.approved?'approved':'review'});
   };
   for(const group of plan?.content.shots??[]){
     for(const shot of group.shots){
       add('environment',shot.environmentId);
       for(const id of shot.characterIds)add('character',id);
+      if(shot.engine==='layered-2d')for(const layer of shot.layers??[]){add('character',layer.characterId,layer.view);if(layer.lipSync==='amplitude')add('character',layer.characterId,'speaking');}
     }
   }
   const references=[...required.values()];

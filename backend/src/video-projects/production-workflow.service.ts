@@ -1,4 +1,4 @@
-import { episodeShot, hasEpisodeVideo, isGuidedEpisode } from '../episode/episode-shot';
+import { episodeShot, hasEpisodeVideo, isGuidedEpisode,isClipEngine } from '../episode/episode-shot';
 import {
   BadRequestException, ConflictException, Injectable, Logger, NotFoundException,
   OnModuleDestroy, OnModuleInit, ServiceUnavailableException, Optional,
@@ -208,9 +208,11 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
     if (workflow.currentStage === 'PUBLISHING_UNAVAILABLE' || workflow.currentStage === 'INPUT_CHANGED') {
       throw new ConflictException('This workflow cannot advance automatically; follow its project instructions');
     }
-    const project = await transaction.videoProject.findFirst({ where: { id: projectId, ownerId, channelId }, include:{episodePlan:{select:{handoffScriptId:true}}} });
+    const project = await transaction.videoProject.findFirst({ where: { id: projectId, ownerId, channelId }, include:{episodePlan:{select:{handoffScriptId:true}},channel:{include:{settings:true}}} });
     if (!project) throw new NotFoundException('Video project not found');
     if (!project.scriptId) {
+      const studio=(project.channel?.settings?.aiPromptConfig as {productionStudio?:{visualMode?:string}}|null)?.productionStudio;
+      if(project.productionMode==='NARRATED_STORY'&&studio?.visualMode==='layered-2d'&&!project.episodePlan)throw new ConflictException('This channel uses layered 2D. Open Guided Episode Studio and approve its plan before production.');
       if(project.episodePlan)throw new ConflictException('Complete the guided episode studio and send its shots to production first');
       if (['PREVIEW_RENDER', 'FINAL_RENDERING'].includes(workflow.currentStage)) {
         return this.handleInvalidRenderInput(transaction, workflowId, ownerId, channelId, workflow.currentStage === 'FINAL_RENDERING');
@@ -414,7 +416,7 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
             } else if (latest.some(job => job.status === 'FAILED' || job.status === 'CANCELLED')) {
               message = 'Some media jobs failed or were cancelled. Inspect their errors and regenerate missing assets from the project.';
             } else if(hasEpisodeVideo(script.content)) {
-              message = 'Approve shot images and voices; generate or import and approve the selected LTX clips in project media.';
+              message = 'Approve shot images and voices; generate or import and approve the selected 2D or LTX clips in project media.';
             }
           }
           return transaction.productionWorkflow.update({
@@ -651,10 +653,12 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
         const job = await this.media.requestSceneVoice(ownerId, channelId, input.scriptId, scene.id, mediaClaim);
         jobs.push(job.id);
       }
-      if(episodeShot(initial.content,scene.id)?.engine==='ltx'&&current.characterIds.length<=1&&!hasCurrent('SCENE_VIDEO')&&this.media.videoConfigured()&&assets.some(a=>a.kind==='SCENE_IMAGE'&&isHumanApprovedAsset(a.metadata,input.scriptVersion,scene.revision))){
+      const shot=episodeShot(initial.content,scene.id),shotEngine=shot?.engine;
+      const needsVoice=shot?.layeredPlan?.layers.some(l=>l.lipSync==='amplitude');
+      if((!needsVoice||assets.some(a=>a.kind==='VOICE_AUDIO'&&isHumanApprovedAsset(a.metadata,input.scriptVersion,scene.revision)))&&isClipEngine(shotEngine)&&(shotEngine==='layered-2d'||(current.characterIds.length<=1&&this.media.videoConfigured()))&&!hasCurrent('SCENE_VIDEO')&&assets.some(a=>a.kind==='SCENE_IMAGE'&&isHumanApprovedAsset(a.metadata,input.scriptVersion,scene.revision))){
         const job=await this.media.requestSceneVideo(ownerId,channelId,input.scriptId,scene.id,mediaClaim);jobs.push(job.id);
       }
-      if (!hasCurrent('SCENE_IMAGE') && !(episodeShot(initial.content,scene.id)&&current.characterIds.length>1)) {
+      if (!hasCurrent('SCENE_IMAGE') && !(episodeShot(initial.content,scene.id)&&shotEngine!=='layered-2d'&&current.characterIds.length>1)) {
         const job = await this.media.requestSceneImage(ownerId, channelId, input.scriptId, scene.id, undefined, mediaClaim);
         jobs.push(job.id);
       }

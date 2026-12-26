@@ -18,7 +18,7 @@ export class EpisodeController {
   @Post()
   start(@CurrentUser() u:AuthenticatedUser,@Param('channelId',ParseUUIDPipe)c:string,@Param('projectId',ParseUUIDPipe)p:string,@Body() b:unknown){return this.episodes.start(u.id,c,p,b)}
   @Post('pilot')
-  pilot(@CurrentUser() u:AuthenticatedUser,@Param('channelId',ParseUUIDPipe)c:string,@Param('projectId',ParseUUIDPipe)p:string){return this.episodes.startPilot(u.id,c,p)}
+  pilot(@CurrentUser() u:AuthenticatedUser,@Param('channelId',ParseUUIDPipe)c:string,@Param('projectId',ParseUUIDPipe)p:string,@Body()b:unknown){return this.episodes.startPilot(u.id,c,p,b)}
   @Post('stages/:stage/save')
   save(@CurrentUser() u:AuthenticatedUser,@Param('channelId',ParseUUIDPipe)c:string,@Param('projectId',ParseUUIDPipe)p:string,@Param('stage')s:string,@Body()b:unknown){return this.episodes.save(u.id,c,p,s,b)}
   @Post('stages/:stage/generate')

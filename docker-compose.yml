@@ -57,6 +57,7 @@ services:
       ESPEAK_EXECUTABLE_PATH: ${ESPEAK_EXECUTABLE_PATH:-espeak-ng}
       ESPEAK_WORDS_PER_MINUTE: ${ESPEAK_WORDS_PER_MINUTE:-150}
       VOICE_PROVIDER: ${VOICE_PROVIDER:-espeak-ng}
+      INDIC_PARLER_HTTP_URL: ${INDIC_PARLER_HTTP_URL:-http://indic-parler:5002}
       PIPER_HTTP_URL: ${PIPER_HTTP_URL:-}
       PIPER_EXECUTABLE_PATH: ${PIPER_EXECUTABLE_PATH:-}
       PIPER_VOICE_MODEL_PATH: ${PIPER_VOICE_MODEL_PATH:-}
@@ -191,6 +192,17 @@ services:
       retries: 5
       start_period: 90s
 
+  indic-parler:
+    build: ./services/indic-parler
+    profiles: ["expressive-voice"]
+    restart: unless-stopped
+    environment:
+      HF_TOKEN: ${HF_TOKEN:-}
+      PARLER_THREADS: "4"
+    volumes:
+      - indic_parler_models:/models
+    networks: [creator-net]
+
   speech-review:
     build: ./services/speech-review
     profiles: ["speech-review"]
@@ -212,3 +224,4 @@ volumes:
   comfyui_data:
   media_storage:
   whisper_models:
+  indic_parler_models:

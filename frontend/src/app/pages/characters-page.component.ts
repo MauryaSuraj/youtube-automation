@@ -64,7 +64,7 @@ const emptyProfile=():Record<string,any>=>({...Object.fromEntries(groups.flatMap
                 </div></section>
               }
               <div class="form-grid">
-                <label>Voice model<select [(ngModel)]="profile['voiceModel']" [disabled]="busy()"><option value="default">Channel default</option><option value="hi_IN-rohan-medium">Hindi · Rohan</option><option value="hi_IN-pratham-medium">Hindi · Pratham</option><option value="hi_IN-priyamvada-medium">Hindi · Priyamvada</option></select></label>
+                <label>Voice model<select [(ngModel)]="profile['voiceModel']" [disabled]="busy()"><option value="default">Channel default</option><option value="hi_IN-rohan-medium">Hindi · Rohan</option><option value="hi_IN-pratham-medium">Hindi · Pratham</option><option value="hi_IN-priyamvada-medium">Hindi · Priyamvada</option><option value="parler-rohit">Indic Parler · Rohit</option><option value="parler-divya">Indic Parler · Divya</option><option value="parler-aman">Indic Parler · Aman</option><option value="parler-rani">Indic Parler · Rani</option></select></label>
                 <label>Expressions (one per line)<textarea rows="3" [(ngModel)]="expressionText" [disabled]="busy()" placeholder="Neutral&#10;Afraid&#10;Angry"></textarea></label>
                 <label>Poses (one per line)<textarea rows="3" [(ngModel)]="poseText" [disabled]="busy()" placeholder="Standing&#10;Seated"></textarea></label>
               </div>

@@ -81,7 +81,7 @@ interface Asset {
                 }
                 @if (job.status === 'RUNNING' && (job.queueName === 'image-generation' || job.queueName === 'video-generation')) {
                   @if (job.cancelRequestedAt) {
-                    <p>Cancellation requested; waiting for ComfyUI to stop this job.</p>
+                    <p>Cancellation requested; waiting for the renderer to stop this job.</p>
                   } @else {
                     <button type="button" [disabled]="cancelling().has(job.id)" (click)="cancelJob(job)">
                       Request generation cancellation
@@ -252,9 +252,9 @@ export class MediaPageComponent {
     });
   }
 
-  episodeShots(){return (this.project()?.scenes??[]).filter(s=>s.shotEngine)}
-  hasCinematicShots(){return this.project()?.scenes?.some(s=>s.shotEngine==='ltx')??false}
-  videoShots(){return (this.project()?.scenes??[]).filter(s=>this.project()?.script?.productionMode==='VISUAL_STORY'||s.shotEngine==='ltx')}
+  episodeShots(){return (this.project()?.scenes??[]).filter(s=>s.shotEngine&&s.shotEngine!=='layered-2d')}
+  hasCinematicShots(){return this.project()?.scenes?.some(s=>['ltx','layered-2d'].includes(s.shotEngine??''))??false}
+  videoShots(){return (this.project()?.scenes??[]).filter(s=>this.project()?.script?.productionMode==='VISUAL_STORY'||['ltx','layered-2d'].includes(s.shotEngine??''))}
   assetLabel(asset: Asset): string {
     const scene = this.project()?.scenes?.find(item => item.id === asset.sceneId);
     const label = asset.kind === 'SCENE_VIDEO' ? 'Video clip' : asset.kind === 'SCENE_IMAGE' ? 'Scene image' :

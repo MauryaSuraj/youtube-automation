@@ -15,7 +15,7 @@ export const VisualStoryboardSchema = z.object({
 });
 
 export function requiredMediaKinds(mode?: string, engine?:string): ('SCENE_VIDEO' | 'SCENE_IMAGE' | 'VOICE_AUDIO')[] {
-  return mode === 'VISUAL_STORY' ? ['SCENE_VIDEO'] : engine==='ltx'?['SCENE_IMAGE','VOICE_AUDIO','SCENE_VIDEO']:['SCENE_IMAGE', 'VOICE_AUDIO'];
+  return mode === 'VISUAL_STORY' ? ['SCENE_VIDEO'] : (engine==='ltx'||engine==='layered-2d')?['SCENE_IMAGE','VOICE_AUDIO','SCENE_VIDEO']:['SCENE_IMAGE', 'VOICE_AUDIO'];
 }
 
 export function mediaRequirement(mode?: string): string {
