@@ -37,7 +37,7 @@ interface AutomationState { policy:Policy|null;runs:Run[] }
       <div class="fields"><label>Upload visibility<select formControlName="publishMode"><option value="PRIVATE">Private (recommended for first runs)</option><option value="SCHEDULED">Schedule public publishing</option></select></label>
       <label>Audience<select formControlName="audience"><option value="">Choose explicitly</option><option value="yes">Made for kids</option><option value="no">Not made for kids</option></select></label></div>
       <label class="check"><input type="checkbox" formControlName="syntheticContent"> Disclose realistic synthetic content</label>
-      <p>Automatic upload requires Automatic approval mode. <a routerLink="/publishing">Connect YouTube and review upload status</a>.</p>
+      <p>Automatic upload requires Automatic approval mode. <a [routerLink]="['/channels',context.selectedChannelId(),'publishing']">Connect YouTube and review upload status</a>.</p>
     }
     <button [disabled]="busy()||form.invalid||!state()">Save schedule</button>
     <button type="button" [disabled]="busy()||!state()?.policy||form.dirty||hasActive()" (click)="runNow()">Start next run now</button>
@@ -48,8 +48,8 @@ interface AutomationState { policy:Policy|null;runs:Run[] }
       <article><header><strong>{{run.project?.title??'Preparing research'}}</strong><span>{{label(run.status)}}</span></header>
       <p>Target: {{run.plannedDate|date:'medium'}} · {{run.message??'Waiting'}}</p>
       @if(run.project?.workflows?.[0];as workflow){<p>Production: {{label(workflow.status)}} · {{label(workflow.currentStage)}} {{workflow.message??''}}</p>}
-      @if(run.project;as project){<a routerLink="/video-projects" [queryParams]="{projectId:project.id}">Open project</a>
-        @if(project.publication;as publication){<a routerLink="/publishing" [queryParams]="{projectId:project.id}">Publishing: {{label(publication.status)}}</a>}}
+      @if(run.project;as project){<a [routerLink]="['/channels',context.selectedChannelId(),'video-projects']" [queryParams]="{projectId:project.id}">Open project</a>
+        @if(project.publication;as publication){<a [routerLink]="['/channels',context.selectedChannelId(),'publishing']" [queryParams]="{projectId:project.id}">Publishing: {{label(publication.status)}}</a>}}
       @if(run.status==='FAILED'||stale(run)){<button [disabled]="busy()" (click)="retry(run)">Retry run</button>}
       </article>
     }@empty{<p>No automation runs yet.</p>}

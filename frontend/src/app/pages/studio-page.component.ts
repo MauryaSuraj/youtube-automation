@@ -9,7 +9,7 @@ interface Script {productionMode?:string;id:string;title:string;language:string;
 interface Project { id: string; title: string; scriptId: string | null }
 @Component({standalone:true,imports:[ReactiveFormsModule,RouterLink],template:`<div class="page"><header><p>AI SCRIPT STUDIO</p><h1>Script Studio</h1></header>
 @if(!context.selectedChannel()){<div class="notice">Select a channel first.</div>}@else{
-@if(project();as p){<p class="notice">Generating for video project: {{p.title}}. <a routerLink="/video-projects" [queryParams]="{projectId:p.id}">Return to project</a>@if(p.scriptId){<span> This project already has a script.</span>}</p>}
+@if(project();as p){<p class="notice">Generating for video project: {{p.title}}. <a [routerLink]="['/channels',context.selectedChannelId(),'video-projects']" [queryParams]="{projectId:p.id}">Return to project</a>@if(p.scriptId){<span> This project already has a script.</span>}</p>}
 @if(projectError()){<p role="alert">{{projectError()}}</p>}
 <form [formGroup]="form" (ngSubmit)="generate()"><input formControlName="topic" placeholder="Script topic"><textarea formControlName="instructions" placeholder="Creative direction"></textarea><select formControlName="model"><option value="">Configured default</option>@for(model of models();track model.name){<option [value]="model.name">{{model.name}}</option>}</select><button [disabled]="form.invalid||loading()||(projectId()&&(!project()||!!project()?.scriptId))">{{loading()?'Generating...':'Generate script'}}</button></form>
 @if(error()){<p role="alert">{{error()}}</p>}

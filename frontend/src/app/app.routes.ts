@@ -1,9 +1,9 @@
 import { Routes } from '@angular/router';
+import { channelWorkspaceGuard, legacyWorkspaceGuard } from './channel-workspace.guard';
 
-export const routes: Routes = [
+const workspace: Routes = [
   { path: '', pathMatch: 'full', redirectTo: 'dashboard' },
   { path: 'dashboard', loadComponent: () => import('./pages/dashboard-page.component').then(m => m.DashboardPageComponent) },
-  { path: 'channels', loadComponent: () => import('./pages/channels-page.component').then(m => m.ChannelsPageComponent) },
   { path: 'video-projects', loadComponent: () => import('./pages/video-projects-page.component').then(m => m.VideoProjectsPageComponent) },
   { path: 'episode', loadComponent: () => import('./pages/episode-page.component').then(m => m.EpisodePageComponent) },
   { path: 'research', loadComponent: () => import('./pages/research-page.component').then(m => m.ResearchPageComponent) },
@@ -16,8 +16,14 @@ export const routes: Routes = [
   { path: 'approvals', loadComponent: () => import('./pages/approvals-page.component').then(m => m.ApprovalsPageComponent) },
   { path: 'publishing', loadComponent: () => import('./pages/publishing-page.component').then(m => m.PublishingPageComponent) },
   { path: 'analytics', loadComponent: () => import('./pages/analytics-page.component').then(m => m.AnalyticsPageComponent) },
-  { path: 'providers', loadComponent: () => import('./pages/providers-page.component').then(m => m.ProvidersPageComponent) },
   { path: 'automation', loadComponent: () => import('./pages/automation-page.component').then(m => m.AutomationPageComponent) },
+];
+export const routes: Routes = [
+  { path: '', pathMatch: 'full', redirectTo: 'channels' },
+  { path: 'channels', pathMatch: 'full', loadComponent: () => import('./pages/channels-page.component').then(m => m.ChannelsPageComponent) },
+  { path: 'channels/:channelId', canActivate: [channelWorkspaceGuard], runGuardsAndResolvers: 'paramsChange', children: workspace },
+  { path: 'providers', loadComponent: () => import('./pages/providers-page.component').then(m => m.ProvidersPageComponent) },
+  ...workspace.filter(r => !!r.path).map(r => ({path:r.path!,canActivate:[legacyWorkspaceGuard],loadComponent:r.loadComponent})),
   { path: 'settings', redirectTo: 'automation', pathMatch: 'full' },
-  { path: '**', redirectTo: 'dashboard' },
+  { path: '**', redirectTo: 'channels' },
 ];

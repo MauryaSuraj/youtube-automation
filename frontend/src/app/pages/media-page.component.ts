@@ -23,7 +23,7 @@ interface Asset {
   status: 'PENDING' | 'PROCESSING' | 'READY' | 'FAILED' | 'CANCELLED' | 'ARCHIVED';
   relativePath: string | null;
   mimeType: string | null;
-  metadata: { quality?:{decision:string;issues:string[]};scriptVersion?: number; sceneRevision?: string; durationSeconds?: number; review?: { status?: string } } | null;
+  metadata: { selectedCharacterView?:string; quality?:{decision:string;issues:string[]};scriptVersion?: number; sceneRevision?: string; durationSeconds?: number; review?: { status?: string } } | null;
 }
 
 @Component({
@@ -33,7 +33,7 @@ interface Asset {
     <div class="page">
       <header><p>CHANNEL MEDIA</p><h1>Media Library</h1><button type="button" (click)="load()">Refresh media</button></header>
       @if (project(); as selected) {
-        <p>Project: <a routerLink="/video-projects" [queryParams]="{ projectId: selected.id }">{{ selected.title }}</a></p>
+        <p>Project: <a [routerLink]="['/channels',context.selectedChannelId(),'video-projects']" [queryParams]="{ projectId: selected.id }">{{ selected.title }}</a></p>
         @if (!selected.scriptId) { <p>This project has no script or media yet.</p> }
       }
       @if (error()) { <p role="alert">{{ error() }}</p> }
@@ -46,7 +46,7 @@ interface Asset {
             <p>Choose an original or authorized H.264 MP4 or WebM (max 50 MB, 60 seconds). WebM is converted to MP4. Each clip must be at least as long as its shot. Visual-only stories export silently; cinematic episode clips use the approved narration track.</p>
             @if (project()?.script?.status !== 'APPROVED') {
               <p>Approve the storyboard before importing media.</p>
-              <a routerLink="/approvals" [queryParams]="{projectId: project()?.id}">Review storyboard</a>
+              <a [routerLink]="['/channels',context.selectedChannelId(),'approvals']" [queryParams]="{projectId: project()?.id}">Review storyboard</a>
             } @else {
               @for (scene of videoShots(); track scene.id) {
                 <article>
@@ -112,6 +112,7 @@ interface Asset {
                     <button type="button" (click)="downloadAsset(asset)">Download</button>
                   }
                 </div>
+                @if(asset.metadata?.selectedCharacterView;as view){<p><strong>Character reference:</strong> {{view.replaceAll('-',' ')}}</p>}
                 @if(asset.metadata?.quality;as quality){<p><strong>Quality review: {{quality.decision.replaceAll('_',' ')}}</strong></p>@for(issue of quality.issues;track $index){<small>{{issue}}</small>}}
                 @if (asset.relativePath) {
                   <code>{{ asset.relativePath }}</code>

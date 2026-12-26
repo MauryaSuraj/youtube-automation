@@ -52,7 +52,7 @@ export function characterPrompt(_name:string,p:CharacterProfile,view:CharacterVi
   const face=rear?[]:[p.face,p.skinTone,p.eyes,p.eyebrows,p.facialHair,p.identifyingFeatures];
   const wardrobe=body?[p.upperClothing,p.lowerClothing,p.footwear,p.accessories]:[p.upperClothing,p.accessories];
   // Framing and posture go first; never let a portrait or face-description override a rear view.
-  const parts=[descriptor.prompt, 'single original fictional character, one person', p.age,p.gender,p.region,
+  const parts=[descriptor.prompt, 'single original fictional character, one person', 'exact same wardrobe and accessories throughout this character sheet; no substitute garments', p.age,p.gender,p.region,
     ...(body?[p.height,p.build,...wardrobe]:[]),p.hair,...face,...(!body?wardrobe:[]),
     ...(body?[p.hands]:[]),p.visualStyle,
     // A specific view takes precedence over generic neutral/standing/face direction.
@@ -64,19 +64,22 @@ export function characterNegativePrompt(view:CharacterView){
   return CHARACTER_VIEWS.find(v=>v.key===view)!.negative+', two people, duplicate face, collage, distorted face, malformed hands, extra limbs, watermark, text, cropped head, low detail';
 }
 type SheetAsset={id:string;kind:string;relativePath:string;mimeType:string;metadata:unknown};
-export function assetMeta(asset:Pick<SheetAsset,'metadata'>):{sha256?:string;review?:string;sourceReferenceId?:string;sourceViewIds?:string[]}{
+export function assetMeta(asset:Pick<SheetAsset,'metadata'>):{sha256?:string;review?:string;sourceReferenceId?:string;sourceWardrobeId?:string;sourceViewIds?:string[]}{
   return asset.metadata&&typeof asset.metadata==='object'&&!Array.isArray(asset.metadata)?asset.metadata as ReturnType<typeof assetMeta>:{};
 }
 export function approvedView(assets:SheetAsset[],kind:string){
   return assets.find(a=>a.kind===kind&&assetMeta(a).review==='APPROVED');
 }
-export function requireApprovedViews(assets:SheetAsset[]){
+export function requireApprovedViews(assets:SheetAsset[],strictWardrobe=true){
   const master=approvedView(assets,'reference');
   if(!master)throw new BadRequestException('Approve the identity portrait first');
+  const wardrobe=approvedView(assets,'front');
+  if(strictWardrobe&&!wardrobe)throw new BadRequestException('Approve the full-body wardrobe reference first');
   const views=CHARACTER_VIEWS.map(v=>{
     const asset=approvedView(assets,v.key);
     if(!asset||!assetMeta(asset).sha256)throw new BadRequestException('Review and approve '+v.label);
     if(v.key!=='reference'&&assetMeta(asset).sourceReferenceId!==master.id)throw new ConflictException('Reference changed; regenerate '+v.label);
+    if(strictWardrobe&&!["reference","front"].includes(v.key)&&assetMeta(asset).sourceWardrobeId!==wardrobe?.id)throw new ConflictException("Wardrobe reference changed; regenerate "+v.label);
     return asset;
   });
   return views;
@@ -88,10 +91,10 @@ export async function verifyAsset(root:string,asset:SheetAsset):Promise<string>{
   if(sha!==assetMeta(asset).sha256)throw new ConflictException('Character image is missing or changed: '+asset.kind);
   return filename;
 }
-export async function requireCompleteSheet(root:string,profile:unknown,assets:SheetAsset[]){
+export async function requireCompleteSheet(root:string,profile:unknown,assets:SheetAsset[],strictWardrobe=true){
   const missing=missingCharacterFields(parseCharacterProfile(profile));
   if(missing.length)throw new BadRequestException('Complete character profile: '+missing.join(', '));
-  const views=requireApprovedViews(assets);
+  const views=requireApprovedViews(assets,strictWardrobe);
   const sheet=assets.find(a=>a.kind==='sheet');
   if(!sheet||JSON.stringify(assetMeta(sheet).sourceViewIds)!==JSON.stringify(views.map(a=>a.id)))throw new BadRequestException('Compile the complete character sheet from the approved views first');
   await Promise.all([...views,sheet].map(a=>verifyAsset(root,a)));

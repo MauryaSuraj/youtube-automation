@@ -155,7 +155,7 @@ export class EpisodeService {
     }else{
       if(!scene)throw new BadRequestException('Select a scene to storyboard');
       schema=ShotGroupSchema;
-      instruction='Break the selected scene into cinematic shots. IDs must be unique across episode (SC001-SH01 etc). Total duration exactly matches plot scene. Set narration to an empty string; the application will distribute the approved spoken text across shots without rewriting it. Use only the screenplay IDs. Use still-motion by default; LTX shots <=5 seconds only when no complex body/hand action is required. Frame each shot with one visible character or no character: use shot/reverse-shot instead of group shots. Group shots require imported images in production. English visual and motion prompts. Use an optional effect from the provided sound effect enum for timed audio; none means a suggestion only. Never output filenames.';
+      instruction='Break the selected scene into cinematic shots. IDs must be unique across episode (SC001-SH01 etc). Total duration exactly matches plot scene. Set narration to an empty string; the application will distribute the approved spoken text across shots without rewriting it. Use only the screenplay IDs. Use still-motion by default; LTX shots <=5 seconds only when no complex body/hand action is required. Frame each shot with one visible character or no character: use shot/reverse-shot instead of group shots. Group shots require imported images in production. Choose characterView from auto, reference, front, three-quarter, profile, back, fear, anger, pose based on visible angle or expression. Use auto for no character or if uncertain. English visual and motion prompts. Use an optional effect from the provided sound effect enum for timed audio; none means a suggestion only. Never output filenames.';
       context={brief,scene,screenplay:content.screenplay?.find(s=>s.sceneId===scene.id),characters:content.characters,environments:content.environments};
     }
     let result:unknown,lastError='';
@@ -307,7 +307,7 @@ export class EpisodeService {
         if(linked?.libraryVersionId){
           const version=await tx.characterVersion.findFirst({where:{id:linked.libraryVersionId,approved:true,character:{ownerId,channelId,status:'ACTIVE'}},include:{assets:true}});
           if(!version||!linked.approved)throw new ConflictException('Linked character sheet is no longer approved: '+c.name);
-          const {master}=await requireCompleteSheet(storageRoot(),version.profile,version.assets);
+          const {master}=await requireCompleteSheet(storageRoot(),version.profile,version.assets,false);
           if(master.relativePath!==linked.path||assetMeta(master).sha256!==linked.sha256)throw new ConflictException('Linked character reference changed: '+c.name);
           mapping.set(c.id,{id:version.characterId,versionId:version.id});continue;
         }
@@ -336,7 +336,7 @@ export class EpisodeService {
           characterIds:s.characterIds.map(id=>mapping.get(id)!.id),backgroundDescription:env.description,
           visualDescription:prompt,cameraDirection:s.camera,animationDirection:s.motionPrompt,
           soundEffects:json(s.soundCues),subtitleText:s.narration,imagePrompt:prompt,continuityNotes:s.continuity,
-          episodeShot:{id:s.id,plotSceneId:g.sceneId,engine:s.engine,environmentId:s.environmentId,reference:refs['environment:'+s.environmentId],characterVersionIds:s.characterIds.map(id=>mapping.get(id)!.versionId),speech:speech[shotIndex]}};
+          episodeShot:{id:s.id,plotSceneId:g.sceneId,engine:s.engine,environmentId:s.environmentId,reference:refs['environment:'+s.environmentId],characterVersionIds:s.characterIds.map(id=>mapping.get(id)!.versionId),characterView:s.characterView??'auto',framing:s.framing,action:s.action,emotion:s.emotion,speech:speech[shotIndex]}};
       })}).map((r,index)=>({...r,sceneNumber:index+1}));
       const snapshot={title:content.story!.title,language:brief.language,summary:content.story!.logline,episode:{projectId,revision:plan.revision,brief,story:content.story,characters:content.characters,environments:content.environments,screenplay:content.screenplay,shots:content.shots},
         scenes:rows.map(({ownerId:_o,channelId:_c,scriptId:_s,...r})=>r),qualityWarnings:['Episode canon and shot plan approved by creator; media quality still requires review.']};

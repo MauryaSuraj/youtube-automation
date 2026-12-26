@@ -41,6 +41,7 @@ export const ScreenplaySchema = z.array(ScreenplaySceneSchema).max(30);
 export const ShotSchema = z.object({
   id, durationSeconds: z.number().int().min(1).max(30), environmentId: id, characterIds: z.array(id).max(20),
   action: text(), emotion: text(150), framing: z.enum(['wide','medium','close-up','detail','over-the-shoulder']),
+  characterView: z.enum(['auto','reference','front','three-quarter','profile','back','fear','anger','pose']).optional(),
   camera: z.enum(['static','slow-push','slow-pull','pan-left','pan-right']),
   imagePrompt: text(3000), motionPrompt: text(1500), narration: z.string().trim().max(3000),
   soundCues: z.array(z.object({ description:text(300), offsetSeconds:z.number().int().min(0), effect:z.enum(['phone-vibration','clock-tick','footstep','electrical-hum','wind','none']).optional() })).max(12),

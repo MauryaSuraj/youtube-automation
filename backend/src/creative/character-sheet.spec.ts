@@ -13,7 +13,7 @@ const profile=parseCharacterProfile({
   role:'Protagonist',age:'32',gender:'Male',region:'North Indian',height:'174 cm',build:'Slightly lean',face:'Oval',skinTone:'Medium warm-brown',eyes:'Dark brown',hair:'Black, left part',
   identifyingFeatures:'Small mole below right cheekbone',upperClothing:'Charcoal winter jacket',lowerClothing:'Dark navy jeans',footwear:'Brown lace-up shoes',personality:'Restrained',voiceDirection:'Natural Hindi',visualStyle:'Cinematic realism',
 });
-const assets=CHARACTER_VIEWS.map((v,i)=>({id:'id'+i,kind:v.key,relativePath:v.key+'.png',mimeType:'image/png',metadata:{review:'APPROVED',sha256:'abc',sourceReferenceId:i?'id0':undefined}}));
+const assets=CHARACTER_VIEWS.map((v,i)=>({id:'id'+i,kind:v.key,relativePath:v.key+'.png',mimeType:'image/png',metadata:{review:'APPROVED',sha256:'abc',sourceReferenceId:i?'id0':undefined,sourceWardrobeId:i>1?'id1':undefined}}));
 describe('character sheet',()=>{
   it('maps structured fields independently and preserves visual identity in prompts',()=>{
     expect(missingCharacterFields(profile)).toEqual([]);
@@ -41,6 +41,9 @@ describe('character sheet',()=>{
     expect(()=>requireApprovedViews(assets.slice(0,7))).toThrow('Seated pose');
     expect(()=>requireApprovedViews(assets.map(a=>a.kind==='back'?{...a,metadata:{...a.metadata,sourceReferenceId:'old'}}:a))).toThrow('Reference changed');
     expect(requireApprovedViews(assets)).toHaveLength(8);
+    const stale=assets.map(a=>a.kind==='back'?{...a,metadata:{...a.metadata,sourceWardrobeId:'old'}}:a);
+    expect(()=>requireApprovedViews(stale)).toThrow('Wardrobe reference changed');
+    expect(requireApprovedViews(stale,false)).toHaveLength(8); // historical immutable versions only
   });
   it('refuses final approval before visuals are produced',async()=>{
     const tx={character:{findFirst:jest.fn().mockResolvedValue({versions:[{version:1,approved:false,profile,assets:[]}]})},approval:{updateMany:jest.fn()}};

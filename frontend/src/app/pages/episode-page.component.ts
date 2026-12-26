@@ -21,17 +21,17 @@ interface Plan {projectId:string; revision:number;brief:{premise:string;genre:st
 interface Project {projectId:string;title:string;language:string;aspectRatio:string;targetDuration:number;scriptId:string|null;productionMode:string;plan:Plan|null}
 @Component({standalone:true,imports:[FormsModule,RouterLink,EpisodeFieldEditorComponent],template:`
 <div class="episode">
-  <a class="back" routerLink="/video-projects" [queryParams]="{projectId:projectId()}">← Back to video project</a>
+  <a class="back" [routerLink]="['/channels',context.selectedChannelId(),'video-projects']" [queryParams]="{projectId:projectId()}">← Back to video project</a>
   <header><div><h1>Guided episode studio</h1><p>Develop an original story, approve its creative assets, then send the shots to production.</p></div><button class="secondary" (click)="reload()" [disabled]="busy()">Refresh</button></header>
   @if(error()){<div class="error" role="alert">{{error()}}</div>}
   @if(message()){<div class="notice" role="status" aria-live="polite">{{message()}}</div>}
   @if(!context.selectedChannelId()){<div class="panel">Select a channel to begin. <a routerLink="/channels">Choose channel</a></div>}
-  @else if(!projectId()){<div class="panel">Open a video project first. <a routerLink="/video-projects">View projects</a></div>}
+  @else if(!projectId()){<div class="panel">Open a video project first. <a [routerLink]="['/channels',context.selectedChannelId(),'video-projects']">View projects</a></div>}
   @else if(project();as p){
     <h2 class="project-title">{{p.title}}</h2>
     @if(!plan()){
       @if(p.scriptId||p.productionMode!=='NARRATED_STORY'){
-        <div class="panel"><h2>Start with a new narrated project</h2><p>This project has a script or uses silent animation. Existing projects are preserved. Create a narrated video project without a script to use the guided studio.</p><a routerLink="/video-projects">Return to projects</a></div>
+        <div class="panel"><h2>Start with a new narrated project</h2><p>This project has a script or uses silent animation. Existing projects are preserved. Create a narrated video project without a script to use the guided studio.</p><a [routerLink]="['/channels',context.selectedChannelId(),'video-projects']">Return to projects</a></div>
       }@else{
         <section class="panel brief"><h2>Tell us about your episode</h2><p>You can begin with just an idea. No technical prompt or JSON is required.</p>
           <label>Story idea<textarea rows="5" [(ngModel)]="brief.premise" placeholder="A passenger waiting for the last train discovers a platform missing from the station map."></textarea></label>
@@ -45,8 +45,8 @@ interface Project {projectId:string;title:string;language:string;aspectRatio:str
     }@else if(plan();as ep){
       @if(ep.handoffScriptId){
         <section class="panel success"><h2>Episode sent to production</h2><p>The approved story and its shots are now linked to the existing video project. Start the hybrid workflow there to generate, review and render media.</p>
-          <a class="primary link" routerLink="/video-projects" [queryParams]="{projectId:p.projectId}">Continue to production</a>
-          <a class="secondary link" routerLink="/media" [queryParams]="{projectId:p.projectId}">Review or regenerate shot assets</a>
+          <a class="primary link" [routerLink]="['/channels',context.selectedChannelId(),'video-projects']" [queryParams]="{projectId:p.projectId}">Continue to production</a>
+          <a class="secondary link" [routerLink]="['/channels',context.selectedChannelId(),'media']" [queryParams]="{projectId:p.projectId}">Review or regenerate shot assets</a>
         </section>
       }
       <div class="progress"><strong>{{ep.approvedStages.length}} of 5 creative steps approved</strong><progress [value]="ep.approvedStages.length" max="5"></progress><small>Target {{ep.brief.durationSeconds}} seconds · revision {{ep.revision}}</small></div>
@@ -90,7 +90,7 @@ interface Project {projectId:string;title:string;language:string;aspectRatio:str
         <details class="advanced"><summary>Import structured story or stage data (advanced)</summary><p>Paste a JSON stage from a previous project or another writing tool. Review before approving.</p><textarea rows="5" [(ngModel)]="importText" placeholder="Paste valid JSON"></textarea><button class="secondary" (click)="importDraft()" [disabled]="busy()||!importText.trim()||ep.approvedStages.includes(stage())&&!editingApproved()">Load into editor</button></details>
         }
         @if((stage()==='characters'||stage()==='environments')&&ep.content[stage()]){
-          <h3>Visual reference images</h3><p>For recurring characters, create and approve a complete sheet in <a routerLink="/characters">Character Studio</a>, then link it below. Alternatively, generate or upload one reference for each character or location and approve it. The reference is used directly for single-character or empty-location shots. For group shots, import an approved picture in Media. Choose a local Hindi voice for each character.</p>
+          <h3>Visual reference images</h3><p>For recurring characters, create and approve a dual-reference character sheet in <a [routerLink]="['/channels',context.selectedChannelId(),'characters']">Character Studio</a>, then link it below. Alternatively, generate or upload one reference for each character or location and approve it. The reference is used directly for single-character or empty-location shots. For group shots, import an approved picture in Media. Choose a local Hindi voice for each character.</p>
           @if(stage()==='characters'&&!ep.handoffScriptId){<div class="actions"><button class="secondary" [disabled]="busy()||dirty()" (click)="loadLibrary()">Refresh approved character sheets</button></div>}
           <div class="references">@for(item of ep.content[stage()];track item.id){
             <article><h4>{{item.name}} <small>{{item.id}}</small></h4>
@@ -156,7 +156,7 @@ export class EpisodePageComponent{
   approve(){const p=this.plan();if(!p)return;void this.action('Approving this step…',()=>this.post('/stages/'+this.stage()+'/approve',{revision:p.revision}),v=>{this.plan.set(v);this.select(stages.find(s=>!v.approvedStages.includes(s.id))?.id??this.stage(),true)})}
   generate(all:boolean){const p=this.plan();if(!p)return;const stage=this.stage(),token=this.generation;const sceneIds=(stage==='screenplay'||stage==='shots')?(all?(p.content['story']?.scenes||[]).filter((s:any)=>!(p.content[stage]||[]).some((v:any)=>v.sceneId===s.id)).map((s:any)=>s.id):[this.sceneId]):[undefined];
     void this.action('Generating a draft with the configured local AI model…',async()=>{let current=p;for(const id of sceneIds){if(token!==this.generation)return current;this.message.set(id?'Generating '+id+'… Completed work is saved.':'Generating draft…');current=await this.post('/stages/'+stage+'/generate',{revision:current.revision,sceneId:id,instructions:this.direction});if(token===this.generation)this.apply(current)}return current},v=>this.apply(v))}
-  async loadLibrary(){const token=this.generation,ch=this.context.selectedChannelId();if(!ch)return;try{const data=await firstValueFrom(this.http.get<any[]>('http://localhost:3000/api/v1/channels/'+ch+'/characters',{withCredentials:true}));if(token!==this.generation)return;this.library.set(data.flatMap(c=>c.versions.filter((v:any)=>v.approved&&v.assets.some((a:any)=>a.kind==='sheet')).map((v:any)=>({id:v.id,label:c.name+' · v'+v.version}))));}catch(e){if(token===this.generation)this.error.set(this.err(e))}}
+  async loadLibrary(){const token=this.generation,ch=this.context.selectedChannelId();if(!ch)return;try{const data=await firstValueFrom(this.http.get<any[]>('http://localhost:3000/api/v1/channels/'+ch+'/characters',{withCredentials:true}));if(token!==this.generation)return;this.library.set(data.flatMap(c=>c.versions.filter((v:any)=>v.approved&&v.assets.some((a:any)=>a.kind==='sheet')&&v.assets.filter((a:any)=>['three-quarter','profile','back','fear','anger','pose'].includes(a.kind)&&a.metadata?.review==='APPROVED'&&a.metadata?.sourceWardrobeId===v.assets.find((r:any)=>r.kind==='front')?.id&&!!a.metadata?.sourceWardrobeId).length===6).map((v:any)=>({id:v.id,label:c.name+' · v'+v.version}))));}catch(e){if(token===this.generation)this.error.set(this.err(e))}}
   useLibrary(id:string){const p=this.plan(),versionId=this.libraryChoice[id];if(!p||!versionId||this.dirty())return;const resetLater=p.approvedStages.includes('characters');if(resetLater&&!window.confirm('Linking a character changes the cast and removes later drafts and approvals. Continue?'))return;void this.action('Linking the approved sheet…',()=>this.post('/characters/use-library',{revision:p.revision,characterId:id,versionId,resetLater}),v=>this.apply(v))}
   refKey(id:string){return (this.stage()==='characters'?'character:':'environment:')+id}
   fileUrl(key:string,revision:number){return this.url()+'/references/'+encodeURIComponent(key)+'/file?v='+revision}

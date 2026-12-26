@@ -23,14 +23,18 @@ $models = @(
         Path = "$root/ipadapter/ip-adapter-plus-face_sd15.safetensors"
         Url = 'https://huggingface.co/h94/IP-Adapter/resolve/main/models/ip-adapter-plus-face_sd15.safetensors'
         Sha = '1c9edc21af6f737dc1d6e0e734190e976cfacf802d6b024b77aa3be922f7569b'
+    },
+    @{
+        Path = "$root/ipadapter/ip-adapter-plus_sd15.safetensors"
+        Url = 'https://huggingface.co/h94/IP-Adapter/resolve/main/models/ip-adapter-plus_sd15.safetensors'
+        Sha = 'a1c250be40455cc61a43da1201ec3f1edaea71214865fb47f57927e06cbe4996'
     }
 )
-if (-not $AnglesOnly) {
-    $models += @{
+if ($AnglesOnly) { Write-Warning 'Angles now also use OpenPose; downloading the pose model if needed.' }
+$models += @{
         Path = "$root/controlnet/control_v11p_sd15_openpose_fp16.safetensors"
         Url = 'https://huggingface.co/comfyanonymous/ControlNet-v1-1_fp16_safetensors/resolve/main/control_v11p_sd15_openpose_fp16.safetensors'
         Sha = '4003c1da17b0e4ba444e02140e1c0d83bb24b79e4dcfd613c3a554d38f0f89c7'
-    }
 }
 foreach ($model in $models) {
     $target = $model.Path
@@ -63,4 +67,4 @@ mv '$partial' '$target'
     }
 }
 Write-Host 'Models verified. Restart ComfyUI only after confirming no inference is active.'
-Write-Host 'Then refresh AI Models > Character angles & expressions / Character full-body & seated views.'
+Write-Host 'Then refresh Models & Providers > Character angles & expressions / Character full-body & seated views.'

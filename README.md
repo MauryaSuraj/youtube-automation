@@ -416,3 +416,10 @@ docker compose down -v              # DELETES database, Redis, model and ComfyUI
 - Ollama base URL: `http://ollama:11434`
 
 Do not use `localhost` as the hostname from another container; use the Compose service name.
+
+### Channel workspace and dual-reference cinematic character testing
+
+Open **My Channels**, choose a workspace, then use the channel-specific tools.
+See [Channel workspace acceptance](docs/ChannelWorkspaceAcceptance.md) and
+[Character Studio](docs/CharacterStudio.md) for the safe Docker update, model
+setup, automated checks and the first 30-second pilot.

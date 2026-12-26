@@ -1,8 +1,8 @@
 import { Component, EventEmitter, Input, Output } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 
-const labels:Record<string,string>={id:'Reference ID',sceneId:'Plot scene ID',title:'Title',logline:'One-line premise',treatment:'Full story',ending:'Ending and resolution',rules:'Story rules',clues:'Clues and payoffs',setup:'Clue / setup',payoff:'Payoff',scenes:'Plot scenes',durationSeconds:'Duration (seconds)',event:'What happens',purpose:'Why this scene matters',emotion:'Emotional tone',name:'Name',role:'Role in the story',age:'Age',appearance:'Appearance',clothing:'Clothing',hairstyle:'Hair',skinTone:'Skin tone',voice:'Voice direction',voiceModel:'Local Hindi voice',expressions:'Expressions',poses:'Poses',description:'Description',lighting:'Lighting',palette:'Color palette',timeOfDay:'Time of day',props:'Props',continuity:'Continuity notes',environmentIds:'Location IDs',characterIds:'Character IDs',environmentId:'Location ID',dialogues:'Dialogues (spoken after narration)',characterId:'Speaker ID',text:'Dialogue',action:'Action',narration:'Spoken narration',shots:'Camera shots',framing:'Framing',camera:'Camera movement',imagePrompt:'Image description (English)',motionPrompt:'Motion direction (English)',soundCues:'Sound cues',offsetSeconds:'Start time in shot (seconds)',engine:'Preferred visual treatment',effect:'Sound effect (none = idea only)'};
-const choices:Record<string,string[]>={voiceModel:['default','hi_IN-rohan-medium','hi_IN-pratham-medium','hi_IN-priyamvada-medium'],framing:['wide','medium','close-up','detail','over-the-shoulder'],camera:['static','slow-push','slow-pull','pan-left','pan-right'],engine:['still-motion','ltx'],effect:['none','phone-vibration','clock-tick','footstep','electrical-hum','wind']};
+const labels:Record<string,string>={id:'Reference ID',sceneId:'Plot scene ID',title:'Title',logline:'One-line premise',treatment:'Full story',ending:'Ending and resolution',rules:'Story rules',clues:'Clues and payoffs',setup:'Clue / setup',payoff:'Payoff',scenes:'Plot scenes',durationSeconds:'Duration (seconds)',event:'What happens',purpose:'Why this scene matters',emotion:'Emotional tone',name:'Name',role:'Role in the story',age:'Age',appearance:'Appearance',clothing:'Clothing',hairstyle:'Hair',skinTone:'Skin tone',voice:'Voice direction',voiceModel:'Local Hindi voice',expressions:'Expressions',poses:'Poses',description:'Description',lighting:'Lighting',palette:'Color palette',timeOfDay:'Time of day',props:'Props',continuity:'Continuity notes',environmentIds:'Location IDs',characterIds:'Character IDs',environmentId:'Location ID',dialogues:'Dialogues (spoken after narration)',characterId:'Speaker ID',text:'Dialogue',action:'Action',narration:'Spoken narration',shots:'Camera shots',framing:'Framing',characterView:'Character reference view (auto recommended)',camera:'Camera movement',imagePrompt:'Image description (English)',motionPrompt:'Motion direction (English)',soundCues:'Sound cues',offsetSeconds:'Start time in shot (seconds)',engine:'Preferred visual treatment',effect:'Sound effect (none = idea only)'};
+const choices:Record<string,string[]>={characterView:['auto','reference','front','three-quarter','profile','back','fear','anger','pose'],voiceModel:['default','hi_IN-rohan-medium','hi_IN-pratham-medium','hi_IN-priyamvada-medium'],framing:['wide','medium','close-up','detail','over-the-shoulder'],camera:['static','slow-push','slow-pull','pan-left','pan-right'],engine:['still-motion','ltx'],effect:['none','phone-vibration','clock-tick','footstep','electrical-hum','wind']};
 @Component({selector:'episode-editor',standalone:true,imports:[FormsModule],template:`
   @if(isArray(value)){
     <div class="items">@for(item of value; track $index;let i=$index){
@@ -23,7 +23,7 @@ const choices:Record<string,string[]>={voiceModel:['default','hi_IN-rohan-medium
       }@else{
         <label>{{label(key)}}
           @if(options(key);as opts){
-            <select [(ngModel)]="value[key]" [disabled]="readonly" (ngModelChange)="changed.emit()">@for(opt of opts;track opt){<option [value]="opt">{{opt}}</option>}</select>
+            <select [ngModel]="value[key] ?? (key==='characterView'?'auto':'')" [disabled]="readonly" (ngModelChange)="value[key]=$event; changed.emit()">@for(opt of opts;track opt){<option [value]="opt">{{opt}}</option>}</select>
           }@else if(typeofValue(value[key])==='number'){
             <input type="number" [(ngModel)]="value[key]" [disabled]="readonly" (ngModelChange)="changed.emit()">
           }@else{
@@ -41,7 +41,7 @@ export class EpisodeFieldEditorComponent{
   @Input() field='';@Input() readonly=false;
   @Output() changed=new EventEmitter<void>();
   isArray=Array.isArray;isObject=(x:unknown)=>x!==null&&typeof x==='object'&&!Array.isArray(x);
-  keys=(x:object)=>Object.keys(x);typeofValue=(x:unknown)=>typeof x;
+  keys=(x:object)=>'framing' in x&&'imagePrompt' in x&&!('characterView' in x)?[...Object.keys(x),'characterView']:Object.keys(x);typeofValue=(x:unknown)=>typeof x;
   label=(key:string)=>labels[key]??key; options=(key:string)=>choices[key];
   long=(key:string)=>!['id','sceneId','title','name','age','skinTone','hairstyle','timeOfDay','emotion','characterId','environmentId'].includes(key);
   itemLabel(key:string){return ({characters:'character',environments:'location',screenplay:'screenplay scene',shots:'shot',shotGroups:'shot group',scenes:'plot scene',clues:'clue',dialogues:'dialogue',soundCues:'sound cue'} as Record<string,string>)[key]??'entry'}
@@ -54,7 +54,7 @@ export class EpisodeFieldEditorComponent{
       clues:{setup:'',payoff:''},dialogues:{characterId:'CHAR001',text:''},soundCues:{description:'',offsetSeconds:0,effect:'none'},
       screenplay:{sceneId:'SC'+String(this.value.length+1).padStart(3,'0'),environmentIds:[],characterIds:[],narration:'',dialogues:[],action:'',continuity:''},
       shotGroups:{sceneId:'SC'+String(this.value.length+1).padStart(3,'0'),shots:[]},
-      shots:{id:'SC001-SH'+String(this.value.length+1).padStart(2,'0'),durationSeconds:5,environmentId:'ENV001',characterIds:[],action:'',emotion:'',framing:'medium',camera:'static',imagePrompt:'',motionPrompt:'',narration:'',soundCues:[],continuity:'',engine:'still-motion'},
+      shots:{id:'SC001-SH'+String(this.value.length+1).padStart(2,'0'),durationSeconds:5,environmentId:'ENV001',characterIds:[],action:'',emotion:'',framing:'medium',characterView:'auto',camera:'static',imagePrompt:'',motionPrompt:'',narration:'',soundCues:[],continuity:'',engine:'still-motion'},
     };
     this.value.push(templates[this.field]??'');this.changed.emit();
   }

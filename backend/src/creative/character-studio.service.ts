@@ -1,4 +1,4 @@
-import { CHARACTER_VIEW_SETTINGS, CharacterDerivedView } from '../media/character-view';
+import { CharacterDerivedView } from '../media/character-view';
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { createHash, randomUUID } from 'node:crypto';
@@ -41,7 +41,7 @@ export class CharacterStudioService {
     if(current.sheetRevision!==expected)throw new ConflictException('Character sheet changed. Refresh before editing.');
   }
   private async archive(tx:Prisma.TransactionClient,versionId:string,kind:string){
-    const kinds=kind==='reference'?[...liveKinds,'sheet']:[kind,'sheet'];
+    const kinds=kind==='reference'?[...liveKinds,'sheet']:kind==='front'?[...liveKinds.filter(k=>k!=='reference'),'sheet']:[kind,'sheet'];
     // Retain old image data for traceability but never expose archived assets as active references.
     for(const k of [...new Set(kinds)])await tx.characterAsset.updateMany({where:{characterVersionId:versionId,kind:k},data:{kind:'archived:'+k}});
   }
@@ -83,7 +83,10 @@ export class CharacterStudioService {
     const master=view==='reference'?undefined:approvedView(current.assets,'reference');
     if(view!=='reference'&&!master)throw new BadRequestException('Generate and approve the identity portrait before other views');
     if(master)await verifyAsset(root(),master);
-    return {character,current,profile,master};
+    const wardrobe= !['reference','front'].includes(view)?approvedView(current.assets,'front'):undefined;
+    if(!['reference','front'].includes(view)&&(!wardrobe||assetMeta(wardrobe).sourceReferenceId!==master?.id))throw new BadRequestException('Approve the full-body front wardrobe reference before generating other views');
+    if(wardrobe)await verifyAsset(root(),wardrobe);
+    return {character,current,profile,master,wardrobe};
   }
   private async attach(current:{id:string;sheetRevision:number},revision:number,view:CharacterView,buffer:Buffer,masterId:string|undefined,provider:string,extra:Record<string,unknown>={}){
     const relativePath='character-sheets/'+current.id+'/'+randomUUID()+'.png';
@@ -99,26 +102,25 @@ export class CharacterStudioService {
   }
   async generate(ownerId:string,channelId:string,id:string,version:number,rawView:string,body:unknown){
     const view=parse(CharacterViewSchema,rawView),{revision}=parse(z.object({revision:rev}).strict(),body);
-    const {character,current,profile,master}=await this.prepare(ownerId,channelId,id,version,view,revision);
+    const {character,current,profile,master,wardrobe}=await this.prepare(ownerId,channelId,id,version,view,revision);
     const derived=view==='reference'?undefined:view as CharacterDerivedView;
-    const pose=derived?CHARACTER_VIEW_SETTINGS[derived].pose:undefined;
     const check=await this.images.configurationCheck(await this.images.healthCheck(),!!master,derived);
-    if(check.state!=='checks_passed')throw new BadRequestException('ComfyUI '+(derived?'character view':'portrait')+' setup: '+check.detail+(derived?'. Open AI Models for character-view setup, or upload a correct image.':''));
+    if(check.state!=='checks_passed')throw new BadRequestException('ComfyUI '+(derived?'character view':'portrait')+' setup: '+check.detail+(derived?'. Open Models & Providers for character-view setup, or upload a correct image.':''));
     const old=current.assets.find(a=>a.kind===view);
     const oldMeta=old?.metadata as {review?:string;comments?:string}|undefined;
     const correction=oldMeta?.review==='CHANGES_REQUESTED'&&typeof oldMeta.comments==='string'?oldMeta.comments:'';
     const prompt=characterPrompt(character.name,profile,view,correction);
-    const result=await this.images.generate({prompt,negativePrompt:characterNegativePrompt(view),width:pose?448:512,height:pose?672:768,
-      ...(master?{requireReference:true,characterReferencePaths:[master.relativePath],characterView:derived}:{})});
+    const result=await this.images.generate({prompt,negativePrompt:characterNegativePrompt(view),width:derived&&['front','back','pose'].includes(derived)?448:512,height:derived&&['front','back','pose'].includes(derived)?672:768,
+      ...(master?{requireReference:true,characterReferencePaths:[master.relativePath],characterView:derived,...(wardrobe?{wardrobeReferencePath:wardrobe.relativePath}:{})}:{})});
     const filename=await resolveStorageFile(root(),result.relativePath);
-    try{return await this.attach(current,revision,view,await fs.readFile(filename),master?.id,result.providerName,{prompt,...result.metadata})}
+    try{return await this.attach(current,revision,view,await fs.readFile(filename),master?.id,result.providerName,{prompt,...result.metadata,sourceWardrobeId:wardrobe?.id??null})}
     finally{await fs.rm(filename,{force:true})}
   }
   async upload(ownerId:string,channelId:string,id:string,version:number,rawView:string,rawRevision:unknown,buffer?:Buffer){
     const view=parse(CharacterViewSchema,rawView),revision=parse(rev,Number(rawRevision));
     if(!buffer)throw new BadRequestException('Choose an image to upload');
-    const {current,master}=await this.prepare(ownerId,channelId,id,version,view,revision);
-    return this.attach(current,revision,view,buffer,master?.id,'manual-import');
+    const {current,master,wardrobe}=await this.prepare(ownerId,channelId,id,version,view,revision);
+    return this.attach(current,revision,view,buffer,master?.id,'manual-import',{sourceWardrobeId:wardrobe?.id??null});
   }
   async review(ownerId:string,channelId:string,id:string,version:number,rawView:string,body:unknown){
     const view=parse(CharacterViewSchema,rawView),data=parse(z.object({revision:rev,assetId:z.string().uuid(),approved:z.boolean(),comments:z.string().max(1000).optional()}).strict(),body);
@@ -127,10 +129,16 @@ export class CharacterStudioService {
     const asset=current.assets.find(a=>a.id===data.assetId&&a.kind===view);
     if(!asset)throw new ConflictException('Image changed. Refresh before reviewing.');
     await verifyAsset(root(),asset);
+    if(data.approved&&current.assets.some(a=>a.id!==asset.id&&liveKinds.includes(a.kind)&&assetMeta(a).sha256===assetMeta(asset).sha256))throw new BadRequestException('This image is an exact duplicate of another view. Generate a distinct image.');
     return this.prisma.$transaction(async tx=>{
       await this.fence(tx,current,data.revision);
-      if(view==='reference'&&!data.approved){
-        for(const k of liveKinds.filter(k=>k!=='reference'))await tx.characterAsset.updateMany({where:{characterVersionId:current.id,kind:k},data:{kind:'archived:'+k}});
+      if(data.approved&&view!=='reference'){
+        const master=approvedView(current.assets,'reference'),wardrobe=approvedView(current.assets,'front');
+        if(!master||assetMeta(asset).sourceReferenceId!==master.id)throw new ConflictException('Identity reference changed; regenerate this view');
+        if(view!=='front'&&(!wardrobe||assetMeta(asset).sourceWardrobeId!==wardrobe.id))throw new ConflictException('Wardrobe reference changed; regenerate this view');
+      }
+      if((view==='reference'||view==='front')&&!data.approved){
+        for(const k of liveKinds.filter(k=>k!=='reference'&&k!==view))await tx.characterAsset.updateMany({where:{characterVersionId:current.id,kind:k},data:{kind:'archived:'+k}});
       }
       await tx.characterAsset.updateMany({where:{characterVersionId:current.id,kind:'sheet'},data:{kind:'archived:sheet'}});
       await tx.characterAsset.update({where:{id:asset.id},data:{metadata:json({...assetMeta(asset),...(asset.metadata as Record<string,unknown>),review:data.approved?'APPROVED':'CHANGES_REQUESTED',comments:data.comments??'',reviewedAt:new Date().toISOString()})}});

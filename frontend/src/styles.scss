@@ -1,1 +1,13 @@
 html, body { margin: 0; font-family: Inter, Arial, sans-serif; }
+
+/* Shared accessible visual tokens; feature-specific layouts stay intact. */
+:root{color-scheme:light;--brand:#087c7b;--surface:#fff;--canvas:#f0f4f7;--text:#182d3e;--muted:#64758b;--border:#e2e9f0}
+body{background:var(--canvas);color:var(--text);line-height:1.45}
+*,*::before,*::after{box-sizing:border-box}
+a,button,select,input,textarea{font-family:inherit}
+button:not(:disabled),select:not(:disabled){cursor:pointer}
+button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:2px solid #098c8b;outline-offset:3px}
+.page{min-width:0}.page table{max-width:100%}.page img,.page video{max-width:100%}
+.page .primary,.page .primary-button{background:var(--brand);border-color:var(--brand)}
+.page a:not([class]){color:#117c7b}
+@media(max-width:720px){.page{padding:16px!important}.page form{max-width:100%}.page table{display:block;overflow-x:auto}}

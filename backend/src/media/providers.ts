@@ -7,6 +7,9 @@ export interface ImageGenerationRequest {
   height?: number;
   characterReferencePaths?: string[];
   referenceFilename?:string;
+  wardrobeReferencePath?:string;
+  wardrobeFilename?:string;
+  freshReference?:boolean;
   characterView?: CharacterDerivedView;
   poseFilename?: string;
   requireReference?: boolean;

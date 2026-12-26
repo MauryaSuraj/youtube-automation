@@ -16,16 +16,16 @@ interface Item {
   imports: [RouterLink],
   template: `
     <div class="page">
-      <header><p>CHANNEL CALENDAR</p><h1>Content Calendar</h1><a routerLink="/automation">Manage automatic schedule</a></header>
+      <header><p>CHANNEL CALENDAR</p><h1>Content Calendar</h1><a [routerLink]="['/channels',context.selectedChannelId(),'automation']">Manage automatic schedule</a></header>
       @if (error()) { <p role="alert">{{ error() }}</p> }
       <div class="list">
         @for (item of items(); track item.id) {
           <article>
             <strong>{{ item.title }}</strong><small>{{ item.plannedDate }}</small><span>{{ statusLabel(item.status) }}</span>
             @if (item.videoProjectId) {
-              <a routerLink="/video-projects" [queryParams]="{ projectId: item.videoProjectId }">Open video project</a>
+              <a [routerLink]="['/channels',context.selectedChannelId(),'video-projects']" [queryParams]="{ projectId: item.videoProjectId }">Open video project</a>
             } @else {
-              <a routerLink="/video-projects" [queryParams]="{ calendarId: item.id }">Create video project</a>
+              <a [routerLink]="['/channels',context.selectedChannelId(),'video-projects']" [queryParams]="{ calendarId: item.id }">Create video project</a>
             }
           </article>
         } @empty { <div class="empty">No planned content for this channel.</div> }

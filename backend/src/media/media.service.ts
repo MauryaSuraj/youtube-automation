@@ -1,3 +1,4 @@
+import { selectShotReference } from '../episode/shot-reference';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { generateEpisodeVoice } from './episode-voice';
@@ -44,6 +45,8 @@ interface ImageJobPayload extends Prisma.InputJsonObject {
   characterReferencePaths: string[];
   requireReference?: boolean;
   referenceHashes?: Prisma.InputJsonObject;
+  freshReference?: boolean;
+  selectedCharacterView?: string;
   promptInstructions?: string;
   promptModel?: string;
   seed?: number;
@@ -285,7 +288,7 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     const cinematic=episodeShot(script.content,scene.id);
     if(scene.characterIds.length>1) throw new BadRequestException('For consistent faces, use separate one-character shots or import an approved group-shot image in Media.');
     if(cinematic||scene.characterIds.length){
-      const setup=await this.imageProvider.configurationCheck(await this.imageProvider.healthCheck(),true);
+      const setup=await this.imageProvider.configurationCheck(await this.imageProvider.healthCheck(),true,undefined,false,!!cinematic&&scene.characterIds.length>0);
       if(setup.state!=='checks_passed')throw new BadRequestException('Episode reference-image setup: '+setup.detail);
     }
     // The approved episode prompt already contains the exact character and environment bible.
@@ -311,10 +314,12 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
       .map((asset) => asset.relativePath);
 
     const referenceHashes:Record<string,string>={};
+    let selectedCharacterView:string|undefined;
     if(scene.characterIds.length) {
       const refs=characters.flatMap(c=>c.versions[0]?.assets??[]).filter(a=>a.kind==='reference');
       if(refs.length!==1)throw new ConflictException('Approved character reference is unavailable. Complete the character sheet in Character Studio or review the approved episode.');
-      const ref=refs[0],metadata=ref.metadata as {sha256?:string};
+      const ref=cinematic?selectShotReference(characters[0].versions[0].assets,cinematic):refs[0],metadata=ref.metadata as {sha256?:string};
+      selectedCharacterView=ref.kind;
       const filename=await resolveStorageFile(process.env.MEDIA_STORAGE_PATH??path.resolve(process.cwd(),'../storage'),ref.relativePath);
       const sha=createHash('sha256').update(await fs.readFile(filename)).digest('hex');
       if(!metadata?.sha256||metadata.sha256!==sha)throw new ConflictException('Approved character reference changed on disk');
@@ -329,6 +334,7 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     }
     const metadata = {
       characterReferencePaths,
+      ...(selectedCharacterView?{selectedCharacterView}:{}),
       generationPrompt: imagePrompt.prompt,
       promptInstructions: imagePrompt.instructions,
       promptModel: imagePrompt.model,
@@ -363,6 +369,7 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
         height: channel.preferredAspectRatio === '9:16' ? 768 : 432,
         characterReferencePaths,
         ...((cinematic||scene.characterIds.length)?{requireReference:true,referenceHashes}:{}),
+        ...(cinematic&&scene.characterIds.length?{freshReference:true,selectedCharacterView:selectedCharacterView??'reference'}:{}),
         seed,
         scriptVersion: script.version,
         sceneRevision: sceneRevision(scene),
@@ -713,6 +720,7 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
       height: payload.height,
       characterReferencePaths: payload.characterReferencePaths,
       requireReference: payload.requireReference,
+      freshReference:payload.freshReference,
       seed: payload.seed,
     }, () => this.cancellationRequested(jobId, attempt));
 
@@ -732,6 +740,7 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
           promptInstructions: payload.promptInstructions ?? null,
           promptModel: payload.promptModel ?? null,
           characterReferencePaths: payload.characterReferencePaths,
+          ...(payload.selectedCharacterView?{selectedCharacterView:payload.selectedCharacterView}:{}),
           scriptVersion: payload.scriptVersion ?? null,
           sceneRevision: payload.sceneRevision ?? null,
         } as never,

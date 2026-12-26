@@ -102,13 +102,15 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     }
   }
 
-  private imageWorkflowPath(episodeReference:boolean,view?:CharacterDerivedView):string|undefined{
+  private imageWorkflowPath(episodeReference:boolean,view?:CharacterDerivedView,dual=false,fresh=false):string|undefined{
     const base=process.env.COMFYUI_WORKFLOW_PATH;
     if(view){
       const pose=CHARACTER_VIEW_SETTINGS[view].pose;
+      if(dual)return base?path.join(path.dirname(base),'character-dual-pose.json'):undefined;
       const override=pose?process.env.COMFYUI_CHARACTER_POSE_WORKFLOW_PATH:process.env.COMFYUI_CHARACTER_VIEW_WORKFLOW_PATH;
       return override?.trim()||(base?path.join(path.dirname(base),pose?'character-view-pose.json':'character-view-ipadapter.json'):undefined);
     }
+    if(fresh&&base)return path.join(path.dirname(base),'episode-reference-ipadapter.json');
     return episodeReference&&base?(process.env.COMFYUI_EPISODE_REFERENCE_WORKFLOW_PATH?.trim()||path.join(path.dirname(base),'episode-reference-img2img.json')):base;
   }
 
@@ -116,17 +118,19 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     connectivity: { status: 'healthy' | 'unhealthy'; detail?: string },
     episodeReference=false,
     characterView?:CharacterDerivedView,
+    dual=!!characterView&&characterView!=='front',
+    fresh=false,
   ): Promise<ComfyUiConfigurationCheck> {
     if ((process.env.COMFYUI_ENABLED ?? 'false').toLowerCase() !== 'true') {
       return { state: 'blocked', detail: 'ComfyUI is disabled' };
     }
-    const workflowPath=this.imageWorkflowPath(episodeReference,characterView);
+    const workflowPath=this.imageWorkflowPath(episodeReference,characterView,dual,fresh);
     if (!workflowPath) return { state: 'blocked', detail: 'COMFYUI_WORKFLOW_PATH is not configured' };
 
     let prepared: ReturnType<ComfyUiImageProvider['prepareWorkflow']>;
     try {
       const raw = await fs.readFile(workflowPath, 'utf8');
-      prepared = this.prepareWorkflow(JSON.parse(raw), { prompt: 'Configuration check',referenceFilename:'reference.png',poseFilename:'pose.png',requireReference:episodeReference||!!characterView,characterView });
+      prepared = this.prepareWorkflow(JSON.parse(raw), { prompt: 'Configuration check',referenceFilename:'reference.png',poseFilename:'pose.png',wardrobeFilename:dual?'wardrobe.png':undefined,requireReference:episodeReference||!!characterView,characterView,freshReference:fresh });
       if(episodeReference&&!prepared.settings.referenceConditioning)throw new Error('Episode reference graph does not connect the image to the sampler');
     } catch (error) {
       return {
@@ -285,7 +289,7 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
       throw new ServiceUnavailableException(health.detail ?? 'ComfyUI unavailable');
     }
 
-    const workflowPath = this.imageWorkflowPath(!!request.requireReference, request.characterView);
+    const workflowPath = this.imageWorkflowPath(!!request.requireReference, request.characterView,!!request.wardrobeReferencePath,!!request.freshReference);
     if (!workflowPath) {
       throw new ServiceUnavailableException(
         'COMFYUI_WORKFLOW_PATH is required to submit a scene image workflow',
@@ -296,7 +300,7 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     let settings: Record<string, string | number | boolean>;
     try {
       const raw = await fs.readFile(workflowPath, 'utf8');
-      const preview=this.prepareWorkflow(JSON.parse(raw),{...request,referenceFilename:'reference.png',poseFilename:'pose.png'});
+      const preview=this.prepareWorkflow(JSON.parse(raw),{...request,referenceFilename:'reference.png',poseFilename:'pose.png',wardrobeFilename:request.wardrobeReferencePath?'wardrobe.png':undefined});
       let referenceFilename:string|undefined;
       if(request.requireReference&&!preview.settings.referenceConditioning)throw new Error('Episode image workflow must consume the approved reference image');
       if(preview.settings.referenceConditioning){
@@ -305,10 +309,15 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
         const reference=await resolveStorageFile(process.env.MEDIA_STORAGE_PATH??path.resolve(process.cwd(),'../storage'),referencePath);
         referenceFilename=await this.uploadImage(reference);
       }
+      let wardrobeFilename:string|undefined;
+      if(request.wardrobeReferencePath){
+        const wardrobe=await resolveStorageFile(process.env.MEDIA_STORAGE_PATH??path.resolve(process.cwd(),'../storage'),request.wardrobeReferencePath);
+        wardrobeFilename=await this.uploadImage(wardrobe);
+      }
       let poseFilename:string|undefined;
       const pose=request.characterView?CHARACTER_VIEW_SETTINGS[request.characterView].pose:undefined;
       if(pose)poseFilename=await this.uploadImageBytes(characterPosePng(pose,request.width??448,request.height??672),'.png');
-      ({ workflow, settings } = this.prepareWorkflow(JSON.parse(raw), {...request,referenceFilename,poseFilename}));
+      ({ workflow, settings } = this.prepareWorkflow(JSON.parse(raw), {...request,referenceFilename,poseFilename,wardrobeFilename}));
     } catch (error) {
       throw new ServiceUnavailableException(
         `Unable to load ComfyUI workflow: ${error instanceof Error ? error.message : 'Unknown error'}`,
@@ -551,21 +560,38 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     const latent = encoded ? scales[0].inputs : one('EmptyLatentImage');
     if(encoded && (typeof sampler.denoise!=='number' || sampler.denoise<=0 || sampler.denoise>.65))throw new Error('Reference img2img denoise must be >0 and <=0.65');
     let poseGuided=false;
+    let wardrobeConditioned=false;
+    if(request.freshReference){
+      const adapter=nodes.find(n=>n.type==='IPAdapterAdvanced');
+      if(!references.length||encoded||sampler.denoise!==1||!adapter||JSON.stringify(sampler.model)!==JSON.stringify([adapter.id,0])||JSON.stringify(adapter.inputs.image)!==JSON.stringify([references[0].id,0]))throw new Error('Cinematic shot requires a fresh reference adapter graph');
+      Object.assign(adapter.inputs,{weight:.55,end_at:.75});
+    }
     let characterReferenceWeight:number|undefined;
     if(request.characterView){
       const view=CHARACTER_VIEW_SETTINGS[request.characterView];
       const adapterNodes=nodes.filter(n=>n.type==='IPAdapterAdvanced');
-      const adapter=adapterNodes[0];
+      const adapter=adapterNodes.find(n=>JSON.stringify(n.inputs.image)===JSON.stringify([references[0]?.id,0]));
+      const wardrobes=nodes.filter(n=>n.type==='LoadImage'&&n.inputs.image==='{{wardrobe_image}}');
+      const dual=!!request.wardrobeFilename;
+      const wardrobeAdapter=adapterNodes.find(n=>n!==adapter);
       const link=(value:unknown,id:string,index=0)=>Array.isArray(value)&&value.length===2&&value[0]===id&&value[1]===index;
       if(encoded||sampler.denoise!==1||latentNodes.length!==1||!link(sampler.latent_image,latentNodes[0].id)||
-        references.length!==1||adapterNodes.length!==1||!adapter||
-        !link(sampler.model,adapter.id)||!link(adapter.inputs.image,references[0].id)){
+        references.length!==1||adapterNodes.length!==(dual?2:1)||!adapter||
+        !link(sampler.model,dual?wardrobeAdapter?.id??'':adapter.id)||!link(adapter.inputs.image,references[0].id)){
         throw new Error('Character views require a fresh EmptyLatentImage and a connected IPAdapterAdvanced identity reference; img2img cannot change framing reliably');
       }
       // The face-focused adapter avoids treating the entire portrait as the composition target.
-      const loader=nodes.find(n=>n.type==='IPAdapterModelLoader');
+      const loader=nodes.find(n=>n.type==='IPAdapterModelLoader'&&link(adapter.inputs.ipadapter,n.id));
       const vision=nodes.find(n=>n.type==='CLIPVisionLoader');
       if(!loader||!vision||!link(adapter.inputs.ipadapter,loader.id)||!link(adapter.inputs.clip_vision,vision.id))throw new Error('Character identity adapter model/vision encoder is disconnected');
+      if(!link(adapter.inputs.model,nodes.find(n=>n.type==='CheckpointLoaderSimple')?.id??''))throw new Error('Identity adapter checkpoint disconnected');
+      if(dual){
+        const wardrobeLoader=nodes.find(n=>n.type==='IPAdapterModelLoader'&&n.inputs.ipadapter_file==='ip-adapter-plus_sd15.safetensors');
+        if(wardrobes.length!==1||!wardrobeAdapter||!wardrobeLoader||!link(wardrobeAdapter.inputs.image,wardrobes[0].id)||!link(wardrobeAdapter.inputs.model,adapter.id)||!link(wardrobeAdapter.inputs.ipadapter,wardrobeLoader.id)||!link(wardrobeAdapter.inputs.clip_vision,vision.id))throw new Error('Wardrobe adapter disconnected from identity/sampler');
+        wardrobes[0].inputs.image=request.wardrobeFilename;
+        Object.assign(wardrobeAdapter.inputs,{weight:(request.characterView==='back'||request.characterView==='pose') ? .62 : .42,start_at:0,end_at:.72});
+        wardrobeConditioned=true;
+      }else if(wardrobes.length)throw new Error('Wardrobe reference filename required');
       Object.assign(adapter.inputs,{weight:view.weight,start_at:0,end_at:view.endAt});
       characterReferenceWeight=view.weight;
       const poses=nodes.filter(n=>n.type==='LoadImage'&&n.inputs.image==='{{pose_image}}');
@@ -604,7 +630,7 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     checkpoint.ckpt_name = checkpointName;
     return {
       workflow,
-      settings: { width, height, seed, steps, sampler: samplerName, checkpoint: checkpointName, referenceConditioning:references.length===1, referenceMethod:encoded?'img2img':references.length?'adapter':'none',...(request.characterView?{characterView:request.characterView,poseGuided,characterReferenceWeight:characterReferenceWeight!}: {}) },
+      settings: { width, height, seed, steps, sampler: samplerName, checkpoint: checkpointName, referenceConditioning:references.length===1, referenceMethod:encoded?'img2img':references.length?'adapter':'none',...(request.characterView?{characterView:request.characterView,poseGuided,wardrobeConditioned,characterReferenceWeight:characterReferenceWeight!}: {}) },
       nodeTypes: [...new Set(nodes.map((node) => node.type))],
     };
   }

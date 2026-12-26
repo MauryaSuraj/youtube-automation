@@ -10,7 +10,7 @@ interface Stats {projectId:string;projectTitle:string;youtubeVideoId:string|null
 <div class="summary"><div><strong>{{rows().length}}</strong><small>Tracked uploads</small></div><div><strong>{{total('viewCount')}}</strong><small>Reported views</small></div><div><strong>{{total('likeCount')}}</strong><small>Reported likes</small></div></div>
 @for(row of rows();track row.projectId){<article><h3>{{row.projectTitle}}</h3><p>{{row.status.replaceAll('_',' ')}} · Last successful sync: {{row.lastSyncedAt||'Not yet synchronized'}}</p><p>Views: {{row.statistics['viewCount']??'—'}} · Likes: {{row.statistics['likeCount']??'—'}} · Comments: {{row.statistics['commentCount']??'—'}}</p>
 @if(change(row);as c){<p>Observed view change: +{{c.views}} over {{c.hours}} hours</p>}@else{<p>Not enough comparable observations to calculate view change.</p>}
-<a routerLink="/publishing" [queryParams]="{projectId:row.projectId}">Publishing details</a>
+<a [routerLink]="['/channels',context.selectedChannelId(),'publishing']" [queryParams]="{projectId:row.projectId}">Publishing details</a>
 @if(row.youtubeVideoId){<button (click)="sync(row)">Sync from YouTube</button>}
 @if(row.errorMessage){<p>{{row.errorMessage}}</p>}</article>}@empty{<p>No uploaded videos to measure yet.</p>}
 </div>`,styles:[`.page{padding:28px 32px}.summary{display:flex;gap:12px;flex-wrap:wrap}.summary>div,article{background:white;border:1px solid #e7ebf2;padding:16px;border-radius:10px;margin:10px 0}.summary strong,.summary small{display:block}.summary strong{font-size:25px}button{padding:8px;margin-left:10px;border:0;border-radius:6px;color:white;background:#6558dc}`]})
