@@ -295,9 +295,13 @@ export class EpisodeService {
     if(project.channel.language!==brief.language||project.channel.preferredAspectRatio!==brief.aspectRatio)throw new ConflictException('Channel language or aspect ratio changed; use a new episode');
     const shotGroups=content.story!.scenes.map(scene=>content.shots!.find(g=>g.sceneId===scene.id)!);
     const required=new Set(shotGroups.flatMap(g=>g.shots.flatMap(s=>['environment:'+s.environmentId,...s.characterIds.map(c=>'character:'+c)])));
+    const missingReferences=[...required].filter(key=>!refs[key]?.approved);
+    if(missingReferences.length)throw new BadRequestException({
+      message:'Review and approve the storyboard reference images: '+missingReferences.join(', '),
+      error:'Bad Request',statusCode:400,missingReferences,
+    });
     for(const key of required){
       const ref=refs[key];
-      if(!ref?.approved)throw new BadRequestException('Review and approve a reference image for '+key);
       const file=await resolveStorageFile(storageRoot(),ref.path);
       if(createHash('sha256').update(await fs.readFile(file)).digest('hex')!==ref.sha256)throw new ConflictException('Reference changed on disk: '+key);
     }

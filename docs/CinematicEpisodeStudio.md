@@ -142,3 +142,11 @@ validation; other saved scenes and references remain intact. A model's
 `num_predict` is a per-request output cap, not a paid token balance. The local
 context window (`num_ctx`) limits available input/output memory; do not remove
 generation bounds to work around long JSON responses on a small GPU.
+
+Before handoff, the production-readiness panel lists the required visual
+references used by the storyboard (locations and visible characters), including
+each missing image and pending review. Use Add image or Review image to open the
+relevant reference card; approving an image is separate from approving the
+character/location text, and does not reset the screenplay or storyboard. The
+handoff button remains disabled until all required references and creative steps
+are approved. The backend independently checks approvals and file integrity.
