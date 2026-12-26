@@ -1,3 +1,4 @@
+import { generateStoryboard } from './storyboard-generator';
 import { generateEpisodeStory } from './story-generator';
 import { characterFields, parseCharacterProfile, requireCompleteSheet, assetMeta } from '../creative/character-sheet';
 import { assignSpeech, VoiceModel } from './speech';
@@ -14,7 +15,7 @@ import { ModelRegistryService } from '../ai/model-registry.service';
 import { OllamaTextProvider } from '../ai/ollama-text-provider';
 import { ComfyUiImageProvider } from '../media/comfyui-image-provider';
 import { resolveStorageFile } from '../common/storage-path';
-import { BriefSchema, CharacterSchema, ContentSchema, ReferenceSchema, StageSchemas, StageSchema, Stage, STAGES, Brief, Content, References, validateStage, pruneAfter, ScreenplaySceneSchema, ShotGroupSchema, partitionSpokenText } from './episode.schema';
+import { BriefSchema, CharacterSchema, ContentSchema, ReferenceSchema, StageSchemas, StageSchema, Stage, STAGES, Brief, Content, References, validateStage, pruneAfter, ScreenplaySceneSchema } from './episode.schema';
 
 const json = (value: unknown) => value as Prisma.InputJsonValue;
 const revisionSchema = z.number().int().nonnegative();
@@ -142,6 +143,15 @@ export class EpisodeService {
       return this.persist(plan,'generate:story',{...pruneAfter('story',next,plan.approvedStages),references:{}});
     }
     const scene=content.story?.scenes.find(s=>s.id===input.sceneId);
+    if(stage==='shots'){
+      if(!scene)throw new BadRequestException('Select a scene to storyboard');
+      const screenplay=content.screenplay?.find(s=>s.sceneId===scene.id);
+      if(!screenplay)throw new BadRequestException('Write and approve the screenplay for this scene first');
+      const group=await generateStoryboard(this.ollama,{model,brief,content,scene,screenplay,instructions:input.instructions});
+      const next=ContentSchema.parse({...content,shots:[...(content.shots??[]).filter(s=>s.sceneId!==scene.id),group]});
+      this.checked('shots',next,brief);
+      return this.persist(plan,'generate:shots',{...pruneAfter('shots',next,plan.approvedStages),references:parse(ReferenceSchema,plan.references)});
+    }
     let schema:z.ZodType<unknown>=StageSchemas[stage] as z.ZodType<unknown>;
     let instruction:string,context:unknown;
     if(stage==='characters'){
@@ -158,12 +168,7 @@ export class EpisodeService {
       instruction='Write only the selected scene. Use natural conversational spoken language; Hindi in Devanagari if requested. No translationese. Keep causal continuity, preserve ending and foreshadowing. Use exact approved IDs. The narration is spoken first, then dialogue lines in order. Aim for 1.5–2 spoken words per second with space for silence.';
       context={brief,scene,story:content.story,characters:content.characters,environments:content.environments,
         prior:content.screenplay?.filter(s=>s.sceneId!==scene.id).map(s=>({sceneId:s.sceneId,continuity:s.continuity}))};
-    }else{
-      if(!scene)throw new BadRequestException('Select a scene to storyboard');
-      schema=ShotGroupSchema;
-      instruction='Break the selected scene into cinematic shots. IDs must be unique across episode (SC001-SH01 etc). Total duration exactly matches plot scene. Set narration to an empty string; the application will distribute the approved spoken text across shots without rewriting it. Use only the screenplay IDs. Use still-motion by default; LTX shots <=5 seconds only when no complex body/hand action is required. Frame each shot with one visible character or no character: use shot/reverse-shot instead of group shots. Group shots require imported images in production. Choose characterView from auto, reference, front, three-quarter, profile, back, fear, anger, pose based on visible angle or expression. Use auto for no character or if uncertain. English visual and motion prompts. Use an optional effect from the provided sound effect enum for timed audio; none means a suggestion only. Never output filenames.';
-      context={brief,scene,screenplay:content.screenplay?.find(s=>s.sceneId===scene.id),characters:content.characters,environments:content.environments};
-    }
+    }else{throw new BadRequestException('Unsupported creative stage');}
     let result:unknown,lastError='';
     for(let attempt=0;attempt<2;attempt++){
       const response=await this.ollama.generate({model,temperature:attempt ? .2 : .35,numPredict:attempt?5200:4500,timeoutMs:300000,
@@ -175,15 +180,8 @@ export class EpisodeService {
         if(response.doneReason==='length')throw new Error('The local model exhausted its output token budget; return shorter complete JSON.');
         const decoded=schema.parse(JSON.parse(response.text)) as any;
         result=(stage==='characters'||stage==='environments')?decoded.items:decoded;
-        if(stage==='shots'){
-          const group=ShotGroupSchema.parse(result);
-          const script=content.screenplay!.find(s=>s.sceneId===scene!.id)!;
-          const spoken=[script.narration,...script.dialogues.map(d=>d.text)].join(' ');
-          const segments=partitionSpokenText(spoken,group.shots.map(s=>s.durationSeconds));
-          result={...group,shots:group.shots.map((s,i)=>({...s,narration:segments[i]}))};
-        }
         let data:unknown=result;
-        if(stage==='screenplay'||stage==='shots'){
+        if(stage==='screenplay'){
           if((result as {sceneId:string}).sceneId!==scene?.id)throw new Error('Returned wrong scene ID');
           data=[...(content[stage]??[]).filter(s=>s.sceneId!==scene.id),result];
         }

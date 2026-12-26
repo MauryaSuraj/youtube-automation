@@ -132,3 +132,13 @@ imports and manual edits are unchanged. Large episodes on a CPU may require
 several minutes per pass; keep the page open. The interface identifies the
 failed substep if the model cannot complete it. If a scheduler timeout occurs,
 check provider state rather than clearing the reservation blindly.
+
+Storyboard generation also uses bounded requests: first a concise visual outline
+for the selected screenplay scene, then at most three detailed shots per model
+call. It uses only approved scene character/location IDs, exact backend timing,
+and the original narration/dialogue partitioned across shots. A completed invalid
+batch is retried and subdivided if necessary. The full scene is saved only after
+validation; other saved scenes and references remain intact. A model's
+`num_predict` is a per-request output cap, not a paid token balance. The local
+context window (`num_ctx`) limits available input/output memory; do not remove
+generation bounds to work around long JSON responses on a small GPU.
