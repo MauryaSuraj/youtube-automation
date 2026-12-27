@@ -981,3 +981,22 @@ model EpisodeRevision {
   @@id([projectId, revision])
   @@map("episode_revisions")
 }
+
+// Durable file-removal journal: metadata deletion and journal creation commit together.
+model MediaCleanupFile {
+  id              String    @id @default(uuid()) @db.Uuid
+  ownerId         String    @map("owner_id") @db.Uuid
+  channelId       String    @map("channel_id") @db.Uuid
+  relativePath    String    @map("relative_path")
+  byteSize        Float     @map("byte_size")
+  fingerprint     String
+  referenceTokens String[]  @map("reference_tokens")
+  removedAt       DateTime? @map("removed_at")
+  errorMessage    String?   @map("error_message")
+  createdAt       DateTime  @default(now()) @map("created_at")
+  updatedAt       DateTime  @updatedAt @map("updated_at")
+
+  @@unique([relativePath, fingerprint])
+  @@index([ownerId, channelId, removedAt])
+  @@map("media_cleanup_files")
+}

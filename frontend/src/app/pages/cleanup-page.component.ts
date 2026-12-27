@@ -1,6 +1,7 @@
 import { Component, computed, effect, inject, signal } from '@angular/core';
 import { HttpClient, HttpHeaders } from '@angular/common/http';
 import { firstValueFrom } from 'rxjs';
+import { RouterLink } from '@angular/router';
 import { ChannelContextService } from '../channel-context.service';
 
 const categories=[
@@ -22,11 +23,11 @@ interface CleanupPreview {
 const key=(item:CleanupItem)=>item.category+':'+item.id;
 
 @Component({
- standalone:true,
+ standalone:true,imports:[RouterLink],
  template:`
  <div class="page">
    <header class="heading"><div><h1>Channel cleanup</h1><p>{{context.selectedChannel()?.name}} · Remove unwanted drafts and failed attempts.</p></div>
-   <button class="secondary" (click)="refresh()" [disabled]="loading()||deleting()">Refresh preview</button></header>
+   <a [routerLink]="['/channels',context.selectedChannelId(),'media-cleanup']">Media & Storage Cleanup</a><button class="secondary" (click)="refresh()" [disabled]="loading()||deleting()">Refresh preview</button></header>
    <div class="notice"><strong>Protected content</strong><p>Approved and published work, active jobs, linked production history, existing media files, AI models, and channel settings are not removed. Stop generation and close other editing tabs before cleanup. Only the records you select will be deleted.</p></div>
    @if(error()){<p class="error" role="alert">{{error()}}</p>}
    @if(message()){<p class="success" role="status">{{message()}}</p>}

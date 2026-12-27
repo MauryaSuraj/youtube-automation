@@ -154,7 +154,7 @@ export class AppComponent implements OnInit {
     {label:'PLAN',items:[{path:'dashboard',label:'Overview',icon:'⌂'},{path:'research',label:'Research & Ideas',icon:'◎'},{path:'calendar',label:'Content Calendar',icon:'▣'}]},
     {label:'CREATE',items:[{path:'video-projects',label:'Video Projects',icon:'▤'},{path:'studio',label:'Script Studio',icon:'✦'},{path:'characters',label:'Character Studio',icon:'♟'},{path:'voice-studio',label:'Animation & Voice',icon:'♫'},{path:'media',label:'Media Library',icon:'▧'},{path:'production',label:'Render Studio',icon:'▶'},{path:'render-settings',label:'Music & Editing',icon:'◉'}]},
     {label:'REVIEW & PUBLISH',items:[{path:'approvals',label:'Approvals',icon:'✓'},{path:'publishing',label:'SEO & Publishing',icon:'↗'},{path:'analytics',label:'Analytics',icon:'▥'},{path:'automation',label:'Automation',icon:'⚡'}]},
-    {label:'MAINTENANCE',items:[{path:'cleanup',label:'Channel Cleanup',icon:'⌫'}]},
+    {label:'MAINTENANCE',items:[{path:'cleanup',label:'Channel Cleanup',icon:'⌫'},{path:'media-cleanup',label:'Media Cleanup',icon:'▧'}]},
   ];
   closeMobile(){if(window.innerWidth<=700)this.menuOpen.set(false)}
   constructor(){this.router.events.subscribe(event=>{if(event instanceof NavigationEnd)this.currentUrl.set(event.urlAfterRedirects)})}

@@ -31,7 +31,7 @@ interface Asset {
   imports: [RouterLink],
   template: `
     <div class="page">
-      <header><p>CHANNEL MEDIA</p><h1>Media Library</h1><button type="button" (click)="load()">Refresh media</button></header>
+      <header><p>CHANNEL MEDIA</p><h1>Media Library</h1><button type="button" (click)="load()">Refresh media</button> <a [routerLink]="['/channels',context.selectedChannelId(),'media-cleanup']">Delete unused media</a></header>
       @if (project(); as selected) {
         <p>Project: <a [routerLink]="['/channels',context.selectedChannelId(),'video-projects']" [queryParams]="{ projectId: selected.id }">{{ selected.title }}</a></p>
         @if (!selected.scriptId) { <p>This project has no script or media yet.</p> }
