@@ -17,6 +17,7 @@ const workspace: Routes = [
   { path: 'approvals', loadComponent: () => import('./pages/approvals-page.component').then(m => m.ApprovalsPageComponent) },
   { path: 'publishing', loadComponent: () => import('./pages/publishing-page.component').then(m => m.PublishingPageComponent) },
   { path: 'analytics', loadComponent: () => import('./pages/analytics-page.component').then(m => m.AnalyticsPageComponent) },
+  { path: 'cleanup', loadComponent: () => import('./pages/cleanup-page.component').then(m => m.CleanupPageComponent) },
   { path: 'automation', loadComponent: () => import('./pages/automation-page.component').then(m => m.AutomationPageComponent) },
 ];
 export const routes: Routes = [
