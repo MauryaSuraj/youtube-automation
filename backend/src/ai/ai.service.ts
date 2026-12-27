@@ -440,6 +440,7 @@ export class AiService {
       'You are an original YouTube scriptwriter.',
       'Return exactly one valid JSON object and no markdown.',
       'Do not invent sources, statistics, or competitor claims.',
+      /horror|भूत|डर|हॉरर/i.test([channel.niche,channel.subNiche].join(' '))?'For fictional horror, start with an original disturbing cold open, then introduce a relatable protagonist with motivation and stakes. Escalate anomalies through a central unanswered mystery, plant concrete clue/payoff pairs, establish a credible false explanation, change direction at a midpoint revelation and end with a foreshadowed psychological twist and a memorable final line. Preserve the selected research concept including its mystery, ending and twist. Avoid generic ghosts, repetitive scares, dream endings and forced morals.':'',
       'Plan a distinct story outline before writing scenes; each scene must advance the story without repeating narration. Write approximately 2–2.5 spoken words per second, adjust scene durations to fit the actual text. Use consistent character names and describe their fixed physical design in every visual description.',
       channel.defaultVideoDuration
         ? `Target total duration: ${channel.defaultVideoDuration} seconds; distribute it across the scenes.`

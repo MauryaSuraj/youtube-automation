@@ -15,6 +15,7 @@ import { ResearchIdeaResult, ResearchIdeaSchema } from './research.schema';
 import { collectYoutubeEvidence } from './youtube-evidence';
 import { performanceEvidence } from '../publishing/performance-evidence';
 import { ModelRegistryService } from '../ai/model-registry.service';
+import { generateHorrorIdeas,horrorIdeaScore } from './horror-ideas';
 
 @Injectable()
 export class ResearchService {
@@ -124,7 +125,10 @@ export class ResearchService {
     ].join('\n');
 
     try {
-      const result = await this.ollama.generate({
+      const detailed=dto.mode==='detailed-horror'||(!dto.mode&&/horror|भूत|डर|हॉरर/i.test([channel.niche,channel.subNiche].join(' ')));
+      const parsed = detailed
+        ? await generateHorrorIdeas(this.ollama,modelName,prompt.split('\nProduce 6 to 10 original topic ideas.')[0],channel.language)
+        : await this.ollama.generate({
         model: modelName,
         prompt,
         temperature: 0.35,
@@ -167,10 +171,8 @@ export class ResearchService {
           },
           required: ['ideas'],
         },
-      });
-
-      const parsed = this.parseResearchJson(result.text);
-      await this.persistIdeas(ownerId, channelId, run.id, channel.language, parsed);
+      }).then(result=>this.parseResearchJson(result.text));
+      await this.persistIdeas(ownerId, channelId, run.id, channel.language, parsed,detailed);
       return this.prisma.researchRun.findUnique({
         where: { id: run.id },
         include: {
@@ -279,10 +281,11 @@ export class ResearchService {
     runId: string,
     language: string,
     result: ResearchIdeaResult,
+    detailed=false,
   ): Promise<void> {
     await this.prisma.$transaction(async (transaction) => {
       for (const idea of result.ideas) {
-        const total =
+        const total = detailed?horrorIdeaScore(idea):
           idea.relevance * 0.35 +
           idea.demand * 0.25 +
           idea.feasibility * 0.25 +
@@ -310,8 +313,8 @@ export class ResearchService {
             feasibility: idea.feasibility,
             freshness: idea.freshness,
             totalScore: Math.round(total * 100) / 100,
-            scoringVersion: 'v1',
-            explanation:
+            scoringVersion: detailed?'horror-v1':'v1',
+            explanation: detailed?'Editorial estimate: curiosity 30%, overall YouTube potential 50%, feasibility 10%, freshness 10%. Not measured performance.':
               'Estimated from relevance 35%, demand 25%, feasibility 25%, and freshness 15%.',
           },
         });

@@ -1,4 +1,5 @@
 import { defaultLayouts } from './layered-shot';
+import { screenplaySpeech } from './manuscript';
 import { BadRequestException } from '@nestjs/common';
 import { z } from 'zod';
 import { TextGenerationRequest, TextGenerationResult } from '../ai/text-generation-provider.interface';
@@ -73,23 +74,25 @@ export async function generateStoryboard(writer:Writer,request:Request):Promise<
   const usedIds=new Set(otherGroups.flatMap(g=>g.shots.map(s=>s.id)));
   // Reserve minimum capacity for scenes that have not yet been storyboarded.
   const storyboarded=new Set(otherGroups.map(g=>g.sceneId));
-  const reserve=(content.story?.scenes??[]).filter(s=>s.id!==scene.id&&!storyboarded.has(s.id)).reduce((sum,s)=>sum+Math.ceil(s.durationSeconds/30),0);
-  const min=Math.ceil(scene.durationSeconds/30),max=Math.min(40,scene.durationSeconds,300-usedIds.size-reserve);
+  const detailed=brief.storyMode==='full-manuscript';
+  const reserve=(content.story?.scenes??[]).filter(s=>s.id!==scene.id&&!storyboarded.has(s.id)).reduce((sum,s)=>sum+Math.ceil(s.durationSeconds/(detailed?10:30)),0);
+  const min=Math.ceil(scene.durationSeconds/(detailed?10:30)),max=Math.min(detailed?min:40,scene.durationSeconds,300-usedIds.size-reserve);
   if(max<min)throw new BadRequestException('Not enough remaining episode shot capacity (300 shots). Reduce existing shot counts or edit the storyboard manually.');
   const recommended=Math.max(min,Math.min(max,Math.ceil(scene.durationSeconds/(brief.durationSeconds<=60?6:8))));
   const cast=(content.characters??[]).filter(c=>screenplay.characterIds.includes(c.id));
   const locations=(content.environments??[]).filter(e=>screenplay.environmentIds.includes(e.id));
-  const spoken=[screenplay.narration,...screenplay.dialogues.map(d=>d.text)].join(' ');
+  const spoken=screenplaySpeech(screenplay).map(p=>p.text).join(' ');
+  const fixedDurations=Array.from({length:min},(_,i)=>Math.min(10,scene.durationSeconds-i*10));
   const setting={scene,style:brief.style,genre:brief.genre,aspectRatio:brief.aspectRatio,language:brief.language};
   const outline=await draft(writer,request,'shot outline',z.object({beats:z.array(beatSchema).min(min).max(max)}).strict(),
-    'Plan the complete scene in chronological visual beats. Use '+min+'–'+max+' shots, preferably around '+recommended+' (unless creator specifies another feasible count). Each shot 1–30 seconds, total '+scene.durationSeconds+' seconds. Use only listed environment and cast IDs; at most one visible character per shot (shot/reverse-shot), or none for inserts. Prefer a new visual event every 5–8 seconds; never use multiple shots merely to restate the same pose. Establish the setting, reveal specific objects/clues and cut to reactions. Use no character IDs for unoccupied location/object shots. Keep each beat to one concise sentence. Match the approved spoken text and action; do not rewrite dialogue.',
+    (detailed?'Plan exactly '+min+' chronological visual beats of '+fixedDurations.join(', ')+' seconds, with one meaningful action or clue each. Maintain continuity and pace; no visible captions, title cards, speech bubbles, logos or watermarks. ':'')+'Plan the complete scene in chronological visual beats. Use '+min+'–'+max+' shots, preferably around '+recommended+' (unless creator specifies another feasible count). Each shot 1–30 seconds, total '+scene.durationSeconds+' seconds. Use only listed environment and cast IDs; at most one visible character per shot (shot/reverse-shot), or none for inserts. Prefer a new visual event every 5–8 seconds; never use multiple shots merely to restate the same pose. Establish the setting, reveal specific objects/clues and cut to reactions. Use no character IDs for unoccupied location/object shots. Keep each beat to one concise sentence. Match the approved spoken text and action; do not rewrite dialogue.',
     {...setting,screenplay,cast:cast.map(c=>({id:c.id,name:c.name,role:c.role})),locations:locations.map(e=>({id:e.id,name:e.name}))},
     Math.min(3200,Math.max(1000,recommended*120+600)),value=>{
       for(const b of value.beats){
         if(!screenplay.environmentIds.includes(b.environmentId)||b.characterIds.some(id=>!screenplay.characterIds.includes(id)))throw new Error('Use only the approved scene location and cast IDs');
       }
     });
-  const durations=allocateShotDurations(scene.durationSeconds,outline.beats.map(b=>b.durationSeconds));
+  const durations=detailed?fixedDurations:allocateShotDurations(scene.durationSeconds,outline.beats.map(b=>b.durationSeconds));
   const narration=partitionSpokenText(spoken,durations);
   if(narration.some(text=>text.length>3000))throw new BadRequestException('The approved spoken text is too long for the planned shot count. Nothing was overwritten. Ask for more shots or edit the screenplay.');
   let fallbackId=1;

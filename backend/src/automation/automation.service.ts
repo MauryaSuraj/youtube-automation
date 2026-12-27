@@ -195,7 +195,7 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
         if(!project.episodePlan){
           if(!this.episodes)throw new Error('Guided Episode Studio not available');
           const voice=StudioVoiceSchema.safeParse(studio?.voice);
-          await this.episodes.start(project.ownerId,project.channelId,project.id,{premise:project.title,genre:project.channel.niche||'Story',durationSeconds:Math.min(1800,Math.max(15,project.channel.defaultVideoDuration??60)),style:'2D hand-drawn illustration, cohesive matte painted backgrounds, no text',language:project.channel.language,aspectRatio:project.channel.preferredAspectRatio??"16:9",visualMode:'layered-2d',...(voice.success?{voice:voice.data}:{})});
+          await this.episodes.start(project.ownerId,project.channelId,project.id,{premise:project.title,storyMode:'full-manuscript',genre:project.channel.niche||'Story',durationSeconds:Math.min(1800,Math.max(15,project.channel.defaultVideoDuration??60)),style:'2D hand-drawn illustration, cohesive matte painted backgrounds, no text',language:project.channel.language,aspectRatio:project.channel.preferredAspectRatio??"16:9",visualMode:'layered-2d',...(voice.success?{voice:voice.data}:{})});
         }
         await this.prisma.automationRun.update({where:{id:run.id},data:{message:'Open the guided episode project. Approve story, cast, backgrounds, dialogue and layer layouts, then send to production.'}});
         return;

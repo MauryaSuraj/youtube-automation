@@ -1,6 +1,7 @@
 import type { Brief, Content, Stage } from './episode.schema';
 import type { TextGenerationRequest, TextGenerationResult } from '../ai/text-generation-provider.interface';
 import { z } from 'zod';
+import { screenplaySpeech } from './manuscript';
 
 export type CreativeIssue={stage:Stage;severity:'blocker'|'warning';location:string;message:string};
 const words=(value:string)=>value.normalize('NFC').trim().split(/\s+/u).filter(Boolean);
@@ -27,7 +28,12 @@ export function creativeIssues(content:Content,brief:Brief,stage?:Stage):Creativ
     const story=content.story;
     if(story){
       for(const [key,value] of Object.entries({title:story.title,logline:story.logline,treatment:story.treatment,ending:story.ending}))corrupt('story',key,value);
-      story.scenes.forEach(s=>corrupt('story',s.id,s.event));
+      story.scenes.forEach(s=>{
+        corrupt('story',s.id,s.event);
+        if(brief.storyMode==='full-manuscript'&&(!s.manuscript?.length||!s.assets))add('story','blocker',s.id,'Write the complete story passage and asset notes before approval.');
+        s.manuscript?.forEach(p=>corrupt('story',s.id,p.text));
+        if(s.manuscript)duplicate('story',s.manuscript.flatMap(p=>p.text.split(/[।!?\n]+|\.(?=\s|$)/u)).map((text,i)=>({id:s.id+' sentence '+(i+1),text})),'Manuscript sentence');
+      });
       duplicate('story',story.scenes.map(s=>({id:s.id,text:s.event})),'Plot event');
       if(brief.durationSeconds>60&&story.scenes.length===1)add('story','warning','Plot','A long episode has only one event. Break it into setup, escalation and resolution.');
     }
@@ -36,7 +42,7 @@ export function creativeIssues(content:Content,brief:Brief,stage?:Stage):Creativ
     const scenes=content.screenplay??[];
     duplicate('screenplay',scenes.map(s=>({id:s.sceneId,text:s.narration})),'Narration');
     for(const s of scenes){
-      const spoken=[s.narration,...s.dialogues.map(d=>d.text)].filter(Boolean);
+      const spoken=screenplaySpeech(s).map(p=>p.text);
       spoken.forEach((t,i)=>corrupt('screenplay',`${s.sceneId} ${i===0&&s.narration?'narration':'spoken line'}`,t));
       const sentenceList=spoken.flatMap(t=>t.split(/[।!?\n]+|\.(?=\s|$)/u));
       duplicate('screenplay',sentenceList.map((t,i)=>({id:`${s.sceneId} sentence ${i+1}`,text:t})),'Spoken sentence');

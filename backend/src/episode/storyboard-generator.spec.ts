@@ -40,6 +40,12 @@ describe('bounded local storyboard generation',()=>{
     expect(generate.mock.calls[2][0].prompt).toContain('SC001-SH03');
     expect(group.shots[1].characterView).toBe('auto');
   });
+  it('uses fixed ten-second storyboard beats for full manuscripts with a shorter scene remainder',async()=>{
+    const generate=jest.fn().mockResolvedValueOnce(answer(beats(7))).mockResolvedValueOnce(answer(details(1,2,3))).mockResolvedValueOnce(answer(details(4,5,6))).mockResolvedValueOnce(answer(details(7)));
+    const group=await generateStoryboard({generate},{...input,brief:{...brief,storyMode:'full-manuscript'}});
+    expect(group.shots.map(s=>s.durationSeconds)).toEqual([10,10,10,10,10,10,5]);
+    expect(group.shots.map(s=>s.narration).join(' ').replace(/\s+/g,' ').trim()).toBe('अरविंद स्टेशन पर अकेला था। यह ट्रेन कहाँ से आई?');
+  });
   it('bounds every detailed request even for a 180-second scene with 23 shots',async()=>{
     const long=structuredClone(content);
     long.story!.scenes[0].durationSeconds=180;

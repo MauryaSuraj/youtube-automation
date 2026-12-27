@@ -4,9 +4,10 @@ import { cinematicPilot } from './cinematic-pilot';
 import { creativeIssues, requireCreativeQuality, reviewGeneratedDraft, isHindi } from './creative-quality';
 import { buildShotPrompt } from './shot-direction';
 import { generateStoryboard } from './storyboard-generator';
-import { generateEpisodeStory } from './story-generator';
+import { generateEpisodeStory,generateEpisodeManuscriptScene } from './story-generator';
 import { characterFields, parseCharacterProfile, requireCompleteSheet, assetMeta } from '../creative/character-sheet';
 import { assignSpeech, VoiceModel } from './speech';
+import { storyAssets,manuscriptSpeech,screenplaySpeech,projectManuscript,nameKey } from './manuscript';
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { EpisodePlan, Prisma } from '@prisma/client';
 import { execFile } from 'node:child_process';
@@ -46,17 +47,23 @@ export class EpisodeService {
     if(!p.episodePlan)throw new NotFoundException('Start the episode workspace first');
     return {project:p,plan:p.episodePlan};
   }
+  private ideaPremise(project:{title:string;idea?:{ownerId:string;channelId:string;title:string;description:string}|null},ownerId:string,channelId:string){
+    const idea=project.idea;
+    return idea?.ownerId===ownerId&&idea.channelId===channelId?[idea.title,idea.description].join('\n\n').slice(0,5000):project.title;
+  }
   async get(ownerId:string,channelId:string,projectId:string){
     const project=await this.project(ownerId,channelId,projectId);
     const settings=await this.prisma.channelSettings.findUnique({where:{channelId}});
     const config=(settings?.aiPromptConfig as Record<string,unknown>|null)?.productionStudio;
-    return {studioDefaults:config,projectId,title:project.title,language:project.channel.language,aspectRatio:project.channel.preferredAspectRatio,
+    return {studioDefaults:config,projectId,title:project.title,ideaPremise:this.ideaPremise(project,ownerId,channelId),language:project.channel.language,aspectRatio:project.channel.preferredAspectRatio,
       targetDuration:project.channel.defaultVideoDuration,scriptId:project.scriptId,productionMode:project.productionMode,
       plan:project.episodePlan?this.withQuality(project.episodePlan):null};
   }
   async start(ownerId:string,channelId:string,projectId:string,body:unknown,seed?:Content){
     const project=await this.project(ownerId,channelId,projectId);
     const brief=parse(BriefSchema,body);
+    // Preserve the selected research concept for both manual and automated projects.
+    if(!seed&&brief.premise.trim()===project.title.trim())brief.premise=this.ideaPremise(project,ownerId,channelId);
     if(brief.voice?.provider==='indic-parler'&&!isHindi(brief.language))throw new BadRequestException('Indic Parler Studio supports Hindi. Choose a different voice for this channel.');
     if(project.episodePlan){if(seed)throw new ConflictException('This project already has an episode. Create a new project for the pilot.');return this.withQuality(project.episodePlan);}
     if(project.scriptId||project.productionMode!=='NARRATED_STORY')throw new ConflictException('Create a new narrated project without an attached script to use guided episode production');
@@ -171,9 +178,17 @@ export class EpisodeService {
     const model=await this.models.resolve('script',channelId);
     const reviewModel=(stage==='story'||stage==='screenplay')&&process.env.OLLAMA_SCRIPT_REVIEW_MODEL?.trim()?await this.models.resolve('editing',channelId,process.env.OLLAMA_SCRIPT_REVIEW_MODEL.trim()):model;
     if(stage==='story'){
+      if(input.sceneId){
+        if(brief.storyMode!=='full-manuscript'||!content.story)throw new BadRequestException('Develop the full-manuscript story outline first');
+        const passage=await generateEpisodeManuscriptScene(this.ollama,{model,brief,instructions:input.instructions},content.story,input.sceneId);
+        const story={...content.story,scenes:content.story.scenes.map(s=>s.id===passage.id?passage:s)};
+        const next=ContentSchema.parse({...content,story});
+        this.checked('story',next,brief,false);
+        return this.persist(plan,'generate:manuscript:'+passage.id,{...pruneAfter('story',next,plan.approvedStages),references:{}});
+      }
       const story=await generateEpisodeStory(this.ollama,{model,brief,instructions:input.instructions});
       const next=ContentSchema.parse({...content,story});
-      this.checked('story',next,brief,true);
+      this.checked('story',next,brief,brief.storyMode!=='full-manuscript');
       const review=await reviewGeneratedDraft(this.ollama,reviewModel,brief,'story',{title:story.title,logline:story.logline,ending:story.ending,scenes:story.scenes.map(s=>({id:s.id,title:s.title,event:s.event.length<=320?s.event:s.event.split(/(?<=[।!?])\s+/u)[0].slice(0,320)}))});
       if(review.length)throw new BadRequestException('Story editorial review requested changes. Nothing was overwritten. '+review.join(' '));
       // The creative passes are committed together, using the original
@@ -195,11 +210,19 @@ export class EpisodeService {
     let instruction:string,context:unknown;
     if(stage==='characters'){
       instruction='Identify all distinct speaking and relevant recurring characters in the story. Use CHAR001 etc. Describe visually distinct fixed appearances, clothing, voice, personality, poses and emotions. Do not add characters without a narrative reason. Visual descriptions in English. For Hindi, choose a distinct voiceModel per speaking character from the selected provider choices, when available.';
-      context={brief,story:content.story};
+      const story=content.story!;
+      if(story.scenes.some(s=>s.assets)){
+        instruction+=' Extract every named character and visually important entity from the approved inventory, using their EXACT names (including Devanagari names). Lock age, proportions, face, hair, outfit, shoes and accessories for clean 2D front/back/profile and close-up references. Entity designs belong in the cast when visually depicted. Do not create unrelated characters.';
+        context={brief,plot:story.scenes.map(({id,title,event})=>({id,title,event:event.slice(0,180)})),assetInventory:storyAssets(story)};
+      }else context={brief,story};
       schema=z.object({items:StageSchemas.characters});
     }else if(stage==='environments'){
       instruction='Identify all locations, including distinct time or lighting versions. Use ENV001 etc. Specify fixed architecture, lighting, palette, props and continuity in English.';
-      context={brief,story:content.story,characters:content.characters};
+      const story=content.story!;
+      if(story.scenes.some(s=>s.assets)){
+        instruction+=' Use the approved distinct location names; include the listed important objects in props where they occur and distinguish locations with different visual appearance. Create separate object-insert backgrounds only where narratively required. No unrelated locations.';
+        context={brief,plot:story.scenes.map(({id,title,event,assets})=>({id,title,event:event.slice(0,180),locations:assets?.locations.map(a=>a.name),objects:assets?.objects.map(a=>a.name)})),assetInventory:storyAssets(story),cast:content.characters?.map(c=>({id:c.id,name:c.name}))};
+      }else context={brief,story,characters:content.characters};
       schema=z.object({items:StageSchemas.environments});
     }else if(stage==='screenplay'){
       if(!scene)throw new BadRequestException('Select a plot scene to write');
@@ -209,6 +232,12 @@ export class EpisodeService {
       context={brief,scene,story:{title:story.title,logline:story.logline,ending:story.ending,rules:story.rules,clues:story.clues,previousScene:story.scenes[index-1],nextScene:story.scenes[index+1]},
         characters:content.characters?.map(c=>({id:c.id,name:c.name,role:c.role,personality:c.personality,voice:c.voice})),environments:content.environments?.map(e=>({id:e.id,name:e.name,props:e.props,continuity:e.continuity})),
         prior:content.screenplay?.find(s=>s.sceneId===story.scenes[index-1]?.id)?.continuity};
+      if(scene.manuscript){
+        // The manuscript is approved canon. Only visual staging is generated now;
+        // dialogue and narration are mapped to the approved cast by code.
+        schema=ScreenplaySceneSchema.omit({narration:true,dialogues:true,orderedSpeech:true}).strict();
+        instruction='Stage the approved written passage for production. Return sceneId, environmentIds, characterIds, action and continuity only. Match the exact chronological actions, locations, weather, clothing, objects, lighting and positions. Include every speaking character and all relevant visible characters. Do not write or revise any narration or dialogue. Use only approved assets.';
+      }
     }else{throw new BadRequestException('Unsupported creative stage');}
     let result:unknown,lastError='';
     for(let attempt=0;attempt<2;attempt++){
@@ -224,6 +253,15 @@ export class EpisodeService {
         if(response.doneReason==='length')throw new Error('The local model exhausted its output token budget; return shorter complete JSON.');
         const decoded=schema.parse(JSON.parse(response.text)) as any;
         result=(stage==='characters'||stage==='environments')?decoded.items:decoded;
+        if(stage==='screenplay'&&scene?.manuscript){
+          const parts=manuscriptSpeech(scene.manuscript,content.characters??[]);
+          const spokenIds=parts.filter(p=>p.speaker!=='narrator').map(p=>p.speaker);
+          result={...decoded,characterIds:[...new Set([...decoded.characterIds,...spokenIds])],...projectManuscript(parts)};
+        }
+        if(stage==='characters'&&content.story?.scenes.some(s=>s.manuscript)){
+          const speakers=[...new Set(content.story.scenes.flatMap(s=>(s.manuscript??[]).filter(p=>nameKey(p.speaker)!=='narrator').map(p=>p.speaker)))];
+          for(const speaker of speakers)if((result as Content['characters'])?.filter(c=>nameKey(c.name)===nameKey(speaker)).length!==1)throw new Error('Missing or ambiguous original speaker name: '+speaker);
+        }
         let data:unknown=result;
         if(stage==='screenplay'){
           if((result as {sceneId:string}).sceneId!==scene?.id)throw new Error('Returned wrong scene ID');
@@ -437,7 +475,7 @@ export class EpisodeService {
       const voiceModels=new Map(content.characters!.map((c,i)=>[c.id,c.voiceModel??(brief.language.toLowerCase().startsWith('hi')?availableVoices[i%availableVoices.length]:'default' as VoiceModel)]));
       const rows=shotGroups.flatMap(g=>{
         const screenplay=content.screenplay!.find(s=>s.sceneId===g.sceneId)!;
-        const speech=assignSpeech([{speaker:'narrator',text:screenplay.narration,voiceModel:brief.voice?.narrator as VoiceModel??'default'},...screenplay.dialogues.map(d=>({speaker:d.characterId,text:d.text,voiceModel:voiceModels.get(d.characterId)??'default'}))],g.shots.map(s=>s.narration));
+        const speech=assignSpeech(screenplaySpeech(screenplay).map(p=>({...p,voiceModel:p.speaker==='narrator'?(brief.voice?.narrator as VoiceModel??'default'):(voiceModels.get(p.speaker)??'default')})),g.shots.map(s=>s.narration));
         return g.shots.map((s,shotIndex)=>{
         const env=content.environments!.find(e=>e.id===s.environmentId)!;
         const cast=content.characters!.filter(c=>s.characterIds.includes(c.id));
@@ -445,7 +483,7 @@ export class EpisodeService {
         const layeredPlan=s.engine==='layered-2d'?LayeredPlanSchema.parse({background:refs['environment:'+s.environmentId],layers:(s.layers??defaultLayouts(s.characterIds,s.framing)).map(l=>({...l,reference:refs[spriteReferenceKey(l.characterId,l.view)],...(l.lipSync==='amplitude'?{speakingReference:refs[spriteReferenceKey(l.characterId,'speaking')]}:{})})),camera:s.camera,width:brief.aspectRatio==='16:9'?960:540,height:brief.aspectRatio==='16:9'?540:960,fps:24,durationSeconds:s.durationSeconds}):undefined;
         const spoken=speech[shotIndex].map(p=>({...p,...(brief.voice?{emotion:s.voiceEmotion??brief.voice.emotion,pace:s.voicePace??brief.voice.pace,spokenText:pronunciation(p.text,brief.voice.pronunciations)}:{})}));
         return {id:randomUUID(),ownerId,channelId,scriptId,sceneNumber:0,sceneTitle:`${g.sceneId} · ${s.id}`,durationSeconds:s.durationSeconds,
-          narration:s.narration,dialogues:json(content.screenplay!.find(x=>x.sceneId===g.sceneId)!.dialogues.filter(x=>s.narration.includes(x.text))),
+          narration:s.narration,dialogues:json(spoken.filter(p=>p.speaker!=='narrator').map(p=>({characterId:p.speaker,text:p.text}))),
           characterIds:s.characterIds.map(id=>mapping.get(id)!.id),backgroundDescription:env.description,
           visualDescription:prompt,cameraDirection:s.camera,animationDirection:s.motionPrompt,
           soundEffects:json(s.soundCues),subtitleText:s.narration,imagePrompt:prompt,continuityNotes:s.continuity,

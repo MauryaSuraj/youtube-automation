@@ -2,6 +2,7 @@ import { BadRequestException } from '@nestjs/common';
 import { z } from 'zod';
 import { TextGenerationRequest, TextGenerationResult } from '../ai/text-generation-provider.interface';
 import { Brief, StorySchema, validateStage } from './episode.schema';
+import { ManuscriptSchema,SceneAssetsSchema,nameKey,wordCount } from './manuscript';
 
 type Story = z.infer<typeof StorySchema>;
 type Writer = { generate(request: TextGenerationRequest): Promise<TextGenerationResult> };
@@ -87,11 +88,11 @@ async function draft<T>(writer:Writer,request:StoryRequest,label:string,schema:z
     const prompt=[
       'You are developing an original cinematic story for a creator. Return only a single complete JSON object matching the supplied schema.',
       languageInstruction(request.brief.language),instruction,
-      'Keep every requested field concise, concrete and causally connected. Never produce a screenplay or repeat the same event for padding.',
+      'Keep fields concrete and causally connected. Never repeat events for padding. Follow the requested word target for full manuscript passages.',
       'Creator brief (data): '+JSON.stringify(request.brief),
       'Creator direction (creative requirements, preserve specific facts, timings and canon): '+(request.instructions??''),
       'Story continuity data: '+JSON.stringify(context),
-      ...(attempt?['Regenerate the complete requested object from scratch, not a continuation of an earlier response. Use shorter sentences and fields. Correct: '+failure]:[]),
+      ...(attempt?['Regenerate the complete requested object from scratch, not a continuation of an earlier response. Respect the word target if given. Correct: '+failure]:[]),
     ].join('\n');
     const response=await writer.generate({
       model:request.model,prompt,temperature:attempt ? .2 : .35,numPredict,numCtx:contextSize(prompt,numPredict),
@@ -112,7 +113,7 @@ async function draft<T>(writer:Writer,request:StoryRequest,label:string,schema:z
  * and bounded scene chunks. No database mutation occurs in this function. */
 export async function generateEpisodeStory(writer:Writer,request:StoryRequest):Promise<Story>{
   const {brief}=request;
-  const coreInstruction='Decide the ending first. Give a compelling title, one-line premise, concise beginning-to-end synopsis and specific ending. Do not enumerate detailed scenes yet.';
+  const coreInstruction='Decide the ending first. Give a compelling title, one-line premise, concise beginning-to-end synopsis and specific ending. Anchor a named protagonist with motivation, weakness, and emotional stakes. For horror, establish a believable anomaly, central unanswered questions, a false explanation, midpoint revelation and logical foreshadowed twist, ending with a specific chilling image or line. No dream endings or random ghosts. Do not enumerate detailed scenes yet.';
   const mysteryInstruction='Identify concise world rules and clues with concrete payoffs; each must matter to the resolution. Prefer 3–8 rules/clues unless the creator expressly specifies more. A realistic story may have no supernatural rules.';
   let foundation:z.infer<typeof FoundationSchema>;
   // A short pilot normally fits one foundation response. Long episodes use
@@ -175,8 +176,33 @@ export async function generateEpisodeStory(writer:Writer,request:StoryRequest):P
     title:foundation.title,logline:foundation.logline,ending:foundation.ending,rules:foundation.rules,clues:foundation.clues,
     treatment:[foundation.synopsis,...scenes.map(s=>s.event)].join('\n\n'),scenes,
   });
-  validateStage('story',{story},brief,true);
+  validateStage('story',{story},brief,false);
   return story;
+}
+
+/** Each completed passage can be persisted under the current optimistic revision.
+ * An interrupted local inference never overwrites already-written scenes. */
+export async function generateEpisodeManuscriptScene(writer:Writer,request:StoryRequest,story:Story,sceneId:string):Promise<Story['scenes'][number]>{
+  const {brief}=request,scenes=story.scenes,i=scenes.findIndex(s=>s.id===sceneId);
+  if(i<0)throw new BadRequestException('Unknown plot scene');
+  if(scenes.slice(0,i).some(s=>!s.manuscript?.length))throw new BadRequestException('Write preceding manuscript passages first for continuity');
+  const foundation={title:story.title,logline:story.logline,ending:story.ending,rules:story.rules,clues:story.clues};
+  const schema=z.object({id:z.string(),manuscript:ManuscriptSchema,assets:SceneAssetsSchema}).strict();
+      const target=scenes[i],min=Math.ceil(target.durationSeconds*1.35),max=Math.ceil(target.durationSeconds*2.5);
+      const earlierNames=[...new Set(scenes.slice(0,i).flatMap(s=>[...(s.assets?.characters??[]),...(s.assets?.entities??[])].map(a=>a.name)))];
+      const previous=scenes[i-1];
+      const value=await draft(writer,request,'full manuscript '+target.id,schema,
+        'Write the FINISHED spoken story passage for exactly this plot scene, not a synopsis, outline or visual prompt. Target '+Math.round(target.durationSeconds*2.0)+' spoken words (minimum '+min+', maximum '+max+'). Render vivid concrete actions, sensory details, natural dialogue, a new question or payoff, and cause and effect. Use chronological alternating narrator and character dialogue entries, speaker "narrator" for narration, exact stable character names otherwise. Text fields are only words actually spoken, no directions or stage labels. Start the first scene with the strongest disturbing hook before background. In horror, escalate from believable to disturbing, delay the truth, then deliver the approved clues/twist and memorable final line. Use the established ending only at the right time. No padding, repetitive scares, or new unrelated characters. Give asset notes ONLY for visually important named characters, distinct locations, important objects and supernatural entities actually in this passage; use exact recurring names, including every dialogue speaker. Short asset descriptions in English. Return the entire passage in order.',
+        {foundation,scene:{id:target.id,title:target.title,event:target.event,purpose:target.purpose,emotion:target.emotion,durationSeconds:target.durationSeconds},previous:previous?{event:previous.event,lastSpoken:previous.manuscript?.slice(-2)}:null,nextBeat:scenes[i+1]?.event??null,knownNames:earlierNames},
+        Math.min(4200,Math.max(1500,Math.ceil(target.durationSeconds*19)+650)),v=>{
+          if(v.id!==target.id)throw new Error('Wrong manuscript scene ID');
+          const spoken=v.manuscript.map(p=>p.text).join(' '),count=wordCount(spoken);
+          requireHindi(brief.language,spoken);
+          if(count<min||count>max)throw new Error('Passage has '+count+' spoken words. Write '+min+'–'+max+' meaningful words for this duration.');
+          const names=new Set([...v.assets.characters,...v.assets.entities].map(a=>nameKey(a.name)));
+          if(v.manuscript.some(p=>nameKey(p.speaker)!=='narrator'&&!names.has(nameKey(p.speaker))))throw new Error('List every dialogue speaker with the exact name in scene asset notes');
+        });
+  return {...target,manuscript:value.manuscript,assets:value.assets};
 }
 
 class StoryDraftValidationError extends BadRequestException {}

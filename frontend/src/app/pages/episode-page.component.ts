@@ -11,17 +11,17 @@ import { EpisodeFieldEditorComponent } from './episode-field-editor.component';
 import { episodeHandoffReadiness, RequiredEpisodeReference } from '../episode-handoff-readiness';
 
 const stages=[
-  {id:'story',label:'Story & plot',desc:'Develop the ending, rules and clues, then expand an ordered plot in smaller local AI passes before writing dialogue.',action:'Develop story'},
+  {id:'story',label:'Story & plot',desc:'Develop the hook, ending, clues and ordered plot, then write and approve a complete narrated manuscript before creating assets.',action:'Develop story'},
   {id:'characters',label:'Characters',desc:'Create a cast with consistent faces, clothing, personality and voice direction.',action:'Create character bible'},
   {id:'environments',label:'Locations',desc:'Define recurring environments, lighting and important props.',action:'Create environment bible'},
-  {id:'screenplay',label:'Screenplay',desc:'Write each plot scene in order, including narration and spoken dialogue.',action:'Write scene'},
+  {id:'screenplay',label:'Screenplay',desc:'Stage the story with approved assets. In full manuscript mode, narration and dialogue are carried forward exactly in their original order.',action:'Write scene'},
   {id:'shots',label:'Storyboard',desc:'Break each scene into camera shots, with timing, movement, references and audio cues.',action:'Plan shots'}
 ] as const;
 type Stage=typeof stages[number]['id'];
 interface Reference {approved:boolean;sha256:string;libraryVersionId?:string}
 interface CreativeIssue {stage:Stage;severity:'blocker'|'warning';location:string;message:string}
-interface Plan {creativeIssues?:CreativeIssue[];projectId:string; revision:number;brief:{premise:string;genre:string;durationSeconds:number;style:string;language:string;aspectRatio:string;visualMode?:string;voice?:StudioVoice};content:Record<string,any>;approvedStages:string[];references:Record<string,Reference>;handoffScriptId:string|null}
-interface Project {projectId:string;title:string;language:string;aspectRatio:string;targetDuration:number;scriptId:string|null;productionMode:string;studioDefaults?:StudioPreferences;plan:Plan|null}
+interface Plan {creativeIssues?:CreativeIssue[];projectId:string; revision:number;brief:{premise:string;genre:string;durationSeconds:number;style:string;language:string;aspectRatio:string;storyMode?:string;visualMode?:string;voice?:StudioVoice};content:Record<string,any>;approvedStages:string[];references:Record<string,Reference>;handoffScriptId:string|null}
+interface Project {projectId:string;title:string;ideaPremise?:string;language:string;aspectRatio:string;targetDuration:number;scriptId:string|null;productionMode:string;studioDefaults?:StudioPreferences;plan:Plan|null}
 @Component({standalone:true,imports:[FormsModule,RouterLink,EpisodeFieldEditorComponent],template:`
 <div class="episode">
   <a class="back" [routerLink]="['/channels',context.selectedChannelId(),'video-projects']" [queryParams]="{projectId:projectId()}">← Back to video project</a>
@@ -37,9 +37,11 @@ interface Project {projectId:string;title:string;language:string;aspectRatio:str
         <div class="panel"><h2>Start with a new narrated project</h2><p>This project has a script or uses silent animation. Existing projects are preserved. Create a narrated video project without a script to use the guided studio.</p><a [routerLink]="['/channels',context.selectedChannelId(),'video-projects']">Return to projects</a></div>
       }@else{
         <section class="panel brief"><h2>Tell us about your episode</h2><p>You can begin with just an idea. No technical prompt or JSON is required.</p>
-          <label>Story idea<textarea rows="5" [(ngModel)]="brief.premise" placeholder="A passenger waiting for the last train discovers a platform missing from the station map."></textarea></label>
+          <label>Story idea and approved research concept<textarea rows="8" [(ngModel)]="brief.premise" placeholder="A passenger waiting for the last train discovers a platform missing from the station map."></textarea></label>
           <div class="two"><label>Genre<input [(ngModel)]="brief.genre" list="genres"><datalist id="genres"><option value="Psychological horror"><option value="Mystery"><option value="Animated adventure"><option value="Moral story"></datalist></label>
             <label>Target duration (seconds)<input type="number" min="15" max="1800" [(ngModel)]="brief.durationSeconds"></label></div>
+          <label>Writing depth<select [(ngModel)]="brief.storyMode"><option value="full-manuscript">Full cinematic manuscript (recommended)</option><option value="outline">Plot outline only (quick draft)</option></select></label>
+          <small>Full manuscript writes the story scene by scene, including spoken dialogue, visual asset notes and a duration-based word target. It takes more local AI passes than an outline.</small>
           <label>Animation type<select [(ngModel)]="brief.visualMode" (ngModelChange)="changeVisualMode()"><option value="cinematic">Cinematic / AI motion</option><option value="layered-2d">2D illustrated cutout animation</option></select></label>
           <small><a [routerLink]="['/channels',context.selectedChannelId(),'voice-studio']">Change channel animation and voice defaults</a> · {{brief.voice?.provider||'Configured voice provider'}}</small>
           <label>Visual style<textarea rows="2" [(ngModel)]="brief.style"></textarea></label>
@@ -77,7 +79,13 @@ interface Project {projectId:string;title:string;language:string;aspectRatio:str
               <label>Plot scene<select [(ngModel)]="sceneId">@for(s of ep.content['story']?.scenes||[];track s.id){<option [value]="s.id">{{s.id}} — {{s.title}} ({{s.durationSeconds}}s)</option>}</select></label>
               <div class="actions"><button class="primary" (click)="generate(false)" [disabled]="busy()||dirty()||!sceneId">{{selectedStep().action}}</button><button class="secondary" (click)="generate(true)" [disabled]="busy()||dirty()">Generate remaining scenes</button></div>
               <small>{{(ep.content[stage()]||[]).length}} / {{ep.content['story']?.scenes?.length||0}} scenes drafted. Each scene is saved separately.</small>
-            }@else{<button class="primary" (click)="generate(false)" [disabled]="busy()||dirty()">{{selectedStep().action}} with AI</button>}
+            }@else{
+              @if(stage()==='story'&&ep.brief.storyMode==='full-manuscript'&&ep.content['story']){
+                <small>{{manuscriptProgress()}} / {{ep.content['story'].scenes.length}} complete story passages saved.</small>
+                <button class="primary" (click)="generate(true)" [disabled]="busy()||dirty()||manuscriptProgress()===ep.content['story'].scenes.length">Write remaining story passages</button>
+                <button class="secondary" [disabled]="busy()||dirty()" (click)="generate(false)">Regenerate outline and story</button>
+              }@else{<button class="primary" (click)="generate(false)" [disabled]="busy()||dirty()">{{selectedStep().action}} with AI</button>}
+            }
             @if(draft()===null){<button class="secondary" [disabled]="busy()" (click)="blank()">Enter manually</button>}
           }@else{
             <div class="notice">Approved. Changing this step requires reviewing its dependent steps again.</div>
@@ -88,6 +96,13 @@ interface Project {projectId:string;title:string;language:string;aspectRatio:str
           @if(stage()==='screenplay'||stage()==='shots'){
             <details><summary>Reference IDs from the approved bibles</summary><div class="ids">@for(c of ep.content['characters']||[];track c.id){<span>{{c.id}} · {{c.name}}</span>}@for(e of ep.content['environments']||[];track e.id){<span>{{e.id}} · {{e.name}}</span>}</div></details>
           }
+          @if(stage()==='story'&&draft()?.scenes?.[0]?.manuscript){<details class="advanced" open><summary>Read complete manuscript · {{manuscriptWords()}} spoken words</summary>
+            @for(scene of draft().scenes;track scene.id){<h3>{{scene.title}} · {{scene.durationSeconds}}s</h3>@for(part of scene.manuscript||[];track $index){<p><strong>{{part.speaker==='narrator'?'Narrator':part.speaker}}:</strong> {{part.text}}</p>}}
+          </details><p>Edit story passages and asset notes below. The screenplay will preserve the approved spoken lines.</p>
+          <details class="advanced"><summary>Complete visual asset inventory</summary>
+            @for(kind of ['characters','locations','objects','entities'];track kind){<h3>{{kind==='entities'?'Supernatural elements':kind}}</h3>
+              @for(asset of inventory(kind);track asset.name){<p><strong>{{asset.name}}</strong> — {{asset.description}}</p>}@empty{<p>None identified.</p>}
+            }</details>}
           <episode-editor [field]="stage()==='shots'?'shotGroups':stage()" [value]="draft()" [readonly]="busy()||!!ep.handoffScriptId||(ep.approvedStages.includes(stage())&&!editingApproved())" (changed)="dirty.set(true)"/>
           @if(!ep.handoffScriptId){
             @if(!ep.approvedStages.includes(stage())&&(stage()==='story'||stage()==='screenplay'||stage()==='shots')){<div class="notice">{{reviewInstruction()}}</div>}
@@ -177,17 +192,20 @@ export class EpisodePageComponent{
   readonly stageBlocked=computed(()=>this.stageIssues().some(i=>i.severity==='blocker'));
   readonly hasBlockers=computed(()=>(this.plan()?.creativeIssues??[]).some(i=>i.severity==='blocker'));
   isHindi(){return /^hi(?:[-_]|$)|^hindi$/i.test(this.project()?.language??'')}
+  inventory(kind:string):{name:string;description:string}[]{const entries=(this.draft()?.scenes??[]).flatMap((s:any)=>s.assets?.[kind]??[]) as {name:string;description:string}[];return [...new Map(entries.map(e=>[e.name.normalize('NFC').trim().toLowerCase(),e])).values()]}
+  manuscriptProgress(){return (this.plan()?.content['story']?.scenes??[]).filter((s:any)=>s.manuscript?.length&&s.assets).length}
+  manuscriptWords(){return (this.draft()?.scenes??[]).flatMap((s:any)=>s.manuscript??[]).reduce((n:number,p:any)=>n+String(p.text).trim().split(/\s+/u).filter(Boolean).length,0)}
   reviewInstruction(){return this.stage()==='story'?'Read the complete story. Confirm the opening, cause and effect, distinct events, ending and understandable language.':this.stage()==='screenplay'?'Read every scene aloud: natural Hindi, clear meaning, appropriate pacing and coherent dialogue.':'Review every shot: a specific visual action, varied framing, correct cast, continuity and feasible local animation.'}
   startPilot(){if(!this.project()||this.plan()||!this.isHindi())return;void this.action('Loading the 45-second cinematic test pilot…',()=>this.post('/pilot',{visualMode:this.brief.visualMode,...(this.brief.voice?{voice:this.brief.voice}:{})}),plan=>this.apply(plan));}
   direction='';sceneId='';importText='';private generation=0;readonly library=signal<{id:string;label:string}[]>([]);libraryChoice:Record<string,string>={};
-  brief:{premise:string;genre:string;durationSeconds:number;style:string;visualMode:'cinematic'|'layered-2d';voice?:StudioVoice}={visualMode:'cinematic',premise:'',genre:'Psychological horror',durationSeconds:60,style:'Cinematic Indian atmosphere, realistic illustrated characters, natural lighting, no text'};
+  brief:{premise:string;genre:string;durationSeconds:number;style:string;storyMode:'outline'|'full-manuscript';visualMode:'cinematic'|'layered-2d';voice?:StudioVoice}={storyMode:'full-manuscript',visualMode:'cinematic',premise:'',genre:'Psychological horror',durationSeconds:60,style:'Cinematic Indian atmosphere, realistic illustrated characters, natural lighting, no text'};
   changeVisualMode(){this.brief.style=this.brief.visualMode==='layered-2d'?'2D hand-drawn Indian horror illustration, matte ink outlines, painted backgrounds, dark indigo and amber palette, no text':'Cinematic Indian atmosphere, realistic illustrated characters, natural lighting, no text'}
   constructor(){effect(()=>{const channel=this.context.selectedChannelId(),id=this.projectId();const token=++this.generation;this.project.set(null);this.plan.set(null);this.library.set([]);this.libraryChoice={};this.error.set('');this.message.set('');this.busy.set(false);if(channel&&id)void this.load(token)})}
   private url(){return 'http://localhost:3000/api/v1/channels/'+this.context.selectedChannelId()+'/video-projects/'+this.projectId()+'/episode'}
   private async load(token=this.generation){
     try{const p=await firstValueFrom(this.http.get<Project>(this.url(),{withCredentials:true}));if(token!==this.generation)return;
       this.project.set(p);this.plan.set(p.plan);this.projectContext.select(this.context.selectedChannelId()!,p.projectId,p.title);
-      this.brief.visualMode=p.studioDefaults?.visualMode??'cinematic';this.brief.voice=p.studioDefaults?.voice;this.changeVisualMode();this.brief.premise=p.title;this.brief.durationSeconds=p.targetDuration||60;this.select(stages.find(s=>!p.plan?.approvedStages.includes(s.id))?.id??'shots',true);
+      this.brief.visualMode=p.studioDefaults?.visualMode??'cinematic';this.brief.voice=p.studioDefaults?.voice;this.changeVisualMode();this.brief.premise=p.ideaPremise||p.title;this.brief.storyMode='full-manuscript';this.brief.durationSeconds=p.targetDuration||60;this.select(stages.find(s=>!p.plan?.approvedStages.includes(s.id))?.id??'shots',true);
     }catch(e){if(token===this.generation)this.error.set(this.err(e))}
   }
   reload(){if(this.dirty()&&!window.confirm('Discard unsaved changes and refresh?'))return;void this.load()}
@@ -208,8 +226,34 @@ export class EpisodePageComponent{
   private hasDependentDrafts(stage:Stage){const p=this.plan();return stages.slice(stages.findIndex(s=>s.id===stage)+1).some(s=>p?.content[s.id]!==undefined)}
   save(){const p=this.plan();if(!p)return;if(!this.editingApproved()&&this.hasDependentDrafts(this.stage())&&!window.confirm('Saving changes to this step removes the dependent drafts, including any preloaded pilot steps. Continue?'))return;void this.action('Saving your edits…',()=>this.post('/stages/'+this.stage()+'/save',{revision:p.revision,data:this.draft(),resetLater:this.editingApproved()}),v=>this.apply(v))}
   approve(){const p=this.plan();if(!p||this.stageBlocked())return;if(['story','screenplay','shots'].includes(this.stage())&&!window.confirm(this.reviewInstruction()+' Confirm you have reviewed the entire step?'))return;void this.action('Approving this step…',()=>this.post('/stages/'+this.stage()+'/approve',{revision:p.revision}),v=>{this.plan.set(v);this.select(stages.find(s=>!v.approvedStages.includes(s.id))?.id??this.stage(),true)})}
-  generate(all:boolean){const p=this.plan();if(!p)return;const stage=this.stage(),token=this.generation;if(this.hasDependentDrafts(stage)&&!window.confirm('Generating this step again removes its dependent drafts. If you loaded the test pilot, review the existing draft instead. Continue?'))return;const sceneIds=(stage==='screenplay'||stage==='shots')?(all?(p.content['story']?.scenes||[]).filter((s:any)=>!(p.content[stage]||[]).some((v:any)=>v.sceneId===s.id)).map((s:any)=>s.id):[this.sceneId]):[undefined];
-    void this.action('Generating a draft with the configured local AI model…',async()=>{let current=p;for(const id of sceneIds){if(token!==this.generation)return current;this.message.set(id?(stage==='shots'?'Planning '+id+' in small shot groups. This may take several minutes; only the complete scene is saved.':'Generating '+id+'… Completed work is saved.'):stage==='story'?'Generating story foundation, ordered outline and small scene groups. Long episodes can take several minutes; no partial draft is saved.':'Generating draft…');current=await this.post('/stages/'+stage+'/generate',{revision:current.revision,sceneId:id,instructions:this.direction});if(token===this.generation)this.apply(current)}return current},v=>this.apply(v))}
+  generate(all:boolean){
+    const p=this.plan();if(!p)return;const stage=this.stage(),token=this.generation;
+    if((this.hasDependentDrafts(stage)||(stage==='story'&&!all&&this.manuscriptProgress()>0))&&!window.confirm('Regenerating this step removes its dependent drafts or previously written passages. Continue?'))return;
+    const sceneIds=(stage==='screenplay'||stage==='shots')?(all?(p.content['story']?.scenes||[]).filter((s:any)=>!(p.content[stage]||[]).some((v:any)=>v.sceneId===s.id)).map((s:any)=>s.id):[this.sceneId]):[undefined];
+    void this.action('Generating a draft with the configured local AI model…',async()=>{
+      let current=p;
+      if(stage==='story'&&p.brief.storyMode==='full-manuscript'){
+        if(!all||!p.content['story']){
+          this.message.set('Developing the foundation, clues and ordered plot. The outline is saved before writing passages.');
+          current=await this.post('/stages/story/generate',{revision:current.revision,instructions:this.direction});
+          if(token!==this.generation)return current;this.apply(current);
+        }
+        const scenes=current.content['story']?.scenes??[];
+        for(const scene of scenes.filter((s:any)=>!s.manuscript?.length||!s.assets)){
+          if(token!==this.generation)return current;
+          this.message.set('Writing full story passage '+scene.id+' · '+scene.title+'. Completed passages are saved.');
+          current=await this.post('/stages/story/generate',{revision:current.revision,sceneId:scene.id,instructions:this.direction});
+          if(token===this.generation)this.apply(current);
+        }
+        return current;
+      }
+      for(const id of sceneIds){
+        if(token!==this.generation)return current;
+        this.message.set(id?(stage==='shots'?'Planning '+id+' in small shot groups. Only the complete scene is saved.':'Generating '+id+'… Completed work is saved.'):stage==='story'?'Generating story foundation and ordered plot in small groups.':'Generating draft…');
+        current=await this.post('/stages/'+stage+'/generate',{revision:current.revision,sceneId:id,instructions:this.direction});if(token===this.generation)this.apply(current);
+      }return current;
+    },v=>this.apply(v));
+  }
   async loadLibrary(){const token=this.generation,ch=this.context.selectedChannelId();if(!ch)return;try{const data=await firstValueFrom(this.http.get<any[]>('http://localhost:3000/api/v1/channels/'+ch+'/characters',{withCredentials:true}));if(token!==this.generation)return;this.library.set(data.flatMap(c=>c.versions.filter((v:any)=>v.approved&&(this.plan()?.brief.visualMode==='layered-2d'?v.assets.some((a:any)=>a.kind==='reference'&&a.metadata?.visualMode==='layered-2d'):v.assets.some((a:any)=>a.kind==='sheet')&&v.assets.filter((a:any)=>['three-quarter','profile','back','fear','anger','pose'].includes(a.kind)&&a.metadata?.review==='APPROVED'&&a.metadata?.sourceWardrobeId===v.assets.find((r:any)=>r.kind==='front')?.id&&!!a.metadata?.sourceWardrobeId).length===6)).map((v:any)=>({id:v.id,label:c.name+' · v'+v.version}))));}catch(e){if(token===this.generation)this.error.set(this.err(e))}}
   useLibrary(id:string){const p=this.plan(),versionId=this.libraryChoice[id];if(!p||!versionId||this.dirty())return;const resetLater=p.approvedStages.includes('characters');if((resetLater||this.hasDependentDrafts('characters'))&&!window.confirm('Linking a character changes the cast and removes later drafts and approvals, including preloaded pilot steps. Upload a matching reference image instead to preserve the pilot. Continue?'))return;void this.action('Linking the approved sheet…',()=>this.post('/characters/use-library',{revision:p.revision,characterId:id,versionId,resetLater}),v=>this.apply(v))}
   refKey(id:string){return (this.stage()==='characters'?'character:':'environment:')+id}

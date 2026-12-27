@@ -50,7 +50,7 @@ describe('native research skill flow',()=>{
     const ollama={generate:jest.fn().mockResolvedValue({text:JSON.stringify({ideas:Array.from({length:6},(_,i)=>({...idea,title:idea.title+' '+i}))})})};
     const models={resolve:jest.fn().mockResolvedValue('local-model')};
     const service=new ResearchService(prisma as never,ollama as never,models as never);
-    await expect(service.createResearch('owner','channel',{prompt:'Original Hindi paranormal stories',useYoutubeEvidence:false})).resolves.toMatchObject({status:'COMPLETED'});
+    await expect(service.createResearch('owner','channel',{prompt:'Original Hindi paranormal stories',useYoutubeEvidence:false,mode:'standard'})).resolves.toMatchObject({status:'COMPLETED'});
     expect(prisma.projectPublication.findMany).toHaveBeenCalledWith(expect.objectContaining({where:expect.objectContaining({project:{ownerId:'owner',channelId:'channel'}})}));
     expect(ollama.generate).toHaveBeenCalledWith(expect.objectContaining({prompt:expect.stringContaining('Own-channel observed performance')}));
     expect(ollama.generate.mock.calls[0][0].prompt).toContain('No live YouTube evidence');
