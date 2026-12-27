@@ -430,3 +430,6 @@ setup, automated checks and the first 30-second pilot.
 
 ### Layered 2D animation & expressive Hindi voice
 See [Layered 2D & Voice Studio](docs/Layered2DVoiceStudio.md) for channel-level setup, the optional local Indic Parler model, reviewable cutout composition and pilot testing. The existing cinematic pipeline remains available.
+
+### Situation-aware music
+See [Adaptive background music](docs/AdaptiveMusic.md) for an opt-in local score that follows the storyboard mood, supports registered authorized music files, previews each mood and ducks during dialogue.

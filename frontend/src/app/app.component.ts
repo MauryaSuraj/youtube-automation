@@ -152,7 +152,7 @@ export class AppComponent implements OnInit {
   readonly workspaceId=computed(()=>{const path=this.currentUrl().split('?')[0].split('/');return path[1]==='channels'&&path[2]&&this.context.channels().some(c=>c.id===path[2])?path[2]:'';});
   readonly navGroups=[
     {label:'PLAN',items:[{path:'dashboard',label:'Overview',icon:'⌂'},{path:'research',label:'Research & Ideas',icon:'◎'},{path:'calendar',label:'Content Calendar',icon:'▣'}]},
-    {label:'CREATE',items:[{path:'video-projects',label:'Video Projects',icon:'▤'},{path:'studio',label:'Script Studio',icon:'✦'},{path:'characters',label:'Character Studio',icon:'♟'},{path:'voice-studio',label:'Animation & Voice',icon:'♫'},{path:'media',label:'Media Library',icon:'▧'},{path:'production',label:'Render Studio',icon:'▶'},{path:'render-settings',label:'Editing Preferences',icon:'◉'}]},
+    {label:'CREATE',items:[{path:'video-projects',label:'Video Projects',icon:'▤'},{path:'studio',label:'Script Studio',icon:'✦'},{path:'characters',label:'Character Studio',icon:'♟'},{path:'voice-studio',label:'Animation & Voice',icon:'♫'},{path:'media',label:'Media Library',icon:'▧'},{path:'production',label:'Render Studio',icon:'▶'},{path:'render-settings',label:'Music & Editing',icon:'◉'}]},
     {label:'REVIEW & PUBLISH',items:[{path:'approvals',label:'Approvals',icon:'✓'},{path:'publishing',label:'SEO & Publishing',icon:'↗'},{path:'analytics',label:'Analytics',icon:'▥'},{path:'automation',label:'Automation',icon:'⚡'}]},
   ];
   closeMobile(){if(window.innerWidth<=700)this.menuOpen.set(false)}

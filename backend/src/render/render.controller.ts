@@ -16,6 +16,11 @@ export class RenderController {
 
   @Get('channels/:channelId/render-settings')
   settings(@CurrentUser() user:AuthenticatedUser,@Param('channelId') channelId:string){return this.render.editingSettings(user.id,channelId);}
+  @Get('channels/:channelId/render-settings/music-preview/:mood')
+  async musicPreview(@CurrentUser() user:AuthenticatedUser,@Param('channelId') channelId:string,@Param('mood') mood:string,@Res() response:Response){
+    const audio=await this.render.previewMusic(user.id,channelId,mood);
+    response.setHeader('Cache-Control','no-store');response.type('audio/wav').send(audio);
+  }
   @Post('channels/:channelId/render-settings')
   saveSettings(@CurrentUser() user:AuthenticatedUser,@Param('channelId') channelId:string,@Body() body:unknown){return this.render.saveEditing(user.id,channelId,body);}
 

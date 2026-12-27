@@ -19,7 +19,8 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { isApprovedAsset, isHumanApprovedAsset, requireApprovedScript, sceneRevision } from '../common/production-prerequisites';
 import { renderVisualStory, probeSceneVideo } from '../media/scene-video';
-import { audioLibrary,captionCues,defaultEditing,EditingConfigSchema,EditingSnapshot,EditingSnapshotSchema,freezeEditing,mixEditingAudio } from './editing';
+import { resolveMusicMood,ResolvedMood,ScoreMoodSchema,SCORE_MOODS } from './adaptive-music';
+import { hasEditingAudio,previewMood,audioLibrary,captionCues,defaultEditing,EditingConfigSchema,EditingSnapshot,EditingSnapshotSchema,freezeEditing,mixEditingAudio } from './editing';
 import { RenderManifest, selectRenderManifest } from './render-manifest';
 import { requiredMediaKinds } from '../common/visual-story';
 import { QueueDispatchService } from '../queue/queue-dispatch.service';
@@ -42,6 +43,8 @@ type TimelineScene = {
   subtitleText: string;
   captionCues?:ReturnType<typeof captionCues>;
   audioDuration?:number;
+  musicMood?:ResolvedMood;
+  musicSource?:string;
   cameraDirection?:string|null;
   cinematicClipDuration?:number;
   cues?:Array<{path:string;offsetSeconds:number;duration:number}>;
@@ -89,7 +92,13 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
     const channel=await this.prisma.channel.findFirst({where:{ownerId,id:channelId},include:{settings:true}});
     if(!channel)throw new NotFoundException('Channel not found');
     const config=(channel.settings?.aiPromptConfig as {renderEditing?:unknown}|null)?.renderEditing;
-    return {config:EditingConfigSchema.parse(config??{}),tracks:await audioLibrary()};
+    return {config:EditingConfigSchema.parse(config??{}),tracks:await audioLibrary(),musicMoods:SCORE_MOODS};
+  }
+  async previewMusic(ownerId:string,channelId:string,mood:unknown){
+    const settings=await this.editingSettings(ownerId,channelId);
+    const parsed=ScoreMoodSchema.safeParse(mood);
+    if(!parsed.success)throw new ConflictException('Unknown music mood');
+    return previewMood(parsed.data,settings.config);
   }
   async saveEditing(ownerId:string,channelId:string,body:unknown){
     const parsed=EditingConfigSchema.safeParse(body);
@@ -613,6 +622,10 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
         const matches = (asset: { id: string; metadata: Prisma.JsonValue }, kind: string) =>
           (!manifest || frozen?.assets.some(item => item.kind === kind && item.id === asset.id)) &&
           (isGuidedEpisode(script.content)?isHumanApprovedAsset:isApprovedAsset)(asset.metadata, script.version, revision);
+        const shot=episodeShot(script.content,scene.id);
+        const musicMood=editing.config.musicMode==='adaptive'?resolveMusicMood({musicMood:shot?.musicMood,emotion:shot?.emotion,action:shot?.action,
+          sceneTitle:scene.sceneTitle,narration:scene.narration,visualDescription:scene.visualDescription}):undefined;
+        const musicInfo=musicMood?{musicMood,musicSource:musicMood==='silence'?'silence':editing.config.moodTracks[musicMood]??'Local ambient score'}:{};
         if (visualStory) {
           const videoAssets = await this.prisma.mediaAsset.findMany({
             where: { ownerId: payload.ownerId, channelId: payload.channelId, scriptId: project.scriptId,
@@ -631,7 +644,7 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
           }
           await probeSceneVideo(destination, scene.durationSeconds);
           timeline.push({ sceneNumber: scene.sceneNumber, sceneId: scene.id, revision,
-            sceneTitle: scene.sceneTitle, durationSeconds: scene.durationSeconds, narration: '', subtitleText: '',
+            sceneTitle: scene.sceneTitle, durationSeconds: scene.durationSeconds, narration: '', subtitleText: '',...musicInfo,
             videoPath: 'videos/' + videoName, videoAssetId: video.id });
           continue;
         }
@@ -682,7 +695,7 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
           if(expected&&createHash('sha256').update(await fs.readFile(copy)).digest('hex')!==expected)throw new Error('Approved media changed on disk; regenerate and review');
         }
 
-        const cinematic=episodeShot(script.content,scene.id);
+        const cinematic=shot;
         let cinematicClip:{videoPath:string;videoAssetId:string;cinematicClipDuration:number}|undefined;
         if(isClipEngine(cinematic?.engine)){
           const clips=await this.prisma.mediaAsset.findMany({where:{ownerId:payload.ownerId,channelId:payload.channelId,scriptId:project.scriptId,sceneId:scene.id,kind:'SCENE_VIDEO',status:'READY'},orderBy:[{createdAt:'desc'},{id:'desc'}]});
@@ -708,7 +721,7 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
           revision,
           sceneTitle: scene.sceneTitle,
           ...(cinematic?{cameraDirection:scene.cameraDirection,cues}:{}),
-          ...cinematicClip,
+          ...cinematicClip,...musicInfo,
           durationSeconds: Math.max(scene.durationSeconds, Math.ceil(audioDuration)),
           narration: scene.narration,
           subtitleText: scene.subtitleText ?? scene.narration,
@@ -734,7 +747,7 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
         async(done,total)=>this.updateProgress(job,attempt!,20+Math.floor(60*done/total)));
       await this.updateProgress(job, attempt, 85);
 
-      if(editing.config.music||editing.config.cue)await mixEditingAudio(assembledPath,mp4Path,timeline,!visualStory,editing);
+      if(hasEditingAudio(editing.config,timeline.length))await mixEditingAudio(assembledPath,mp4Path,timeline,!visualStory,editing);
       else await this.runFfmpeg(['-y','-i',assembledPath,'-c','copy','-movflags','+faststart',mp4Path]);
 
       await fs.rm(assembledPath,{force:true});
@@ -750,9 +763,10 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
       ]);
       const quality = this.evaluateQuality(
         ffprobe, project.width, project.height, project.fps,
-        timeline.reduce((total, scene) => total + scene.durationSeconds, 0), !visualStory||!!editing.config.music||!!(editing.config.cue&&timeline.length>1),
+        timeline.reduce((total, scene) => total + scene.durationSeconds, 0), !visualStory||hasEditingAudio(editing.config,timeline.length),
       );
       quality.details.renderEngine=renderEngine;
+      if(editing.config.musicMode==='adaptive')quality.details.musicMode='adaptive';
       if (!quality.passed) throw new Error('Rendered video failed quality checks');
 
       const thumbnailPath = path.join(outputDir, 'thumbnail.jpg');

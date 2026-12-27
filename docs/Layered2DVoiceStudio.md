@@ -51,3 +51,7 @@ When an automated research run uses a narrated channel with layered 2D defaults,
 - CPU compositor test with synthetic approved PNG/green-screen fixtures, decodable H.264 clips, source hash checks, cancellation and mouth animation prerequisites; no actual AI model/voice output is mocked as quality evidence.
 - Preview a real Hindi recording on the laptop, review one genuine generated background and cutout, then render a 15–30 second portion or the preloaded 45-second pilot. Confirm stability and acceptable voice before developing/publishing full episodes.
 - Docker engine, Hugging Face downloads, Indic Parler real inference and ComfyUI are not exercised by the repository unit tests. Do not claim production-quality output until these are manually accepted.
+
+## Situation-aware background score
+
+Before the preview render, optionally enable **Music & Editing → Automatic — match the scene mood** in the channel workspace. The storyboard supports a music mood per shot and an explicit silence option. See [Adaptive background music](AdaptiveMusic.md) for the local scoring engine, authorized-track mapping, sample preview, automatic dialogue ducking and acceptance tests.

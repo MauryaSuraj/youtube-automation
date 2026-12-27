@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { MusicMoodSchema } from '../render/adaptive-music';
 import { LayeredPlanSchema } from './layered-shot';
 import { StudioVoiceSchema } from './voice-direction';
 import { SpeechSchema } from './speech';
@@ -9,7 +10,7 @@ const Meta = z.object({
   speech:SpeechSchema.optional(),layeredPlan:LayeredPlanSchema.optional(),voice:StudioVoiceSchema.optional(),
   characterView:z.enum(['auto','reference','front','three-quarter','profile','back','fear','anger','pose']).optional(),
   framing:z.enum(['wide','medium','close-up','detail','over-the-shoulder']).optional(),
-  action:z.string().optional(), emotion:z.string().optional(),
+  action:z.string().optional(), emotion:z.string().optional(),musicMood:MusicMoodSchema.optional(),
 });
 export type EpisodeShotMeta=z.infer<typeof Meta>;
 /** Only metadata written by the approved episode handoff is consumed. */
@@ -25,7 +26,7 @@ export function episodeShot(content:unknown, sceneId:string):EpisodeShotMeta|und
     for(const group of episode.shots){
       const shot=Array.isArray(group?.shots)?group.shots.find((s:unknown)=>s&&typeof s==='object'&&'id' in s&&s.id===result.data.id):undefined;
       if(shot){
-        const enriched=Meta.safeParse({...result.data,framing:shot.framing,action:shot.action,emotion:shot.emotion,characterView:shot.characterView});
+        const enriched=Meta.safeParse({...result.data,framing:shot.framing,action:shot.action,emotion:shot.emotion,characterView:shot.characterView,musicMood:shot.musicMood});
         if(enriched.success)return enriched.data;
       }
     }

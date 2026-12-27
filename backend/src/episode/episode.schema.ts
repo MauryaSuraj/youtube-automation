@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { MusicMoodSchema } from '../render/adaptive-music';
 import { VisualModeSchema,LayerLayoutsSchema,defaultLayouts,validateLayouts } from './layered-shot';
 import { StudioVoiceSchema,EmotionSchema,PaceSchema } from './voice-direction';
 import { VoiceModelSchema, assignSpeech } from './speech';
@@ -42,7 +43,7 @@ export const ScreenplaySceneSchema = z.object({
 export const ScreenplaySchema = z.array(ScreenplaySceneSchema).max(30);
 export const ShotSchema = z.object({
   id, durationSeconds: z.number().int().min(1).max(30), environmentId: id, characterIds: z.array(id).max(20),
-  action: text(), emotion: text(150), framing: z.enum(['wide','medium','close-up','detail','over-the-shoulder']),
+  action: text(), emotion: text(150), musicMood:MusicMoodSchema.optional(), framing: z.enum(['wide','medium','close-up','detail','over-the-shoulder']),
   characterView: z.enum(['auto','reference','front','three-quarter','profile','back','fear','anger','pose']).optional(),
   camera: z.enum(['static','slow-push','slow-pull','pan-left','pan-right']),
   imagePrompt: text(3000), motionPrompt: text(1500), narration: z.string().trim().max(3000),

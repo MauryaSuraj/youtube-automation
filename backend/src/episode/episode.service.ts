@@ -449,7 +449,7 @@ export class EpisodeService {
           characterIds:s.characterIds.map(id=>mapping.get(id)!.id),backgroundDescription:env.description,
           visualDescription:prompt,cameraDirection:s.camera,animationDirection:s.motionPrompt,
           soundEffects:json(s.soundCues),subtitleText:s.narration,imagePrompt:prompt,continuityNotes:s.continuity,
-          episodeShot:{id:s.id,plotSceneId:g.sceneId,engine:s.engine,environmentId:s.environmentId,reference:refs['environment:'+s.environmentId],characterVersionIds:s.characterIds.map(id=>mapping.get(id)!.versionId),characterView:s.characterView??'auto',framing:s.framing,action:s.action,emotion:s.emotion,speech:spoken,...(layeredPlan?{layeredPlan}:{}),...(brief.voice?{voice:brief.voice}:{})}};
+          episodeShot:{id:s.id,plotSceneId:g.sceneId,engine:s.engine,environmentId:s.environmentId,reference:refs['environment:'+s.environmentId],characterVersionIds:s.characterIds.map(id=>mapping.get(id)!.versionId),characterView:s.characterView??'auto',framing:s.framing,action:s.action,emotion:s.emotion,...(s.musicMood?{musicMood:s.musicMood}:{}),speech:spoken,...(layeredPlan?{layeredPlan}:{}),...(brief.voice?{voice:brief.voice}:{})}};
       })}).map((r,index)=>({...r,sceneNumber:index+1}));
       const snapshot={title:content.story!.title,language:brief.language,summary:content.story!.logline,episode:{projectId,revision:plan.revision,brief,story:content.story,characters:content.characters,environments:content.environments,screenplay:content.screenplay,shots:content.shots},
         scenes:rows.map(({ownerId:_o,channelId:_c,scriptId:_s,...r})=>r),qualityWarnings:['Episode canon and shot plan approved by creator; media quality still requires review.']};
