@@ -24,6 +24,10 @@ export class CreateResearchDto {
   @IsBoolean()
   useYoutubeEvidence?: boolean;
 
+  @IsOptional()
+  @IsBoolean()
+  incremental?: boolean;
+
   @IsString()
   @MinLength(3)
   @MaxLength(2000)

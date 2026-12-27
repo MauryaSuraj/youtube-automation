@@ -1,5 +1,6 @@
-import { NotFoundException } from '@nestjs/common';
+import { ConflictException, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { ResearchService } from './research.service';
+import { horrorFixture as idea } from './horror-ideas.fixture';
 
 describe('ResearchService', () => {
   it('rejects research when the channel belongs to another owner', async () => {
@@ -41,7 +42,7 @@ describe('native research skill flow',()=>{
       channel:{findFirst:jest.fn().mockResolvedValue({name:'Hindi Horror Stories',language:'hi',niche:'horror'})},
       channelCompetitor:{findMany:jest.fn().mockResolvedValue([])},
       projectPublication:{findMany:jest.fn().mockResolvedValue([feedback])},
-      researchRun:{create:jest.fn().mockResolvedValue({id:'run'}),update:jest.fn(),findUnique:jest.fn().mockResolvedValue({id:'run',status:'COMPLETED'})},
+      researchRun:{create:jest.fn().mockResolvedValue({id:'run'}),update:jest.fn(),findFirst:jest.fn().mockResolvedValue({id:'run',status:'COMPLETED',generationState:null})},
       researchSource:{createMany:jest.fn()},
       contentIdea:{create:jest.fn().mockResolvedValue({id:'idea'})},topicScore:{create:jest.fn()},keyword:{createMany:jest.fn()},
       $transaction:async(fn:any)=>fn(prisma),
@@ -59,4 +60,85 @@ describe('native research skill flow',()=>{
     expect(prisma.contentIdea.create).toHaveBeenCalledWith({data:expect.objectContaining({ownerId:'owner',channelId:'channel',isEstimate:true,language:'hi'})});
     expect(prisma.researchRun.update).toHaveBeenCalledWith(expect.objectContaining({data:expect.objectContaining({status:'COMPLETED'})}));
   });
+});
+
+describe('resumable horror concept research',()=>{
+ function setup(count=9){
+   let revision=0;
+   const run:any={id:'run',ownerId:'owner',channelId:'channel',status:'PENDING',modelName:'local',updatedAt:new Date(revision),sources:[],ideas:[],generationState:{version:1,context:'original user brief',language:'hi',selected:Array.from({length:count},(_,i)=>idea(i))}};
+   const update=(data:any)=>{Object.assign(run,structuredClone(data),{updatedAt:new Date(++revision)});return structuredClone(run)};
+   const matches=(where:any)=>Object.entries(where).every(([k,v])=>v!==null&&typeof (v as any)?.getTime==='function'?run[k].getTime()===(v as Date).getTime():run[k]===v);
+   const prisma:any={
+     channel:{findFirst:jest.fn().mockResolvedValue({id:'channel',name:'Hindi Horror Stories',niche:'horror',language:'hi'})},
+     channelCompetitor:{findMany:jest.fn().mockResolvedValue([])},projectPublication:{findMany:jest.fn().mockResolvedValue([])},
+     researchRun:{
+       create:jest.fn(async({data})=>update({...data,generationState:null})),
+       findFirst:jest.fn(async({where})=>matches(where)?structuredClone(run):null),
+       updateMany:jest.fn(async({where,data})=>matches(where)?(update(data),{count:1}):{count:0}),
+       update:jest.fn(async({data})=>update(data)),
+     },
+     contentIdea:{create:jest.fn(async({data})=>{const row={...data,id:'idea-'+run.ideas.length};run.ideas.push(row);return row})},
+     topicScore:{create:jest.fn()},keyword:{createMany:jest.fn()},
+     $transaction:async(fn:any)=>fn(prisma),
+   };
+   const generate=jest.fn();
+   const service=new ResearchService(prisma as never,{generate} as never,{resolve:jest.fn().mockResolvedValue('local')} as never);
+   return {run,prisma,generate,service};
+ }
+ it('starts incremental runs without holding the initial HTTP request for inference',async()=>{
+   const {service,generate,run}=setup(0);
+   const initial=await service.createResearch('owner','channel',{prompt:'Original psychological horror',mode:'detailed-horror',incremental:true});
+   expect(initial.progress).toEqual({completed:0,total:15,resumable:true});
+   expect(generate).not.toHaveBeenCalled();expect(run.status).toBe('PENDING');
+   generate.mockResolvedValueOnce({text:JSON.stringify({ideas:[idea(0)]}),doneReason:'stop'});
+   const next=await service.continueResearch('owner','channel','run');
+   expect(next.progress?.completed).toBe(1);
+ });
+ it('keeps synchronous research compatible with channel automation',async()=>{
+   const {service,generate,prisma}=setup(0);
+   for(let n=0;n<15;n++)generate.mockResolvedValueOnce({text:JSON.stringify({ideas:[idea(n)]}),doneReason:'stop'});
+   const result=await service.createResearch('owner','channel',{prompt:'Original psychological horror',mode:'detailed-horror'});
+   expect(result.status).toBe('COMPLETED');expect(result.ideas).toHaveLength(15);
+   expect(generate).toHaveBeenCalledTimes(15);expect(prisma.contentIdea.create).toHaveBeenCalledTimes(15);
+ });
+ it('retains nine concepts after both truncated attempts and resumes exactly once per remaining concept',async()=>{
+   const {run,prisma,generate,service}=setup();
+   generate.mockResolvedValueOnce({text:'{"ideas":[',doneReason:'length'}).mockResolvedValueOnce({text:'{"ideas":[',doneReason:'length'});
+   await expect(service.continueResearch('owner','channel','run')).rejects.toThrow('Concept 10 of 15');
+   expect(run.status).toBe('FAILED');expect(run.generationState.selected).toHaveLength(9);
+   expect(prisma.contentIdea.create).not.toHaveBeenCalled();
+   for(let n=9;n<15;n++){
+     generate.mockResolvedValueOnce({text:JSON.stringify({ideas:[idea(n)]}),doneReason:'stop'});
+     const result=await service.continueResearch('owner','channel','run');
+     expect(result.progress?.completed).toBe(n+1);expect(result).not.toHaveProperty('generationState');
+   }
+   expect(run.status).toBe('PENDING');expect(run.generationState.selected).toHaveLength(15);
+   await service.continueResearch('owner','channel','run');
+   expect(run.status).toBe('COMPLETED');expect(prisma.contentIdea.create).toHaveBeenCalledTimes(15);
+   expect(run.ideas[0].rationale).toContain('Rank 1 of 15');
+   await service.continueResearch('owner','channel','run');
+   expect(generate).toHaveBeenCalledTimes(8);expect(prisma.contentIdea.create).toHaveBeenCalledTimes(15);
+ });
+ it('prevents another owner and concurrent requests from writing the same checkpoint',async()=>{
+   const {run,prisma,generate,service}=setup();
+   await expect(service.continueResearch('other','channel','run')).rejects.toBeInstanceOf(NotFoundException);
+   run.status='RUNNING';
+   await expect(service.continueResearch('owner','channel','run')).rejects.toBeInstanceOf(ConflictException);
+   expect(generate).not.toHaveBeenCalled();expect(prisma.researchRun.updateMany).not.toHaveBeenCalled();
+   run.status='PENDING';prisma.researchRun.updateMany.mockResolvedValueOnce({count:0});
+   await expect(service.continueResearch('owner','channel','run')).rejects.toBeInstanceOf(ConflictException);
+   expect(generate).not.toHaveBeenCalled();
+ });
+ it('keeps the checkpoint and preserves service-unavailable status after a GPU error',async()=>{
+   const {run,generate,service}=setup();
+   generate.mockRejectedValueOnce(new ServiceUnavailableException('GPU reservation uncertain'));
+   await expect(service.continueResearch('owner','channel','run')).rejects.toBeInstanceOf(ServiceUnavailableException);
+   expect(run.status).toBe('FAILED');expect(run.generationState.selected).toHaveLength(9);expect(generate).toHaveBeenCalledTimes(1);
+ });
+ it('does not regenerate a saved final concept if ranking must be retried',async()=>{
+   const {run,generate,service,prisma}=setup(15);
+   run.status='FAILED';
+   await service.continueResearch('owner','channel','run');
+   expect(prisma.contentIdea.create).toHaveBeenCalledTimes(15);expect(generate).not.toHaveBeenCalled();expect(run.status).toBe('COMPLETED');
+ });
 });

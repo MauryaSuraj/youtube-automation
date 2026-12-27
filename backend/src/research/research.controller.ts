@@ -57,6 +57,15 @@ export class ResearchController {
     return this.research.createResearch(user.id, channelId, dto);
   }
 
+  @Post('channels/:channelId/research/:runId/continue')
+  continueResearch(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('channelId') channelId: string,
+    @Param('runId') runId: string,
+  ) {
+    return this.research.continueResearch(user.id, channelId, runId);
+  }
+
   @Get('channels/:channelId/research')
   researchRuns(
     @CurrentUser() user: AuthenticatedUser,

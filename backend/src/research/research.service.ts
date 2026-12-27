@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   NotFoundException,
   ServiceUnavailableException,
@@ -15,7 +16,7 @@ import { ResearchIdeaResult, ResearchIdeaSchema } from './research.schema';
 import { collectYoutubeEvidence } from './youtube-evidence';
 import { performanceEvidence } from '../publishing/performance-evidence';
 import { ModelRegistryService } from '../ai/model-registry.service';
-import { generateHorrorIdeas,horrorIdeaScore } from './horror-ideas';
+import { generateHorrorIdea,rankHorrorIdeas,HorrorCheckpoint,HORROR_IDEA_COUNT,horrorIdeaScore } from './horror-ideas';
 
 @Injectable()
 export class ResearchService {
@@ -124,11 +125,20 @@ export class ResearchService {
       'JSON shape: {"ideas":[{"title":"...","description":"...","rationale":"...","productionComplexity":3,"relevance":80,"demand":70,"feasibility":75,"freshness":65,"keywords":["..."]}]}',
     ].join('\n');
 
+    let checkpointInitialized=false;
     try {
       const detailed=dto.mode==='detailed-horror'||(!dto.mode&&/horror|भूत|डर|हॉरर/i.test([channel.niche,channel.subNiche].join(' ')));
-      const parsed = detailed
-        ? await generateHorrorIdeas(this.ollama,modelName,prompt.split('\nProduce 6 to 10 original topic ideas.')[0],channel.language)
-        : await this.ollama.generate({
+      if(detailed){
+        const checkpoint:HorrorCheckpoint={version:1,context:prompt.split('\nProduce 6 to 10 original topic ideas.')[0].replace('All score values are AI estimates from 0 to 100 and must be clearly treated as estimates.','All scores are AI editorial estimates; use the single-concept schema scoring scale.'),language:channel.language,selected:[]};
+        await this.prisma.researchRun.update({where:{id:run.id},data:{status:'PENDING',generationState:checkpoint}});
+        checkpointInitialized=true;
+        if(dto.incremental)return this.readResearchRun(ownerId,channelId,run.id);
+        // Preserve the synchronous service contract for native channel automation.
+        let current=await this.continueResearch(ownerId,channelId,run.id);
+        while(current.status==='PENDING')current=await this.continueResearch(ownerId,channelId,run.id);
+        return current;
+      }
+      const parsed = await this.ollama.generate({
         model: modelName,
         prompt,
         temperature: 0.35,
@@ -172,32 +182,75 @@ export class ResearchService {
           required: ['ideas'],
         },
       }).then(result=>this.parseResearchJson(result.text));
-      await this.persistIdeas(ownerId, channelId, run.id, channel.language, parsed,detailed);
-      return this.prisma.researchRun.findUnique({
-        where: { id: run.id },
-        include: {
-          sources: true,
-          ideas: {
-            include: { scores: true, keywords: true },
-            orderBy: { estimatedScore: 'desc' },
-          },
-        },
-      });
+      await this.persistIdeas(ownerId, channelId, run.id, channel.language, parsed,false);
+      return this.readResearchRun(ownerId,channelId,run.id);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Research generation failed';
-      await this.prisma.researchRun.update({
-        where: { id: run.id },
+      if(!checkpointInitialized)await this.prisma.researchRun.updateMany({
+        where: { id: run.id, status: { in: ['RUNNING','PENDING'] } },
         data: { status: 'FAILED', errorMessage: message, completedAt: new Date() },
       });
       if (error instanceof BadRequestException) throw error;
-      if (error instanceof ServiceUnavailableException) throw error;
+      if (error instanceof ServiceUnavailableException || error instanceof ConflictException) throw error;
       throw new BadRequestException(message);
     }
   }
 
+  private runView<T extends {generationState: Prisma.JsonValue|null;status:string}>(run:T){
+    const {generationState,...visible}=run;
+    const checkpoint=HorrorCheckpoint.safeParse(generationState);
+    return {...visible, progress:checkpoint.success?{
+      completed:checkpoint.data.selected.length,total:HORROR_IDEA_COUNT,
+      resumable:run.status==='PENDING'||run.status==='FAILED',
+    }:null};
+  }
+
+  private async readResearchRun(ownerId:string,channelId:string,runId:string){
+    const run=await this.prisma.researchRun.findFirst({
+      where:{id:runId,ownerId,channelId},
+      include:{sources:true,ideas:{include:{scores:true,keywords:true},orderBy:{estimatedScore:'desc'}}},
+    });
+    if(!run)throw new NotFoundException('Research run not found');
+    return this.runView(run);
+  }
+
+  async continueResearch(ownerId:string,channelId:string,runId:string){
+    await this.ensureChannel(ownerId,channelId);
+    const run=await this.prisma.researchRun.findFirst({where:{id:runId,ownerId,channelId}});
+    if(!run)throw new NotFoundException('Research run not found');
+    if(run.status==='COMPLETED')return this.readResearchRun(ownerId,channelId,runId);
+    const parsed=HorrorCheckpoint.safeParse(run.generationState);
+    if(!parsed.success||!run.modelName)throw new BadRequestException('This research run has no saved checkpoint. Start a new detailed research run.');
+    if(run.status!=='PENDING'&&run.status!=='FAILED')throw new ConflictException('Research generation is already running. Refresh the page when the current concept finishes.');
+    // Compare status and revision, so concurrent tabs cannot claim the same concept.
+    const claim=await this.prisma.researchRun.updateMany({
+      where:{id:run.id,ownerId,channelId,status:run.status,updatedAt:run.updatedAt},
+      data:{status:'RUNNING',errorMessage:null,completedAt:null},
+    });
+    if(claim.count!==1)throw new ConflictException('Research run changed. Refresh before continuing.');
+    const checkpoint=parsed.data;
+    try{
+      if(checkpoint.selected.length<HORROR_IDEA_COUNT){
+        const idea=await generateHorrorIdea(this.ollama,run.modelName,checkpoint);
+        checkpoint.selected.push(idea);
+        // The final idea is checkpointed too, before the atomic ranking transaction.
+        await this.prisma.researchRun.update({where:{id:run.id},data:{generationState:checkpoint,status:'PENDING'}});
+      }else{
+        await this.persistIdeas(ownerId,channelId,run.id,checkpoint.language,rankHorrorIdeas(checkpoint.selected),true);
+      }
+    }catch(error){
+      const message=error instanceof Error?error.message:'Research generation failed';
+      await this.prisma.researchRun.updateMany({where:{id:run.id,status:'RUNNING'},data:{status:'FAILED',errorMessage:message,completedAt:new Date()}});
+      // Do not auto-retry or replace provider errors: an uncertain GPU reservation needs operator review.
+      if(error instanceof BadRequestException||error instanceof ServiceUnavailableException||error instanceof ConflictException)throw error;
+      throw new BadRequestException(message);
+    }
+    return this.readResearchRun(ownerId,channelId,runId);
+  }
+
   async runs(ownerId: string, channelId: string) {
     await this.ensureChannel(ownerId, channelId);
-    return this.prisma.researchRun.findMany({
+    const runs=await this.prisma.researchRun.findMany({
       where: { ownerId, channelId },
       include: {
         sources: true,
@@ -208,6 +261,7 @@ export class ResearchService {
       },
       orderBy: { createdAt: 'desc' },
     });
+    return runs.map(run=>this.runView(run));
   }
 
   async ideas(ownerId: string, channelId: string) {
