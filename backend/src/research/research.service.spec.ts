@@ -119,6 +119,31 @@ describe('resumable horror concept research',()=>{
    await service.continueResearch('owner','channel','run');
    expect(generate).toHaveBeenCalledTimes(8);expect(prisma.contentIdea.create).toHaveBeenCalledTimes(15);
  });
+ it('resumes a failed run at concept nine and saves a repaired title without regenerating prior ideas',async()=>{
+   const {run,prisma,generate,service}=setup(8);
+   run.status='FAILED';
+   const saved=structuredClone(run.generationState.selected);
+   const ninth={...idea(8),title:saved[0].title};
+   generate.mockResolvedValueOnce({text:JSON.stringify({ideas:[ninth]}),doneReason:'stop'});
+   const result=await service.continueResearch('owner','channel','run');
+   expect(result.progress).toEqual({completed:9,total:15,resumable:true});
+   expect(run.generationState.selected.slice(0,8)).toEqual(saved);
+   expect(run.generationState.selected[8]).toEqual({...idea(8),title:idea(8).hook.replace(/[।.!]+$/u,'')});
+   expect(generate).toHaveBeenCalledTimes(1);
+   expect(prisma.contentIdea.create).not.toHaveBeenCalled();
+ });
+ it('retains the checkpoint when plot retry attempts are exhausted, then resumes with a new concept',async()=>{
+   const {run,generate,service}=setup(8);
+   const saved=structuredClone(run.generationState.selected);
+   const duplicate={text:JSON.stringify({ideas:[idea(0)]}),doneReason:'stop'};
+   for(let n=0;n<4;n++)generate.mockResolvedValueOnce(duplicate);
+   await expect(service.continueResearch('owner','channel','run')).rejects.toThrow('Concept 9 of 15');
+   expect(run.status).toBe('FAILED');expect(run.generationState.selected).toEqual(saved);
+   generate.mockResolvedValueOnce({text:JSON.stringify({ideas:[idea(8)]}),doneReason:'stop'});
+   await expect(service.continueResearch('owner','channel','run')).resolves.toMatchObject({progress:{completed:9}});
+   expect(run.generationState.selected.slice(0,8)).toEqual(saved);
+   expect(generate).toHaveBeenCalledTimes(5);
+ });
  it('prevents another owner and concurrent requests from writing the same checkpoint',async()=>{
    const {run,prisma,generate,service}=setup();
    await expect(service.continueResearch('other','channel','run')).rejects.toBeInstanceOf(NotFoundException);
