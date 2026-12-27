@@ -16,7 +16,7 @@ import { ResearchIdeaResult, ResearchIdeaSchema } from './research.schema';
 import { collectYoutubeEvidence } from './youtube-evidence';
 import { performanceEvidence } from '../publishing/performance-evidence';
 import { ModelRegistryService } from '../ai/model-registry.service';
-import { generateHorrorIdea,rankHorrorIdeas,HorrorCheckpoint,HORROR_IDEA_COUNT,horrorIdeaScore } from './horror-ideas';
+import { generateHorrorIdea,rankHorrorIdeas,HorrorCheckpoint,HORROR_IDEA_COUNT,horrorIdeaScore,conceptLanguage,isHindi,horrorIdeaDescription,horrorIdeaRationale,savedHorrorQualityIssue } from './horror-ideas';
 
 @Injectable()
 export class ResearchService {
@@ -129,7 +129,22 @@ export class ResearchService {
     try {
       const detailed=dto.mode==='detailed-horror'||(!dto.mode&&/horror|भूत|डर|हॉरर/i.test([channel.niche,channel.subNiche].join(' ')));
       if(detailed){
-        const checkpoint:HorrorCheckpoint={version:1,context:prompt.split('\nProduce 6 to 10 original topic ideas.')[0].replace('All score values are AI estimates from 0 to 100 and must be clearly treated as estimates.','All scores are AI editorial estimates; use the single-concept schema scoring scale.'),language:channel.language,selected:[]};
+        // Keep the creative brief intact, with compact evidence separated from instructions.
+        const context=[
+          'Channel: '+channel.name,
+          'Final narration language: '+channel.language,
+          'Niche: '+[channel.niche,channel.subNiche].filter(Boolean).join(' / '),
+          'Audience: '+(channel.targetAudience??'General audience'),
+          'Format: '+(channel.contentFormat??'YouTube video'),
+          'Creator brief: '+dto.prompt,
+          evidence.length?'Observed YouTube snapshots (not predictions): '+JSON.stringify(evidence.map(s=>({title:s.title,metadata:s.metadata}))).slice(0,3000):'No live YouTube evidence; scores are editorial estimates only.',
+          feedback.length?'Own-channel observations: '+JSON.stringify(feedback).slice(0,1500):'No current own-channel performance evidence.',
+          competitors.length?'Tracked channels: '+JSON.stringify(competitors).slice(0,1000):'',
+          dto.sources?.length?'Manual source titles: '+dto.sources.map(s=>s.title||s.url||'source').join(', ').slice(0,500):'',
+        ].filter(Boolean).join('\n');
+        const planningLanguage=dto.conceptLanguage==='channel'?channel.language:
+          dto.conceptLanguage==='english'||isHindi(channel.language)?'en':channel.language;
+        const checkpoint:HorrorCheckpoint={version:1,qualityVersion:2,context,language:channel.language,conceptLanguage:planningLanguage,selected:[]};
         await this.prisma.researchRun.update({where:{id:run.id},data:{status:'PENDING',generationState:checkpoint}});
         checkpointInitialized=true;
         if(dto.incremental)return this.readResearchRun(ownerId,channelId,run.id);
@@ -199,10 +214,18 @@ export class ResearchService {
   private runView<T extends {generationState: Prisma.JsonValue|null;status:string}>(run:T){
     const {generationState,...visible}=run;
     const checkpoint=HorrorCheckpoint.safeParse(generationState);
-    return {...visible, progress:checkpoint.success?{
-      completed:checkpoint.data.selected.length,total:HORROR_IDEA_COUNT,
+    const state=checkpoint.success?checkpoint.data:null;
+    const first=state?.selected[0];
+    return {...visible, progress:state?{
+      completed:state.selected.length,total:HORROR_IDEA_COUNT,
       resumable:run.status==='PENDING'||run.status==='FAILED',
-    }:null};
+    }:null,
+      conceptLanguage:state?conceptLanguage(state):null,
+      qualityVersion:state?.qualityVersion??null,
+      // Preview only one checkpointed idea. Full ranked ideas remain unpublished
+      // until the final transaction; the generation state itself stays private.
+      sampleConcept:first&&run.status!=='COMPLETED'?{title:first.title,description:horrorIdeaDescription(first),rationale:horrorIdeaRationale(first)}:null,
+    };
   }
 
   private async readResearchRun(ownerId:string,channelId:string,runId:string){
@@ -236,7 +259,9 @@ export class ResearchService {
         // The final idea is checkpointed too, before the atomic ranking transaction.
         await this.prisma.researchRun.update({where:{id:run.id},data:{generationState:checkpoint,status:'PENDING'}});
       }else{
-        await this.persistIdeas(ownerId,channelId,run.id,checkpoint.language,rankHorrorIdeas(checkpoint.selected),true);
+        const issue=savedHorrorQualityIssue(checkpoint);
+        if(issue)throw new BadRequestException(issue);
+        await this.persistIdeas(ownerId,channelId,run.id,conceptLanguage(checkpoint),rankHorrorIdeas(checkpoint.selected),true);
       }
     }catch(error){
       const message=error instanceof Error?error.message:'Research generation failed';

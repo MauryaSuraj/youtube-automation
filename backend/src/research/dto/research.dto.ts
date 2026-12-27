@@ -21,6 +21,10 @@ export class CreateResearchDto {
   mode?: 'standard' | 'detailed-horror';
 
   @IsOptional()
+  @IsIn(['english','channel'])
+  conceptLanguage?: 'english' | 'channel';
+
+  @IsOptional()
   @IsBoolean()
   useYoutubeEvidence?: boolean;
 

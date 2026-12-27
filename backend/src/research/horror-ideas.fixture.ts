@@ -27,3 +27,18 @@ export const horrorFixture=(i:number)=>{
  whyWatch:'रहस्य दर्शक को लगातार नए सवाल देता है और अंत में पुरानी निशानी का अर्थ बदल देता है।',complexity:2,freshness:8,keywords:['रहस्य','हॉरर']
  };
 };
+
+export const englishHorrorFixture=()=>({
+ ...horrorFixture(0),
+ title:'The Unclaimed Key',
+ hook:'At midnight the caretaker finds a fresh key inside a locked display case.',
+ premise:'A museum caretaker wants to identify the owner of an unclaimed key before the closing inventory. The key unlocks a room that has never appeared on the building plan. As records change, he must find the missing curator before the museum opens.',
+ mystery:'Why does a key to a nonexistent room appear only after midnight?',
+ fear:'Every time the caretaker turns a key, one familiar object disappears from the museum.',
+ foreshadowing:'In the opening scene a curator portrait has an empty space where a key hangs.',
+ twist:'The museum preserves forgotten memories rather than objects, and each unlocked room erases a visitor who remembered it.',
+ ending:'The curator escapes, but discovers that the caretaker is missing from every photograph and no one remembers his name.',
+ thumbnail:'A bronze key floating above a dark doorway in an empty museum.',
+ whyWatch:'The missing objects form a visual puzzle that viewers can solve before the final reveal.',
+ keywords:['museum','mystery','supernatural'],
+});
