@@ -28,6 +28,23 @@ The service downloads AI4Bharat Indic Parler-TTS weights into its own persistent
 
 Go to the chosen channel → **Animation & Voice**. Select 2D illustrated cutout mode and Indic Parler; listen to the same Hindi sample in Rohit, Divya, Aman and Rani, and try suspense vs neutral delivery. Save channel defaults only after hearing an acceptable result. Emotion and speed are descriptive model instructions, not deterministic numerical controls. If the model fails, use the existing installed Piper neural voices (without expressive emotion controls) or explicitly use preview eSpeak. No automatic provider substitution occurs.
 
+### Voice preview timeout troubleshooting
+
+Voice Studio preview uses the selected service, not the GPU scheduler. Indic Parler runs on CPU and can be slow. Start with the short test sentence (`कौन है वहाँ?`) while no other inference or render jobs are running. Do not keep clicking Generate when the previous service request may still be recording.
+
+In a second Windows terminal, check the selected container and its health directly through the backend (the ports are private):
+
+```bat
+docker compose ps -a
+docker compose logs --tail=100 indic-parler
+docker compose exec backend node -e "fetch('http://indic-parler:5002/health').then(r=>r.json()).then(console.log).catch(console.error)"
+docker stats --no-stream
+```
+
+For Piper, substitute `piper` and `http://piper:5000/health`. A loaded Indic Parler model reports `status: healthy`; both services report `busy`. While busy, wait for the recording to finish; the backend cannot assume a timed-out HTTP request stopped inference. Check logs for model download, startup, memory errors and synthesis start/end timings. Do not clear the GPU reservation for voice preview.
+
+The default Indic Parler synthesis HTTP deadline is 900000 ms (15 minutes), Piper is 180000 ms (3 minutes), and health checks are 10000 ms (10 seconds). All are configurable in your existing `.env` using `INDIC_PARLER_TIMEOUT_MS`, `PIPER_TIMEOUT_MS`, and `VOICE_HTTP_HEALTH_TIMEOUT_MS`. Recreate the backend and selected TTS service after changing the settings. Indic Parler requests a cooperative model generation time limit slightly before its HTTP deadline and rejects audio that reached it rather than approving an incomplete sentence. This does not force a stalled Torch operation to stop. A longer timeout is not a speed improvement or a guarantee of completion. If even the short sample cannot complete on your machine, explicitly select Piper for the next benchmark (less expressive but lighter), or inspect CPU/RAM contention before trying again.
+
 Pronunciation overrides affect only spoken input, not approved text/subtitles. Each line is `original = spoken replacement`. The actual spoken variant is stored in speaker metadata.
 
 ## Guided production

@@ -5,6 +5,7 @@ import json
 import os
 import threading
 import traceback
+import time
 
 MODEL = "ai4bharat/indic-parler-tts"
 SPEAKERS = {"parler-rohit":"Rohit", "parler-divya":"Divya", "parler-aman":"Aman", "parler-rani":"Rani"}
@@ -21,6 +22,13 @@ PACES = {"slow":"slow", "normal":"moderate", "fast":"fast"}
 LOCK = threading.Lock()
 STATE = {"status":"loading", "detail":"Loading local Hindi model; first download can take time."}
 loaded = None
+started_at = None
+
+# Leave time for decoding, WAV serialization and sending a useful error before the client deadline.
+HTTP_BUDGET = int(os.environ.get("INDIC_PARLER_TIMEOUT_MS", "900000")) / 1000
+if not 1 <= HTTP_BUDGET <= 1800:
+    raise ValueError("INDIC_PARLER_TIMEOUT_MS must be between 1000 and 1800000")
+GENERATION_BUDGET = HTTP_BUDGET - min(15, HTTP_BUDGET * 0.1)
 
 
 def load_model():
@@ -43,11 +51,11 @@ def load_model():
 class Handler(BaseHTTPRequestHandler):
     def send(self, value, status=200, mime="application/json"):
         data = json.dumps(value).encode() if mime == "application/json" else value
-        self.send_response(status)
-        self.send_header("Content-Type", mime)
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
         try:
+            self.send_response(status)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
             self.wfile.write(data)
         except (BrokenPipeError, ConnectionResetError):
             pass
@@ -55,9 +63,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path != "/health":
             return self.send({"error":"Not found"}, 404)
-        self.send({**STATE,"model":MODEL,"language":"hi-IN","voices":list(SPEAKERS),"busy":LOCK.locked()})
+        start = started_at
+        self.send({**STATE,"model":MODEL,"language":"hi-IN","voices":list(SPEAKERS),"busy":LOCK.locked(),
+                   "elapsedSeconds":int(time.monotonic()-start) if start is not None else None})
 
     def do_POST(self):
+        global started_at
         if self.path != "/synthesize":
             return self.send({"error":"Not found"}, 404)
         try:
@@ -75,6 +86,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send({"error":STATE["detail"]}, 503)
         if not LOCK.acquire(blocking=False):
             return self.send({"error":"CPU voice engine already recording"}, 409)
+        started_at = time.monotonic()
+        print(f"Indic Parler synthesis started: voice={voice}, characters={len(text)}, max_time={GENERATION_BUDGET}s", flush=True)
         try:
             import torch
             import soundfile
@@ -84,8 +97,12 @@ class Handler(BaseHTTPRequestHandler):
             caption = f"{SPEAKERS[voice]} speaks in Hindi in a {EMOTIONS[emotion]} tone, with a {PACES[pace]} speaking rate. The recording is clear and close with no background noise."
             d = desc(caption, return_tensors="pt")
             p = tokenizer(text, return_tensors="pt")
+            generation_start = time.monotonic()
             with torch.inference_mode():
-                output = model.generate(input_ids=d.input_ids,attention_mask=d.attention_mask,prompt_input_ids=p.input_ids,prompt_attention_mask=p.attention_mask,max_new_tokens=2200)
+                output = model.generate(input_ids=d.input_ids,attention_mask=d.attention_mask,prompt_input_ids=p.input_ids,prompt_attention_mask=p.attention_mask,max_new_tokens=2200,max_time=GENERATION_BUDGET)
+            if time.monotonic() - generation_start >= GENERATION_BUDGET:
+                # Generation may stop mid-sentence at max_time; do not return that partial audio.
+                return self.send({"error":"Synthesis time limit reached; try a shorter sentence"},504)
             wave = output.cpu().numpy().squeeze()
             rate = model.config.sampling_rate
             if wave.ndim != 1 or not np.isfinite(wave).all() or not rate//4 <= len(wave) <= rate*60:
@@ -97,6 +114,8 @@ class Handler(BaseHTTPRequestHandler):
             traceback.print_exc()
             self.send({"error":"Hindi synthesis failed; inspect local voice service logs"},500)
         finally:
+            print(f"Indic Parler synthesis ended after {time.monotonic()-started_at:.1f}s", flush=True)
+            started_at = None
             LOCK.release()
 
 

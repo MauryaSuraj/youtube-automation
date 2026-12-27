@@ -6,6 +6,7 @@ import { VoiceGenerationProvider,VoiceGenerationRequest } from './providers';
 import { normalizeVoiceLanguage } from './voice-language';
 import { ParlerSpeakers,EmotionSchema,PaceSchema } from '../episode/voice-direction';
 import { measureAudio } from './audio-metadata';
+import { requireVoiceAudio,voiceHttp,voiceTimeoutMs } from './voice-http';
 
 @Injectable()
 export class IndicParlerVoiceProvider implements VoiceGenerationProvider {
@@ -17,10 +18,12 @@ export class IndicParlerVoiceProvider implements VoiceGenerationProvider {
   }
   async healthCheck():Promise<{status:'healthy'|'unhealthy';detail:string}>{
     try{
-      const response=await fetch(this.url()+'/health',{signal:AbortSignal.timeout(5000)});
-      const data=await response.json() as {status?:string;detail?:string;language?:string;voices?:string[]};
-      if(!response.ok||data.status!=='healthy'||data.language!=='hi-IN'||!ParlerSpeakers.every(v=>data.voices?.includes(v)))throw new Error(data.detail??'Indic Parler is not ready');
-      return {status:'healthy',detail:'Local Hindi expressive voice: Rohit, Divya, Aman, Rani'};
+      const data=await voiceHttp('Indic Parler','health check',this.url()+'/health',voiceTimeoutMs('VOICE_HTTP_HEALTH_TIMEOUT_MS',10_000),async response=>{
+        const data=await response.json() as {status?:string;detail?:string;language?:string;voices?:string[];busy?:boolean;elapsedSeconds?:number};
+        if(!response.ok||data.status!=='healthy'||data.language!=='hi-IN'||!ParlerSpeakers.every(v=>data.voices?.includes(v)))throw new ServiceUnavailableException(data.detail??'Indic Parler is not ready');
+        return data;
+      });
+      return {status:'healthy',detail:data.busy?'Model loaded; currently recording'+(typeof data.elapsedSeconds==='number'?' ('+data.elapsedSeconds+'s)':'')+'. Wait before retrying.':'Local Hindi expressive voice: Rohit, Divya, Aman, Rani'};
     }catch(e){return {status:'unhealthy',detail:e instanceof Error?e.message:String(e)}}
   }
   async generate(request:VoiceGenerationRequest){
@@ -34,9 +37,10 @@ export class IndicParlerVoiceProvider implements VoiceGenerationProvider {
     const relativePath='channels/shared/audio/'+randomUUID()+'.wav',file=path.join(root,relativePath);
     await fs.mkdir(path.dirname(file),{recursive:true});
     try{
-      const response=await fetch(this.url()+'/synthesize',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text,voice:speaker,emotion,pace}),signal:AbortSignal.timeout(600_000)});
-      if(!response.ok||!response.headers.get('content-type')?.startsWith('audio/wav'))throw new ServiceUnavailableException('Local Hindi voice service failed or is busy: HTTP '+response.status);
-      const bytes=Buffer.from(await response.arrayBuffer());
+      const bytes=await voiceHttp('Indic Parler','synthesis',this.url()+'/synthesize',voiceTimeoutMs('INDIC_PARLER_TIMEOUT_MS',900_000),async response=>{
+        requireVoiceAudio(response,'Indic Parler');
+        return Buffer.from(await response.arrayBuffer());
+      },{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text,voice:speaker,emotion,pace})});
       if(bytes.length<44||bytes.length>12*1024*1024||bytes.toString('ascii',0,4)!=='RIFF'||bytes.toString('ascii',8,12)!=='WAVE')throw new Error('Invalid Hindi WAV');
       await fs.writeFile(file,bytes);
       return {providerName:this.name,providerModel:speaker,relativePath,mimeType:'audio/wav',metadata:{...await measureAudio(file),speaker,emotion,pace,language:request.language}};

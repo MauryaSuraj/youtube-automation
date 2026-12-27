@@ -26,6 +26,19 @@ describe('Indic Parler adapter (mock HTTP)',()=>{
    expect(JSON.parse(mocked.mock.calls[0][1]!.body as string)).toEqual({text:'कौन है?',voice:'parler-divya',emotion:'fear',pace:'slow'});
    expect(result.metadata.durationSeconds).toBe(1);
  });
+ it('identifies a busy model in health and rejects a second synthesis without files',async()=>{
+   const mocked=jest.spyOn(global,'fetch').mockResolvedValueOnce(new Response(JSON.stringify({status:'healthy',language:'hi-IN',voices:ParlerSpeakers,busy:true,elapsedSeconds:35})));
+   expect((await provider.healthCheck()).detail).toContain('currently recording (35s)');
+   mocked.mockResolvedValueOnce(new Response(JSON.stringify({error:'busy'}),{status:409}));
+   await expect(provider.generate({text:'कौन है?',language:'hi-IN'})).rejects.toThrow('already recording');
+   expect(await fs.readdir(path.join(root,'channels/shared/audio'))).toEqual([]);
+ });
+ it('reports the configured synthesis deadline and cleans abandoned files',async()=>{
+   process.env.INDIC_PARLER_TIMEOUT_MS='1200000';
+   jest.spyOn(global,'fetch').mockRejectedValueOnce(new DOMException('Timeout','TimeoutError'));
+   await expect(provider.generate({text:'कौन है?',language:'hi-IN'})).rejects.toThrow('Indic Parler synthesis timed out after 1200 seconds');
+   expect(await fs.readdir(path.join(root,'channels/shared/audio'))).toEqual([]);
+ });
  it('rejects an unknown speaker and does not silently fall back',async()=>{
    const mocked=jest.spyOn(global,'fetch');
    await expect(provider.generate({text:'कौन है?',speaker:'default',language:'hi-IN'})).rejects.toThrow('Select a Hindi');
