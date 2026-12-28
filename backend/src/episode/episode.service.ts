@@ -59,13 +59,13 @@ export class EpisodeService {
       targetDuration:project.channel.defaultVideoDuration,scriptId:project.scriptId,productionMode:project.productionMode,
       plan:project.episodePlan?this.withQuality(project.episodePlan):null};
   }
-  async start(ownerId:string,channelId:string,projectId:string,body:unknown,seed?:Content){
+  async start(ownerId:string,channelId:string,projectId:string,body:unknown,seed?:Content,importJob?:{source:Prisma.InputJsonValue;mode:string}){
     const project=await this.project(ownerId,channelId,projectId);
     const brief=parse(BriefSchema,body);
     // Preserve the selected research concept for both manual and automated projects.
     if(!seed&&brief.premise.trim()===project.title.trim())brief.premise=this.ideaPremise(project,ownerId,channelId);
     if(brief.voice?.provider==='indic-parler'&&!isHindi(brief.language))throw new BadRequestException('Indic Parler Studio supports Hindi. Choose a different voice for this channel.');
-    if(project.episodePlan){if(seed)throw new ConflictException('This project already has an episode. Create a new project for the pilot.');return this.withQuality(project.episodePlan);}
+    if(project.episodePlan){if(seed||importJob)throw new ConflictException('This project already has an episode. Create a new project for the pilot.');return this.withQuality(project.episodePlan);}
     if(project.scriptId||project.productionMode!=='NARRATED_STORY')throw new ConflictException('Create a new narrated project without an attached script to use guided episode production');
     if(brief.language!==project.channel.language||brief.aspectRatio!==project.channel.preferredAspectRatio)throw new BadRequestException('The episode language and aspect ratio must match your channel settings');
     return this.prisma.$transaction(async tx=>{
@@ -74,6 +74,7 @@ export class EpisodeService {
       const running=await tx.productionWorkflow.findFirst({where:{projectId,status:{in:['ACTIVE','WAITING_APPROVAL','WAITING_MANUAL','WAITING_RENDER']}}});
       if(running)throw new ConflictException('Stop the existing production workflow first');
       const created=await tx.episodePlan.create({data:{projectId,brief:json(brief),...(seed?{content:json(seed)}:{})}});
+      if(importJob)await tx.episodeImport.create({data:{projectId,...importJob}});
       return this.withQuality(created);
     },{isolationLevel:Prisma.TransactionIsolationLevel.Serializable});
   }
@@ -156,7 +157,7 @@ export class EpisodeService {
     }
     return this.persist(plan,stage,{...pruned,references});
   }
-  async approve(ownerId:string,channelId:string,projectId:string,rawStage:string,body:unknown){
+  async approve(ownerId:string,channelId:string,projectId:string,rawStage:string,body:unknown,automaticImport=false){
     const stage=parse(StageSchema,rawStage);
     const {revision}=parse(z.object({revision:revisionSchema}).strict(),body);
     const {plan}=await this.plan(ownerId,channelId,projectId);
@@ -165,7 +166,7 @@ export class EpisodeService {
     if(content[stage]===undefined)throw new BadRequestException('Generate or enter this step first');
     this.checked(stage,content,brief,true);
     if(plan.approvedStages.includes(stage))return plan;
-    return this.persist(plan,'approve:'+stage,{approvedStages:[...plan.approvedStages,stage]});
+    return this.persist(plan,(automaticImport?'auto-approve:':'approve:')+stage,{approvedStages:[...plan.approvedStages,stage]});
   }
   async generate(ownerId:string,channelId:string,projectId:string,rawStage:string,body:unknown){
     const stage=parse(StageSchema,rawStage);
@@ -196,6 +197,7 @@ export class EpisodeService {
       return this.persist(plan,'generate:story',{...pruneAfter('story',next,plan.approvedStages),references:{}});
     }
     const scene=content.story?.scenes.find(s=>s.id===input.sceneId);
+    const importedManuscript=stage==='screenplay'&&scene?.manuscript&&!!(await this.prisma.episodeImport.findUnique({where:{projectId},select:{projectId:true}}));
     if(stage==='shots'){
       if(!scene)throw new BadRequestException('Select a scene to storyboard');
       const screenplay=content.screenplay?.find(s=>s.sceneId===scene.id);
@@ -279,7 +281,7 @@ export class EpisodeService {
         lastError=errorMessage(e).slice(0,1000);
         continue;
       }
-      if(stage==='screenplay'){
+      if(stage==='screenplay'&&!importedManuscript){
         const review=await reviewGeneratedDraft(this.ollama,reviewModel,brief,'screenplay',{plot:scene,draft:result});
         if(review.length){lastError=review.join(' ').slice(0,1000);continue;}
       }
@@ -438,6 +440,9 @@ export class EpisodeService {
       const file=await resolveStorageFile(storageRoot(),ref.path);
       if(createHash('sha256').update(await fs.readFile(file)).digest('hex')!==ref.sha256)throw new ConflictException('Reference changed on disk: '+key);
     }
+    const importMode=await this.prisma.episodeImport.findUnique({where:{projectId},select:{mode:true}});
+    const automaticImport=importMode?.mode==='automatic';
+    const approvalAttribution=automaticImport?{comments:'Creator selected automatic creative preparation; structural validation passed. Generated reference images still require owner review.'}:{reviewerId:ownerId};
     return this.prisma.$transaction(async tx=>{
       const fence=await tx.episodePlan.updateMany({where:{projectId,revision:plan.revision,handoffScriptId:null},data:{revision:{increment:1}}});
       if(!fence.count)throw new ConflictException('Episode changed while preparing production');
@@ -468,7 +473,7 @@ export class EpisodeService {
         if(brief.visualMode==='layered-2d')for(const [key,sprite] of Object.entries(refs)){
           if(key.startsWith('character:'+c.id+':')&&sprite.approved)await tx.characterAsset.create({data:{characterVersionId:version.id,kind:'sprite-'+key.split(':')[2],relativePath:sprite.path,mimeType:sprite.mimeType,metadata:json({sha256:sprite.sha256,episodeId:projectId})}});
         }
-        await tx.approval.create({data:{ownerId,entityId:character.id,entityType:'CHARACTER',status:'APPROVED',version:1,reviewerId:ownerId,reviewedAt:new Date()}});
+        await tx.approval.create({data:{ownerId,entityId:character.id,entityType:'CHARACTER',status:'APPROVED',version:1,...approvalAttribution,reviewedAt:new Date()}});
       }
       const scriptId=randomUUID();
       const availableVoices:VoiceModel[]=brief.voice?.provider==='indic-parler'?[...ParlerSpeakers]:['hi_IN-pratham-medium','hi_IN-priyamvada-medium','hi_IN-rohan-medium'];
@@ -490,11 +495,11 @@ export class EpisodeService {
           episodeShot:{id:s.id,plotSceneId:g.sceneId,engine:s.engine,environmentId:s.environmentId,reference:refs['environment:'+s.environmentId],characterVersionIds:s.characterIds.map(id=>mapping.get(id)!.versionId),characterView:s.characterView??'auto',framing:s.framing,action:s.action,emotion:s.emotion,...(s.musicMood?{musicMood:s.musicMood}:{}),speech:spoken,...(layeredPlan?{layeredPlan}:{}),...(brief.voice?{voice:brief.voice}:{})}};
       })}).map((r,index)=>({...r,sceneNumber:index+1}));
       const snapshot={title:content.story!.title,language:brief.language,summary:content.story!.logline,episode:{projectId,revision:plan.revision,brief,story:content.story,characters:content.characters,environments:content.environments,screenplay:content.screenplay,shots:content.shots},
-        scenes:rows.map(({ownerId:_o,channelId:_c,scriptId:_s,...r})=>r),qualityWarnings:['Episode canon and shot plan approved by creator; media quality still requires review.']};
+        scenes:rows.map(({ownerId:_o,channelId:_c,scriptId:_s,...r})=>r),qualityWarnings:[automaticImport?'Original source supplied by creator; automatic creative preparation passed structural checks. Media quality still requires review.':'Episode canon and shot plan approved by creator; media quality still requires review.']};
       await tx.script.create({data:{id:scriptId,ownerId,channelId,title:content.story!.title,language:brief.language,content:json(snapshot),productionMode:'NARRATED_STORY',status:'APPROVED',version:1,modelName:'episode-studio'}});
       await tx.scriptVersion.create({data:{scriptId,version:1,content:json(snapshot),modelName:'episode-studio'}});
       await tx.scriptScene.createMany({data:rows.map(({episodeShot:_e,...r})=>r)});
-      await tx.approval.create({data:{ownerId,entityId:scriptId,entityType:'SCRIPT',status:'APPROVED',version:1,reviewerId:ownerId,reviewedAt:new Date()}});
+      await tx.approval.create({data:{ownerId,entityId:scriptId,entityType:'SCRIPT',status:'APPROVED',version:1,...approvalAttribution,reviewedAt:new Date()}});
       await tx.videoProject.update({where:{id:projectId},data:{scriptId}});
       await tx.episodePlan.update({where:{projectId},data:{handoffScriptId:scriptId}});
       await tx.episodeRevision.create({data:{projectId,revision:plan.revision+1,stage:'handoff',snapshot:json({scriptId,shotCount:rows.length,content,approvedStages:plan.approvedStages,references:refs})}});

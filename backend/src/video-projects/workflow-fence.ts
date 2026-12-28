@@ -8,6 +8,7 @@ export interface WorkflowClaim {
 }
 
 export interface WorkflowMediaClaim extends WorkflowClaim {
+  stageName?: 'MEDIA' | 'CLIPS';
   scriptVersion: number;
   sceneRevision: string;
 }

@@ -433,3 +433,6 @@ See [Layered 2D & Voice Studio](docs/Layered2DVoiceStudio.md) for channel-level 
 
 ### Situation-aware music
 See [Adaptive background music](docs/AdaptiveMusic.md) for an opt-in local score that follows the storyboard mood, supports registered authorized music files, previews each mood and ducks during dialogue.
+
+### Import an externally written story
+Upload an original manuscript (TXT, Markdown, DOCX, PDF or text screenshot) or an episode JSON package in the channel's narrated video project. Background preparation preserves source speech, saves completed creative units and hands off to the existing production workflow after reference review. See [Story-to-video import](docs/StoryImport.md) for supported formats, limits, recovery and the retained visual/audio review gates.

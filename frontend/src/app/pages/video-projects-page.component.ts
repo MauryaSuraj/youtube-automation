@@ -21,7 +21,7 @@ interface Workflow {
   status: 'ACTIVE' | 'WAITING_APPROVAL' | 'WAITING_MANUAL' | 'WAITING_RENDER' | 'FAILED' | 'CANCELLED' | 'COMPLETED';
   currentStage: string;
   message: string | null;
-  stages: Array<{ id: string; name: 'SCRIPT' | 'STORYBOARD' | 'MEDIA' | 'RENDER' | 'FINAL_RENDER' | 'SEO'; status: JobStatus; progress: number; attempts: number; errorMessage: string | null; output?: { renderProjectId?: string } | null }>;
+  stages: Array<{ id: string; name: 'SCRIPT' | 'STORYBOARD' | 'MEDIA' | 'CLIPS' | 'RENDER' | 'FINAL_RENDER' | 'SEO'; status: JobStatus; progress: number; attempts: number; errorMessage: string | null; output?: { renderProjectId?: string } | null }>;
 }
 interface Project {
   id: string;
@@ -121,7 +121,7 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
               @if (project.idea) { <p>Idea: {{ project.idea.title }}</p> }
               @if (project.calendar) { <p>Planned: {{ project.calendar.plannedDate.slice(0, 10) }} ({{ project.calendar.timezone }})</p> }
               @if (project.blocker) { <p class="notice">{{ project.blocker }}</p> }
-              @if (project.episodePlan || (!project.script && project.productionMode !== "VISUAL_STORY")) { <div class="notice"><h3>Guided cinematic episode</h3><p>Use the full manuscript workflow for detailed long-form stories: preserve the research concept, write and approve the story, then create characters, locations, screenplay and timed shots. Recommended for horror and narrated documentaries.</p><a [routerLink]="['/channels',context.selectedChannelId(),'episode']" [queryParams]="{projectId:project.id}">{{ project.episodePlan?.handoffScriptId ? "View approved episode plan" : project.episodePlan ? "Continue guided episode" : "Start guided episode" }} →</a></div> }
+              @if (project.episodePlan || (!project.script && project.productionMode !== "VISUAL_STORY")) { <div class="notice"><h3>Guided cinematic episode</h3><p>Import a completed story document or create a new story with AI. Prepare characters, locations, screenplay and shots in the background, then review and render.</p><a [routerLink]="['/channels',context.selectedChannelId(),'episode']" [queryParams]="{projectId:project.id}">{{ project.episodePlan?.handoffScriptId ? "View approved episode plan" : project.episodePlan ? "Continue guided episode" : "Import story or start guided episode" }} →</a></div> }
               <h3>Production workflow</h3>
               <p class="notice">Visual shorts generate a moving storyboard and use the configured local video workflow or imported clips. Hybrid requires review; Automatic accepts technical validation and skips review gates.</p>
               @if (workflowError()) { <p class="error" role="alert">{{ workflowError() }}</p> }
@@ -848,7 +848,7 @@ export class VideoProjectsPageComponent {
       SCRIPT: 'Script generation', SCRIPT_REVIEW: 'Script review',
       STORYBOARD: 'Storyboard creation', MEDIA: 'Media preparation',
       MEDIA_REVIEW: 'Media review', RENDER: 'Preview render', PREVIEW_RENDER: 'Preview render',
-      FINAL_REVIEW: 'Preview review', FINAL_RENDER: 'Final render', FINAL_RENDERING: 'Final render', SEO: 'SEO preparation',
+      CLIPS: 'Animation clip generation', FINAL_REVIEW: 'Preview review', FINAL_RENDER: 'Final render', FINAL_RENDERING: 'Final render', SEO: 'SEO preparation',
       EXPORT_READY: 'Final video ready', PUBLISHING_UNAVAILABLE: 'Publishing unavailable', INPUT_CHANGED: 'Input changed',
     };
     return labels[stage] ?? stage;

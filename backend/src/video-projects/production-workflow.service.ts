@@ -18,6 +18,7 @@ import { RenderManifestSchema, selectRenderManifest } from '../render/render-man
 import { PublicationService } from '../publishing/publication.service';
 import { RenderService } from '../render/render.service';
 import { canAutoApproveQuality } from '../ai/content-quality';
+import { eligibleImportedClips } from './imported-clips';
 import { completeWorkflowStage, lockWorkflowClaim, WorkflowClaim } from './workflow-fence';
 
 const QUEUE = 'production-workflow';
@@ -25,6 +26,7 @@ const scriptInput = z.object({ topic: z.string().min(3).max(200) });
 const storyboardInput = z.object({ scriptId: z.string().uuid(), scriptVersion: z.number().int().positive() });
 const mediaInput = storyboardInput.extend({
   scenes: z.array(z.object({ id: z.string().uuid(), revision: z.string().min(1) })).min(1),
+  clipSceneIds: z.array(z.string().uuid()).optional(),
   manifest: RenderManifestSchema.optional(),
   aspectRatio: z.enum(['9:16', '16:9']).optional(),
   editing:EditingSnapshotSchema.optional(),
@@ -208,7 +210,7 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
     if (workflow.currentStage === 'PUBLISHING_UNAVAILABLE' || workflow.currentStage === 'INPUT_CHANGED') {
       throw new ConflictException('This workflow cannot advance automatically; follow its project instructions');
     }
-    const project = await transaction.videoProject.findFirst({ where: { id: projectId, ownerId, channelId }, include:{episodePlan:{select:{handoffScriptId:true}},channel:{include:{settings:true}}} });
+    const project = await transaction.videoProject.findFirst({ where: { id: projectId, ownerId, channelId }, include:{episodePlan:{select:{handoffScriptId:true}},episodeImport:{select:{projectId:true}},channel:{include:{settings:true}}} });
     if (!project) throw new NotFoundException('Video project not found');
     if (!project.scriptId) {
       const studio=(project.channel?.settings?.aiPromptConfig as {productionStudio?:{visualMode?:string}}|null)?.productionStudio;
@@ -391,6 +393,16 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
           assets.some(asset => asset.sceneId === scene.id && asset.kind === kind && Boolean(asset.relativePath) &&
             (guided?isHumanApprovedAsset:isApprovedAsset)(asset.metadata, script.version, scene.revision)),
         ));
+        if(!allApproved&&guided&&project.episodeImport&&startStage){
+          // A separate durable stage avoids replaying the completed MEDIA queue entry.
+          // The owner still reviews all stills and audio; never auto-approve or retry failed clips.
+          const clipsStage=await transaction.productionWorkflowStage.findUnique({where:{workflowId_name:{workflowId,name:'CLIPS'}}});
+          if(!clipsStage){
+            const jobs=await transaction.mediaJob.findMany({where:{ownerId,channelId,scriptId:script.id,jobType:'scene-video'},select:{sceneId:true}});
+            const selected=eligibleImportedClips(script.content,script.version,scenes.map(s=>({id:s.id,revision:sceneRevision(s),characterCount:s.characterIds.length})),assets,jobs,this.media.videoConfigured());
+            if(selected.length)return this.enqueueStage(transaction,workflowId,'CLIPS',{...input,clipSceneIds:selected});
+          }
+        }
         if (!allApproved) {
           let message = guided?'Review every current shot image, voice and selected clip manually. Technical checks cannot verify faces, anatomy, Hindi or cinematic motion.':'Review and approve the current ' + mediaRequirement(script.productionMode) + ' for every scene. Automatic approval requires successful quality checks.';
           if (script.productionMode === 'VISUAL_STORY') {
@@ -591,8 +603,8 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
           await this.creative.sceneBreakdown(project.ownerId, project.channelId, input.scriptId, {
             claim, scriptVersion: input.scriptVersion,
           });
-        } else if (stage.name === 'MEDIA') {
-          await this.generateMedia(project.ownerId, project.channelId, claim, mediaInput.parse(stage.input));
+        } else if (stage.name === 'MEDIA'||stage.name==='CLIPS') {
+          await this.generateMedia(project.ownerId, project.channelId, claim, mediaInput.parse(stage.input),stage.name);
         } else {
           await this.render.enqueueWorkflowRender(project.ownerId, project.channelId, claim, mediaInput.parse(stage.input), stage.name === 'FINAL_RENDER');
         }
@@ -617,7 +629,7 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
   }
 
   private async generateMedia(
-    ownerId: string, channelId: string, claim: WorkflowClaim, input: z.infer<typeof mediaInput>,
+    ownerId: string, channelId: string, claim: WorkflowClaim, input: z.infer<typeof mediaInput>,stageName:'MEDIA'|'CLIPS'='MEDIA',
   ): Promise<void> {
     const jobs: string[] = [];
     const initial = await this.prisma.script.findFirst({ where: { id: input.scriptId, ownerId, channelId } });
@@ -626,7 +638,8 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
     }
     for (let index = 0; index < input.scenes.length; index++) {
       const scene = input.scenes[index];
-      await this.prisma.$transaction(transaction => lockWorkflowClaim(transaction, claim, 'MEDIA'));
+      if(stageName==='CLIPS'&&!input.clipSceneIds?.includes(scene.id))continue;
+      await this.prisma.$transaction(transaction => lockWorkflowClaim(transaction, claim, stageName));
       const current = await this.prisma.scriptScene.findFirst({
         where: { id: scene.id, scriptId: input.scriptId, ownerId, channelId },
       });
@@ -641,7 +654,7 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
         asset => asset.kind === kind && Boolean(asset.relativePath) &&
           isCurrentAsset(asset.metadata, input.scriptVersion, scene.revision),
       );
-      const mediaClaim = { ...claim, scriptVersion: input.scriptVersion, sceneRevision: scene.revision };
+      const mediaClaim = { ...claim, stageName, scriptVersion: input.scriptVersion, sceneRevision: scene.revision };
       if (initial.productionMode === 'VISUAL_STORY') {
         if (!hasCurrent('SCENE_VIDEO') && this.media.videoConfigured()) {
           const job = await this.media.requestSceneVideo(ownerId, channelId, input.scriptId, scene.id, mediaClaim);
@@ -649,7 +662,7 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
         }
         continue;
       }
-      if (!hasCurrent('VOICE_AUDIO')) {
+      if (stageName==='MEDIA'&&!hasCurrent('VOICE_AUDIO')) {
         const job = await this.media.requestSceneVoice(ownerId, channelId, input.scriptId, scene.id, mediaClaim);
         jobs.push(job.id);
       }
@@ -658,19 +671,19 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
       if((!needsVoice||assets.some(a=>a.kind==='VOICE_AUDIO'&&isHumanApprovedAsset(a.metadata,input.scriptVersion,scene.revision)))&&isClipEngine(shotEngine)&&(shotEngine==='layered-2d'||(current.characterIds.length<=1&&this.media.videoConfigured()))&&!hasCurrent('SCENE_VIDEO')&&assets.some(a=>a.kind==='SCENE_IMAGE'&&isHumanApprovedAsset(a.metadata,input.scriptVersion,scene.revision))){
         const job=await this.media.requestSceneVideo(ownerId,channelId,input.scriptId,scene.id,mediaClaim);jobs.push(job.id);
       }
-      if (!hasCurrent('SCENE_IMAGE') && !(episodeShot(initial.content,scene.id)&&shotEngine!=='layered-2d'&&current.characterIds.length>1)) {
+      if (stageName==='MEDIA'&&!hasCurrent('SCENE_IMAGE') && !(episodeShot(initial.content,scene.id)&&shotEngine!=='layered-2d'&&current.characterIds.length>1)) {
         const job = await this.media.requestSceneImage(ownerId, channelId, input.scriptId, scene.id, undefined, mediaClaim);
         jobs.push(job.id);
       }
       await this.prisma.$transaction(async transaction => {
-        await lockWorkflowClaim(transaction, claim, 'MEDIA');
+        await lockWorkflowClaim(transaction, claim, stageName);
         await transaction.productionWorkflowStage.update({
           where: { id: claim.stageId }, data: { progress: Math.floor((index + 1) / input.scenes.length * 90) },
         });
       });
     }
     await this.prisma.$transaction(async transaction => {
-      await lockWorkflowClaim(transaction, claim, 'MEDIA');
+      await lockWorkflowClaim(transaction, claim, stageName);
       const script = await transaction.script.findFirst({ where: { id: input.scriptId, ownerId, channelId } });
       const approval = await transaction.approval.findFirst({
         where: { ownerId, entityId: input.scriptId, entityType: 'SCRIPT', version: input.scriptVersion, status: 'APPROVED' },
@@ -682,9 +695,9 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
           JSON.stringify(scenes.map(scene => ({ id: scene.id, revision: sceneRevision(scene) }))) !== JSON.stringify(input.scenes)) {
         throw new ConflictException('The script or scenes changed; inspect queued jobs before restarting');
       }
-      await completeWorkflowStage(transaction, claim, 'MEDIA', { jobIds: jobs }, {
+      await completeWorkflowStage(transaction, claim, stageName, { jobIds: jobs }, {
         status: 'WAITING_APPROVAL', stage: 'MEDIA_REVIEW',
-        message: script.productionMode === 'VISUAL_STORY'
+        message: stageName==='CLIPS'?'Animation clips queued after still-image and voice approval. Review the resulting clips.':script.productionMode === 'VISUAL_STORY'
           ? 'Local video requests submitted where configured. Review or import scene clips.'
           : 'Media requests submitted. Review and approve results. For multi-character episode shots, import an approved group image in Media; individual shots can generate automatically.',
       });

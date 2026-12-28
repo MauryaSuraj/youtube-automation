@@ -1,5 +1,5 @@
 import type { StudioPreferences,StudioVoice } from './voice-studio-page.component';
-import { Component, computed, effect, inject, signal } from '@angular/core';
+import { Component, computed, DestroyRef, effect, inject, signal } from '@angular/core';
 import { HttpClient, HttpErrorResponse, HttpHeaders } from '@angular/common/http';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, RouterLink } from '@angular/router';
@@ -21,6 +21,8 @@ type Stage=typeof stages[number]['id'];
 interface Reference {approved:boolean;sha256:string;libraryVersionId?:string}
 interface CreativeIssue {stage:Stage;severity:'blocker'|'warning';location:string;message:string}
 interface Plan {creativeIssues?:CreativeIssue[];projectId:string; revision:number;brief:{premise:string;genre:string;durationSeconds:number;style:string;language:string;aspectRatio:string;storyMode?:string;visualMode?:string;voice?:StudioVoice};content:Record<string,any>;approvedStages:string[];references:Record<string,Reference>;handoffScriptId:string|null}
+interface ImportRun {status:string;mode:string;step:string;message?:string;error?:string;pauseRequested?:boolean}
+interface ImportPreview {format:'manuscript'|'package';text?:string;package?:Record<string,any>;files:string[];ocr?:boolean}
 interface Project {projectId:string;title:string;ideaPremise?:string;language:string;aspectRatio:string;targetDuration:number;scriptId:string|null;productionMode:string;studioDefaults?:StudioPreferences;plan:Plan|null}
 @Component({standalone:true,imports:[FormsModule,RouterLink,EpisodeFieldEditorComponent],template:`
 <div class="episode">
@@ -32,10 +34,55 @@ interface Project {projectId:string;title:string;ideaPremise?:string;language:st
   @else if(!projectId()){<div class="panel">Open a video project first. <a [routerLink]="['/channels',context.selectedChannelId(),'video-projects']">View projects</a></div>}
   @else if(project();as p){
     <h2 class="project-title">{{p.title}}</h2>
-    @if(!plan()){
+    @if(importRun();as run){
+      <section class="panel import-status" aria-live="polite">
+        <div class="import-heading"><div><h2>Story-to-video preparation</h2><p>{{run.step}} · {{importStatusLabel(run.status)}}</p></div>
+          @if(importActive()){<button class="secondary" [disabled]="busy()||run.pauseRequested" (click)="pauseImport()">{{run.pauseRequested?'Pausing after current task':'Pause after current task'}}</button>}
+          @else if(run.status!=='COMPLETED'){<button class="primary" [disabled]="busy()||dirty()" (click)="resumeImport()">Resume preparation</button>}
+        </div>
+        @if(run.message){<p>{{run.message}}</p>}
+        @if(run.error){<div class="error" role="alert">{{run.error}}</div>}
+        @if(importActive()){<p>Your local providers may take several minutes per task. You can leave this page; progress is saved on the server.</p>}
+        @else if(run.status==='WAITING_REVIEW'){<p>Use the editor below to review the requested step. Resume preparation when ready.</p>}
+        @else if(run.status==='COMPLETED'){<a class="primary link" [routerLink]="['/channels',context.selectedChannelId(),'video-projects']" [queryParams]="{projectId:p.projectId}">Open production workflow</a>}
+      </section>
+    }
+    @if(importActive()){
+      <div class="panel"><p>Preparing your episode. Editing is available after pausing or when a review is required.</p></div>
+    }@else if(!plan()){
       @if(p.scriptId||p.productionMode!=='NARRATED_STORY'){
         <div class="panel"><h2>Start with a new narrated project</h2><p>This project has a script or uses silent animation. Existing projects are preserved. Create a narrated video project without a script to use the guided studio.</p><a [routerLink]="['/channels',context.selectedChannelId(),'video-projects']">Return to projects</a></div>
       }@else{
+        <div class="entry-options" role="group" aria-label="How to create this episode">
+          <button [class.primary]="entryMode==='import'" [class.secondary]="entryMode!=='import'" (click)="entryMode='import'">Import a written story</button>
+          <button [class.primary]="entryMode==='ai'" [class.secondary]="entryMode!=='ai'" (click)="entryMode='ai'">Create story with AI</button>
+        </div>
+        @if(entryMode==='import'){
+          <section class="panel brief"><h2>Upload your story</h2>
+            <p>Upload a finished, spoken manuscript from ChatGPT or any writing application. We keep the original words and prepare the episode assets and shots.</p>
+            <label class="story-drop">Select story documents<input type="file" multiple accept=".txt,.md,.docx,.pdf,.json,.png,.jpg,.jpeg" [disabled]="busy()" (change)="previewImport($event)"><small>TXT, Markdown, Word, PDF, JSON or screenshot · up to 5 files, 20 MB total. Text files are joined in selected order. You may include character and location JSON bibles, or upload a complete structured JSON package.</small></label>
+            @if(importPreview();as preview){
+              <div class="notice">{{preview.files.join(', ')}} extracted. Review the source before starting.</div>
+              @if(preview.format==='manuscript'){
+                @if(preview.ocr){<div class="notice">OCR may misread Hindi or English. Correct the extracted words below before starting.</div>}
+                @if(preview.package){<small>Included bibles: {{packageStages(preview)}}</small>}
+                <label>Original manuscript<textarea rows="12" [(ngModel)]="importManuscript"></textarea></label>
+                <label class="check"><input type="checkbox" [(ngModel)]="speakerLabels">Lines use explicit speaker labels (Name: dialogue or [Name])</label>
+                <small>{{importWords()}} words · about {{importDuration()}} · Plain prose is treated as narration. Remove chat discussion, production notes and headings you do not want spoken.</small>
+              }@else{
+                <strong>{{preview.package?.['story']?.title}}</strong>
+                <p>{{preview.package?.['story']?.scenes?.length}} scenes · supplied stages: {{packageStages(preview)}}</p>
+                <details><summary>Review imported production package</summary><pre class="import-json">{{packageSummary(preview)}}</pre></details>
+              }
+            }
+            <div class="two"><label>Genre<input [(ngModel)]="brief.genre"></label>
+              <label>Animation type<select [(ngModel)]="brief.visualMode" (ngModelChange)="changeVisualMode()"><option value="layered-2d">2D illustrated cutout animation</option><option value="cinematic">Cinematic / AI motion</option></select></label></div>
+            <label>Visual style<textarea rows="2" [(ngModel)]="brief.style"></textarea></label>
+            <label>Preparation mode<select [(ngModel)]="importMode"><option value="automatic">Automatic creative preparation</option><option value="guided">Review each creative stage</option></select></label>
+            <small>Language: {{p.language}} · Format: {{p.aspectRatio}} · Runtime follows the manuscript or structured scene timings. Generated references, media and final preview still require visual review. No automatic YouTube publishing.</small>
+            <button class="primary" [disabled]="busy()||!importPreview()||!brief.genre.trim()||!brief.style.trim()||(importPreview()?.format==='manuscript'&&!importManuscript.trim())" (click)="startImport()">Start story-to-video preparation</button>
+          </section>
+        }@else{
         <section class="panel brief"><h2>Tell us about your episode</h2><p>You can begin with just an idea. No technical prompt or JSON is required.</p>
           <label>Story idea and approved research concept<textarea rows="8" [(ngModel)]="brief.premise" placeholder="A passenger waiting for the last train discovers a platform missing from the station map."></textarea></label>
           <div class="two"><label>Genre<input [(ngModel)]="brief.genre" list="genres"><datalist id="genres"><option value="Psychological horror"><option value="Mystery"><option value="Animated adventure"><option value="Moral story"></datalist></label>
@@ -49,6 +96,7 @@ interface Project {projectId:string;title:string;ideaPremise?:string;language:st
           @if(isHindi()){<div class="notice"><strong>Test the whole workflow with a 45-second pilot</strong><p>Load an original Hindi horror story (not the full Platform Number 0 canon), character, location, screenplay and eight directed shots. No AI writing or media is generated yet. Do not generate the five prefilled creative steps again; review and approve them. Generate or upload the required reference images. In 2D mode, use full-body transparent cutouts or solid green-screen images.</p><button class="secondary" [disabled]="busy()" (click)="startPilot()">Load {{brief.visualMode==='layered-2d'?'2D':'cinematic'}} test pilot</button></div>}
           <button class="primary" [disabled]="busy()||!brief.premise.trim()||!brief.genre.trim()||!brief.style.trim()" (click)="start()">Start developing episode</button>
         </section>
+        }
       }
     }@else if(plan();as ep){
       @if(ep.handoffScriptId){
@@ -175,13 +223,18 @@ interface Project {projectId:string;title:string;ideaPremise?:string;language:st
   }@else if(!error()){<div class="panel">Loading episode workspace…</div>}
 </div>
 `,styles:[`
-.episode{max-width:1440px;margin:0 auto;padding:24px 32px 40px;color:#172039}.back{color:#5348bd;font-size:13px;text-decoration:none}header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:14px 0 20px}h1{font-size:29px;margin:0 0 6px}h2{font-size:21px;margin:0 0 10px}h3{font-size:17px;margin-top:24px}.review-panel{border:1px solid #e2e8f0;border-radius:10px;padding:12px}.review-panel h3{margin:0 0 10px}h4{margin:0 0 8px}.project-title{margin:16px 0;color:#334155}p,small{color:#64748b;line-height:1.5}p{margin:0 0 14px}.panel,.progress,nav{background:white;border:1px solid #e0e6ef;border-radius:14px;padding:20px}.brief{max-width:740px;display:grid;gap:14px}.two{display:grid;grid-template-columns:1fr 1fr;gap:12px}label{display:grid;gap:6px;font-size:13px;font-weight:600;color:#354256}input,textarea,select{box-sizing:border-box;width:100%;padding:10px;border:1px solid #cbd5e1;border-radius:8px;font:inherit;color:#172039;background:#fff}textarea{resize:vertical}button,.link{font:inherit;font-size:13px;font-weight:650;padding:10px 15px;border-radius:8px;cursor:pointer;text-decoration:none;display:inline-block}.primary{background:#6156d9;color:white;border:1px solid #6156d9}.secondary{background:#fff;color:#45536b;border:1px solid #d1dae6}.primary:disabled,.secondary:disabled,nav button:disabled{opacity:.48;cursor:not-allowed}.workspace{display:grid;grid-template-columns:245px minmax(0,1fr);gap:16px;margin-top:16px;align-items:start}nav{position:sticky;top:12px;padding:10px;display:grid;gap:6px}nav button{border:1px solid transparent;background:#fff;display:flex;align-items:center;text-align:left;gap:10px;color:#172039;padding:12px}nav button.active{background:#f0edff;border-color:#bfb7ff}nav button small,nav .next small{display:block;font-size:11px}.number{width:26px;height:26px;flex:0 0 26px;border-radius:50%;background:#ede9fe;color:#5146be;display:grid;place-items:center}.next{padding:12px;border-top:1px solid #e2e8f0}.progress{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.progress progress{flex:1;min-width:140px;accent-color:#6156d9;height:13px}.step{display:grid;gap:12px}.actions{display:flex;gap:8px;flex-wrap:wrap}.error,.notice{padding:12px 14px;border-radius:9px;margin-bottom:12px;font-size:14px;white-space:pre-wrap}.error{background:#fff1f2;color:#991b1b;border:1px solid #fecdd3}.notice{background:#eef2ff;color:#3730a3}.success{border-color:#a7e7c2;background:#f0fdf4}.references{display:grid;grid-template-columns:repeat(auto-fill,minmax(205px,1fr));gap:12px}.references article{border:1px solid #e2e8f0;border-radius:10px;padding:12px;display:grid;gap:8px}.references img,.placeholder{width:100%;aspect-ratio:1;object-fit:cover;border-radius:8px;background:#e2e8f0}.placeholder{display:grid;place-items:center;color:#64748b}.good{color:#157347}.upload{display:block;font-size:12px;cursor:pointer;color:#5146be}.upload input{padding:4px;font-size:12px;max-width:180px}.ids{display:flex;flex-wrap:wrap;gap:7px}.ids span{background:#f0f2f7;border-radius:6px;padding:5px 7px;font-size:12px}.advanced{border-top:1px solid #e2e8f0;padding-top:14px}.advanced summary,summary{cursor:pointer;color:#45536b;font-weight:600}.completion{margin-top:16px}.readiness-summary{display:flex;flex-wrap:wrap;gap:12px;font-size:13px;font-weight:600;margin:0 0 14px}.readiness-list{display:grid;gap:8px;margin-bottom:16px}.readiness-row{display:flex;flex-wrap:wrap;align-items:center;gap:12px;border:1px solid #e2e8f0;border-radius:8px;padding:10px 12px}.readiness-row>div{flex:1;min-width:160px}.readiness-row small{display:block}.reference-status{color:#a16207;font-size:12px;font-weight:600}.references article{scroll-margin-top:24px}.sprite-view{border-top:1px solid #e2e8f0;display:grid;gap:6px;padding:10px 0}.link{margin:4px 6px 4px 0}@media(max-width:850px){.episode{padding:16px}.workspace{grid-template-columns:1fr}nav{position:static;display:flex;overflow:auto}nav button{min-width:155px}.next{display:none}.two{grid-template-columns:1fr}header{align-items:start}h1{font-size:23px}}
+.entry-options{display:flex;gap:8px;margin:16px 0;flex-wrap:wrap}.story-drop{padding:18px;border:2px dashed #9ca8cc;border-radius:12px;background:#f8f9ff}.story-drop input{background:white}.import-heading{display:flex;align-items:start;justify-content:space-between;gap:12px;flex-wrap:wrap}.import-status{margin:12px 0}.import-json{white-space:pre-wrap;max-height:300px;overflow:auto;background:#f3f5f9;padding:12px;border-radius:8px}.check{display:flex;align-items:center}.check input{width:auto}.episode{max-width:1440px;margin:0 auto;padding:24px 32px 40px;color:#172039}.back{color:#5348bd;font-size:13px;text-decoration:none}header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:14px 0 20px}h1{font-size:29px;margin:0 0 6px}h2{font-size:21px;margin:0 0 10px}h3{font-size:17px;margin-top:24px}.review-panel{border:1px solid #e2e8f0;border-radius:10px;padding:12px}.review-panel h3{margin:0 0 10px}h4{margin:0 0 8px}.project-title{margin:16px 0;color:#334155}p,small{color:#64748b;line-height:1.5}p{margin:0 0 14px}.panel,.progress,nav{background:white;border:1px solid #e0e6ef;border-radius:14px;padding:20px}.brief{max-width:740px;display:grid;gap:14px}.two{display:grid;grid-template-columns:1fr 1fr;gap:12px}label{display:grid;gap:6px;font-size:13px;font-weight:600;color:#354256}input,textarea,select{box-sizing:border-box;width:100%;padding:10px;border:1px solid #cbd5e1;border-radius:8px;font:inherit;color:#172039;background:#fff}textarea{resize:vertical}button,.link{font:inherit;font-size:13px;font-weight:650;padding:10px 15px;border-radius:8px;cursor:pointer;text-decoration:none;display:inline-block}.primary{background:#6156d9;color:white;border:1px solid #6156d9}.secondary{background:#fff;color:#45536b;border:1px solid #d1dae6}.primary:disabled,.secondary:disabled,nav button:disabled{opacity:.48;cursor:not-allowed}.workspace{display:grid;grid-template-columns:245px minmax(0,1fr);gap:16px;margin-top:16px;align-items:start}nav{position:sticky;top:12px;padding:10px;display:grid;gap:6px}nav button{border:1px solid transparent;background:#fff;display:flex;align-items:center;text-align:left;gap:10px;color:#172039;padding:12px}nav button.active{background:#f0edff;border-color:#bfb7ff}nav button small,nav .next small{display:block;font-size:11px}.number{width:26px;height:26px;flex:0 0 26px;border-radius:50%;background:#ede9fe;color:#5146be;display:grid;place-items:center}.next{padding:12px;border-top:1px solid #e2e8f0}.progress{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.progress progress{flex:1;min-width:140px;accent-color:#6156d9;height:13px}.step{display:grid;gap:12px}.actions{display:flex;gap:8px;flex-wrap:wrap}.error,.notice{padding:12px 14px;border-radius:9px;margin-bottom:12px;font-size:14px;white-space:pre-wrap}.error{background:#fff1f2;color:#991b1b;border:1px solid #fecdd3}.notice{background:#eef2ff;color:#3730a3}.success{border-color:#a7e7c2;background:#f0fdf4}.references{display:grid;grid-template-columns:repeat(auto-fill,minmax(205px,1fr));gap:12px}.references article{border:1px solid #e2e8f0;border-radius:10px;padding:12px;display:grid;gap:8px}.references img,.placeholder{width:100%;aspect-ratio:1;object-fit:cover;border-radius:8px;background:#e2e8f0}.placeholder{display:grid;place-items:center;color:#64748b}.good{color:#157347}.upload{display:block;font-size:12px;cursor:pointer;color:#5146be}.upload input{padding:4px;font-size:12px;max-width:180px}.ids{display:flex;flex-wrap:wrap;gap:7px}.ids span{background:#f0f2f7;border-radius:6px;padding:5px 7px;font-size:12px}.advanced{border-top:1px solid #e2e8f0;padding-top:14px}.advanced summary,summary{cursor:pointer;color:#45536b;font-weight:600}.completion{margin-top:16px}.readiness-summary{display:flex;flex-wrap:wrap;gap:12px;font-size:13px;font-weight:600;margin:0 0 14px}.readiness-list{display:grid;gap:8px;margin-bottom:16px}.readiness-row{display:flex;flex-wrap:wrap;align-items:center;gap:12px;border:1px solid #e2e8f0;border-radius:8px;padding:10px 12px}.readiness-row>div{flex:1;min-width:160px}.readiness-row small{display:block}.reference-status{color:#a16207;font-size:12px;font-weight:600}.references article{scroll-margin-top:24px}.sprite-view{border-top:1px solid #e2e8f0;display:grid;gap:6px;padding:10px 0}.link{margin:4px 6px 4px 0}@media(max-width:850px){.episode{padding:16px}.workspace{grid-template-columns:1fr}nav{position:static;display:flex;overflow:auto}nav button{min-width:155px}.next{display:none}.two{grid-template-columns:1fr}header{align-items:start}h1{font-size:23px}}
 `]})
 export class EpisodePageComponent{
   readonly context=inject(ChannelContextService);private readonly projectContext=inject(VideoProjectContextService);
   private readonly http=inject(HttpClient);private readonly route=inject(ActivatedRoute);
   private readonly params=toSignal(this.route.queryParamMap,{initialValue:this.route.snapshot.queryParamMap});
   readonly projectId=computed(()=>this.params().get('projectId')??'');
+  readonly importRun=signal<ImportRun|null>(null);
+  readonly importPreview=signal<ImportPreview|null>(null);
+  readonly importActive=computed(()=>['QUEUED','RUNNING'].includes(this.importRun()?.status??''));
+  entryMode:'import'|'ai'='import';importMode:'automatic'|'guided'='automatic'; speakerLabels=false;importManuscript='';
+  private readonly destroyRef=inject(DestroyRef);
   readonly project=signal<Project|null>(null);readonly plan=signal<Plan|null>(null);readonly stage=signal<Stage>('story');
   readonly draft=signal<any>(null);readonly dirty=signal(false);readonly editingApproved=signal(false);
   readonly error=signal('');readonly message=signal('');readonly busy=signal(false);readonly steps=stages;
@@ -200,12 +253,13 @@ export class EpisodePageComponent{
   direction='';sceneId='';importText='';private generation=0;readonly library=signal<{id:string;label:string}[]>([]);libraryChoice:Record<string,string>={};
   brief:{premise:string;genre:string;durationSeconds:number;style:string;storyMode:'outline'|'full-manuscript';visualMode:'cinematic'|'layered-2d';voice?:StudioVoice}={storyMode:'full-manuscript',visualMode:'cinematic',premise:'',genre:'Psychological horror',durationSeconds:60,style:'Cinematic Indian atmosphere, realistic illustrated characters, natural lighting, no text'};
   changeVisualMode(){this.brief.style=this.brief.visualMode==='layered-2d'?'2D hand-drawn Indian horror illustration, matte ink outlines, painted backgrounds, dark indigo and amber palette, no text':'Cinematic Indian atmosphere, realistic illustrated characters, natural lighting, no text'}
-  constructor(){effect(()=>{const channel=this.context.selectedChannelId(),id=this.projectId();const token=++this.generation;this.project.set(null);this.plan.set(null);this.library.set([]);this.libraryChoice={};this.error.set('');this.message.set('');this.busy.set(false);if(channel&&id)void this.load(token)})}
+  constructor(){effect(()=>{const channel=this.context.selectedChannelId(),id=this.projectId();const token=++this.generation;this.project.set(null);this.plan.set(null);this.importRun.set(null);this.importPreview.set(null);this.importManuscript='';this.entryMode='import';this.library.set([]);this.libraryChoice={};this.error.set('');this.message.set('');this.busy.set(false);if(channel&&id)void this.load(token)});const timer=setInterval(()=>void this.pollImport(),3500);this.destroyRef.onDestroy(()=>clearInterval(timer))}
   private url(){return 'http://localhost:3000/api/v1/channels/'+this.context.selectedChannelId()+'/video-projects/'+this.projectId()+'/episode'}
   private async load(token=this.generation){
-    try{const p=await firstValueFrom(this.http.get<Project>(this.url(),{withCredentials:true}));if(token!==this.generation)return;
+    try{const [p,run]=await Promise.all([firstValueFrom(this.http.get<Project>(this.url(),{withCredentials:true})),firstValueFrom(this.http.get<ImportRun|null>(this.url()+'/import',{withCredentials:true}))]);if(token!==this.generation)return;
+      this.importRun.set(run);
       this.project.set(p);this.plan.set(p.plan);this.projectContext.select(this.context.selectedChannelId()!,p.projectId,p.title);
-      this.brief.visualMode=p.studioDefaults?.visualMode??'cinematic';this.brief.voice=p.studioDefaults?.voice;this.changeVisualMode();this.brief.premise=p.ideaPremise||p.title;this.brief.storyMode='full-manuscript';this.brief.durationSeconds=p.targetDuration||60;this.select(stages.find(s=>!p.plan?.approvedStages.includes(s.id))?.id??'shots',true);
+      this.brief.visualMode=p.studioDefaults?.visualMode??'layered-2d';this.brief.voice=p.studioDefaults?.voice;this.changeVisualMode();this.brief.premise=p.ideaPremise||p.title;this.brief.storyMode='full-manuscript';this.brief.durationSeconds=p.targetDuration||60;this.select(stages.find(s=>!p.plan?.approvedStages.includes(s.id))?.id??'shots',true);
     }catch(e){if(token===this.generation)this.error.set(this.err(e))}
   }
   reload(){if(this.dirty()&&!window.confirm('Discard unsaved changes and refresh?'))return;void this.load()}
@@ -219,6 +273,30 @@ export class EpisodePageComponent{
     try{const response=await fn();if(token===this.generation){onDone(response);this.message.set('Saved.')}}catch(e){if(token===this.generation){this.error.set(this.err(e));this.message.set('')}}finally{if(token===this.generation)this.busy.set(false)}}
   private post<T=Plan>(suffix:string,body:unknown){return firstValueFrom(this.http.post<T>(this.url()+suffix,body,{withCredentials:true,headers:new HttpHeaders({'X-CSRF-Token':this.context.csrfToken()})}))}
   private apply(p:Plan){this.plan.set(p);this.select(this.stage(),true)}
+  importStatusLabel(status:string){return ({QUEUED:'Queued',RUNNING:'Working',WAITING_REVIEW:'Review needed',FAILED:'Needs attention',INTERRUPTED:'Worker interrupted',PAUSED:'Paused',COMPLETED:'Handed off'} as Record<string,string>)[status]??status}
+  importWords(){return this.importManuscript.trim().split(/\s+/u).filter(Boolean).length}
+  importDuration(){const seconds=Math.round(this.importWords()/1.7);return Math.floor(seconds/60)+'m '+seconds%60+'s estimated'}
+  packageStages(p:ImportPreview){return Object.keys(p.package??{}).join(', ')}
+  packageSummary(p:ImportPreview){return JSON.stringify(p.package,null,2)}
+  previewImport(event:Event){const files=Array.from((event.target as HTMLInputElement).files??[]);if(!files.length)return;
+    this.importPreview.set(null);this.importManuscript='';
+    const body=new FormData();for(const file of files)body.append('files',file);
+    void this.action('Extracting your uploaded documents…',()=>this.post<ImportPreview>('/import/preview',body),preview=>{this.importPreview.set(preview);this.importManuscript=preview.text??''})
+  }
+  startImport(){const preview=this.importPreview();if(!preview)return;
+    const {ocr:_,...source}=preview; if(source.format==='manuscript')source.text=this.importManuscript;
+    if(!window.confirm('Use the displayed original manuscript or package and start background preparation? Generated visuals will still require review.'))return;
+    void this.action('Starting persistent preparation…',()=>this.post<ImportRun>('/import/start',{source,options:{genre:this.brief.genre,style:this.brief.style,visualMode:this.brief.visualMode,mode:this.importMode,speakerLabels:this.speakerLabels}}),run=>{this.importRun.set(run);void this.load()})
+  }
+  pauseImport(){void this.action('Requesting a pause…',()=>this.post<ImportRun>('/import/pause',{}),run=>{this.importRun.set(run);if(!this.importActive())void this.load()})}
+  resumeImport(){if(this.dirty())return;const interrupted=this.importRun()?.status==='INTERRUPTED';
+    if(interrupted&&!window.confirm('Confirm the previous worker and GPU provider jobs have stopped. Check AI Models → GPU reservation first.'))return;
+    void this.action('Resuming preparation…',()=>this.post<ImportRun>('/import/resume',{confirmedStopped:interrupted}),run=>this.importRun.set(run))
+  }
+  private async pollImport(){if(!this.importActive()||this.busy())return;const token=this.generation;
+    try{const run=await firstValueFrom(this.http.get<ImportRun|null>(this.url()+'/import',{withCredentials:true}));if(token!==this.generation)return;this.importRun.set(run);if(!this.importActive())void this.load(token)}
+    catch(e){if(token===this.generation)this.error.set(this.err(e))}
+  }
   start(){const p=this.project();if(!p)return;void this.action('Starting episode…',()=>this.post('',{...this.brief,language:p.language,aspectRatio:p.aspectRatio}),plan=>this.apply(plan))}
   blank(){this.draft.set(this.stage()==='story'?{title:this.project()?.title||'',logline:'',treatment:'',ending:'',rules:[],clues:[],scenes:[]}:[]);this.dirty.set(true)}
   importDraft(){try{this.draft.set(JSON.parse(this.importText));this.dirty.set(true);this.error.set('')}catch{this.error.set('Invalid JSON. Check the imported content.')}}

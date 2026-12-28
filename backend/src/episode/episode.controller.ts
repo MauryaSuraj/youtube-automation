@@ -1,22 +1,35 @@
-import { Body, Controller, Get, Param, ParseUUIDPipe, Post, Res, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common';
-import { FileInterceptor } from '@nestjs/platform-express';
+import { Body, Controller, Get, Param, ParseUUIDPipe, Post, Res, UploadedFile, UploadedFiles, UseGuards, UseInterceptors } from '@nestjs/common';
+import { FileInterceptor, FilesInterceptor } from '@nestjs/platform-express';
 import { ApiCookieAuth, ApiTags } from '@nestjs/swagger';
 import { Response } from 'express';
 import { CurrentUser } from '../common/auth/current-user.decorator';
 import { AuthenticatedUser } from '../common/auth/auth.types';
 import { SessionGuard } from '../common/auth/session.guard';
 import { EpisodeService } from './episode.service';
+import { StoryImportService } from './story-import.service';
+import type { Upload } from './story-import-extractor';
 
 @ApiTags('Guided episode studio')
 @ApiCookieAuth()
 @UseGuards(SessionGuard)
 @Controller({path:'channels/:channelId/video-projects/:projectId/episode',version:'1'})
 export class EpisodeController {
-  constructor(private readonly episodes:EpisodeService){}
+  constructor(private readonly episodes:EpisodeService,private readonly imports:StoryImportService){}
   @Get()
   get(@CurrentUser() u:AuthenticatedUser,@Param('channelId',ParseUUIDPipe)c:string,@Param('projectId',ParseUUIDPipe)p:string){return this.episodes.get(u.id,c,p)}
   @Post()
   start(@CurrentUser() u:AuthenticatedUser,@Param('channelId',ParseUUIDPipe)c:string,@Param('projectId',ParseUUIDPipe)p:string,@Body() b:unknown){return this.episodes.start(u.id,c,p,b)}
+  @Post('import/preview')
+  @UseInterceptors(FilesInterceptor('files',5,{limits:{fileSize:10*1024*1024,files:5,fields:0,parts:5}}))
+  previewImport(@CurrentUser() u:AuthenticatedUser,@Param('channelId',ParseUUIDPipe)c:string,@Param('projectId',ParseUUIDPipe)p:string,@UploadedFiles()files:Upload[]){return this.imports.preview(u.id,c,p,files??[])}
+  @Post('import/start')
+  startImport(@CurrentUser() u:AuthenticatedUser,@Param('channelId',ParseUUIDPipe)c:string,@Param('projectId',ParseUUIDPipe)p:string,@Body()b:unknown){return this.imports.start(u.id,c,p,b)}
+  @Get('import')
+  importStatus(@CurrentUser() u:AuthenticatedUser,@Param('channelId',ParseUUIDPipe)c:string,@Param('projectId',ParseUUIDPipe)p:string){return this.imports.status(u.id,c,p)}
+  @Post('import/resume')
+  resumeImport(@CurrentUser() u:AuthenticatedUser,@Param('channelId',ParseUUIDPipe)c:string,@Param('projectId',ParseUUIDPipe)p:string,@Body()b:unknown){return this.imports.resume(u.id,c,p,b)}
+  @Post('import/pause')
+  pauseImport(@CurrentUser() u:AuthenticatedUser,@Param('channelId',ParseUUIDPipe)c:string,@Param('projectId',ParseUUIDPipe)p:string){return this.imports.pause(u.id,c,p)}
   @Post('pilot')
   pilot(@CurrentUser() u:AuthenticatedUser,@Param('channelId',ParseUUIDPipe)c:string,@Param('projectId',ParseUUIDPipe)p:string,@Body()b:unknown){return this.episodes.startPilot(u.id,c,p,b)}
   @Post('stages/:stage/save')

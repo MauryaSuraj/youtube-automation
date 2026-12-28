@@ -955,7 +955,7 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     const queueJobId = randomUUID();
     const createRecord = () => this.prisma.$transaction(async (transaction) => {
       if (input.workflowClaim) {
-        await lockWorkflowClaim(transaction, input.workflowClaim, 'MEDIA');
+        await lockWorkflowClaim(transaction, input.workflowClaim, input.workflowClaim.stageName??'MEDIA');
         const script = await transaction.script.findFirst({
           where: { id: input.scriptId, ownerId: input.ownerId, channelId: input.channelId },
         });

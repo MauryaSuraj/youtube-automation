@@ -98,7 +98,7 @@ export class ChannelCleanupService {
             case 'research': result=await tx.researchRun.deleteMany({where:{...where,status:{in:['FAILED','COMPLETED']},ideas:{none:{}}}});break;
             case 'ideas': result=await tx.contentIdea.deleteMany({where:{...where,status:{in:['SUGGESTED','REJECTED','ARCHIVED']},videoProjects:{none:{}},calendarItems:{none:{}}}});break;
             case 'calendar': result=await tx.contentCalendar.deleteMany({where:{...where,status:'CANCELLED',videoProject:{is:null}}});break;
-            case 'projects': result=await tx.videoProject.deleteMany({where:{...where,calendarId:null,publication:{is:null},automationRun:{is:null},workflows:{none:{}}}});break;
+            case 'projects': result=await tx.videoProject.deleteMany({where:{...where,calendarId:null,publication:{is:null},automationRun:{is:null},workflows:{none:{}},OR:[{episodeImport:{is:null}},{episodeImport:{is:{status:{in:['PAUSED','FAILED']}}}}]}});break;
             case 'scripts': result=await tx.script.deleteMany({where:{...where,status:'DRAFT',videoProject:{is:null}}});break;
             case 'characters': result=await tx.character.deleteMany({where:{...where,status:'DRAFT',versions:{none:{OR:[{approved:true},{assets:{some:{}}}]}}}});break;
             case 'media': {
@@ -137,7 +137,7 @@ export class ChannelCleanupService {
       db.researchRun.findMany({where:{...scope,status:{in:['FAILED','COMPLETED']},ideas:{none:{}}},select:{id:true,prompt:true,status:true,updatedAt:true,generationState:true,_count:{select:{sources:true}}}}),
       db.contentIdea.findMany({where:{...scope,status:{in:['SUGGESTED','REJECTED','ARCHIVED']},videoProjects:{none:{}},calendarItems:{none:{}}},select:{id:true,title:true,status:true,updatedAt:true}}),
       db.contentCalendar.findMany({where:{...scope,status:'CANCELLED',videoProject:{is:null}},select:{id:true,title:true,status:true,updatedAt:true}}),
-      db.videoProject.findMany({where:scope,select:{id:true,title:true,updatedAt:true,scriptId:true,calendarId:true,publication:{select:{projectId:true}},automationRun:{select:{id:true}},_count:{select:{workflows:true}},episodePlan:{select:{approvedStages:true,references:true,handoffScriptId:true,revision:true,revisions:{select:{snapshot:true}}}}}}),
+      db.videoProject.findMany({where:scope,select:{id:true,title:true,updatedAt:true,scriptId:true,calendarId:true,publication:{select:{projectId:true}},automationRun:{select:{id:true}},_count:{select:{workflows:true}},episodeImport:{select:{status:true,updatedAt:true}},episodePlan:{select:{approvedStages:true,references:true,handoffScriptId:true,revision:true,revisions:{select:{snapshot:true}}}}}}),
       db.script.findMany({where:{...scope,status:'DRAFT'},include:{videoProject:{select:{id:true}},scenes:{select:{id:true,updatedAt:true},orderBy:{id:'asc'}},versions:{select:{id:true},orderBy:{id:'asc'}}}}),
       db.character.findMany({where:{...scope,status:'DRAFT',versions:{none:{OR:[{approved:true},{assets:{some:{}}}]}}},include:{versions:{select:{id:true,version:true,sheetRevision:true,approved:true},orderBy:{id:'asc'}}}}),
       db.mediaAsset.findMany({where:{ownerId},select:{id:true,channelId:true,scriptId:true,sceneId:true,characterId:true,kind:true,status:true,relativePath:true,updatedAt:true,metadata:true}}),
@@ -181,7 +181,7 @@ export class ChannelCleanupService {
     for(const entry of calendar)add('calendar',entry,entry.title,'Cancelled calendar entry with no video project.');
     const safeScript=(s:typeof scripts[number])=>!linkedScripts.has(s.id)&&!structuredRefs.has(s.id)&&!s.scenes.some(scene=>linkedScenes.has(scene.id))&&!reviews([s.id,...s.scenes.map(scene=>scene.id)],['SCRIPT','SCRIPT_SCENE']).some(a=>a.status==='APPROVED');
     for(const project of projects){
-      if(project.calendarId||project.publication||project.automationRun||project._count.workflows)continue;
+      if(project.calendarId||project.publication||project.automationRun||project._count.workflows||(project.episodeImport&&!["FAILED","PAUSED"].includes(project.episodeImport.status)))continue;
       const plan=project.episodePlan;
       if(plan&&(plan.approvedStages.length||plan.handoffScriptId||hasContent(plan.references)||plan.revisions.some(r=>{
         const snapshot=r.snapshot;
@@ -189,7 +189,7 @@ export class ChannelCleanupService {
       })))continue;
       const script=project.scriptId?scripts.find(s=>s.id===project.scriptId):undefined;
       if(project.scriptId&&(!script||!safeScript(script)))continue;
-      add('projects',project,project.title,plan?'Unapproved episode draft; removes its plan and revision history.':script?'Standalone project with an unused draft script; the script is retained.':'Unstarted project; linked idea, if any, is retained.',[plan?.revision,project.scriptId,script?.updatedAt]);
+      add('projects',project,project.title,plan?'Unapproved episode draft; removes its plan and revision history.':script?'Standalone project with an unused draft script; the script is retained.':'Unstarted project; linked idea, if any, is retained.',[plan?.revision,project.scriptId,script?.updatedAt,project.episodeImport?.status,project.episodeImport?.updatedAt]);
     }
     for(const script of scripts)if(!script.videoProject&&safeScript(script)){
       const history=reviews([script.id,...script.scenes.map(scene=>scene.id)],['SCRIPT','SCRIPT_SCENE']);

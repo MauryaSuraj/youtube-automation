@@ -414,6 +414,7 @@ model VideoProject {
   publication ProjectPublication?
   workflows  ProductionWorkflow[]
   episodePlan EpisodePlan?
+  episodeImport EpisodeImport?
   createdAt  DateTime         @default(now()) @map("created_at")
   updatedAt  DateTime         @updatedAt @map("updated_at")
 
@@ -441,6 +442,7 @@ enum WorkflowStageName {
   SCRIPT
   STORYBOARD
   MEDIA
+  CLIPS
   RENDER
   FINAL_RENDER
   SEO
@@ -999,4 +1001,25 @@ model MediaCleanupFile {
   @@unique([relativePath, fingerprint])
   @@index([ownerId, channelId, removedAt])
   @@map("media_cleanup_files")
+}
+
+
+// Persistent, one-unit-at-a-time external story preparation.
+model EpisodeImport {
+  projectId String @id @map("project_id") @db.Uuid
+  project VideoProject @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  source Json
+  analysis Json @default("[]")
+  mode String
+  status String @default("QUEUED")
+  step String @default("Importing story")
+  message String?
+  error String?
+  pauseRequested Boolean @default(false) @map("pause_requested")
+  heartbeat DateTime?
+  claimToken String? @map("claim_token") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+  @@index([status, updatedAt])
+  @@map("episode_imports")
 }

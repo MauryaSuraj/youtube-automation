@@ -137,7 +137,7 @@ export function validateStage(stage: Stage, content: Content, brief: Brief, comp
       const expected=screenplaySpeech(screenplay).map(p=>p.text).join(' ');
       if(normalize(group.shots.map(x=>x.narration).join(' '))!==normalize(expected))
         throw new Error('Shots must preserve the approved narration and dialogue in order for '+p.id);
-      const speech=assignSpeech([{speaker:'narrator',text:screenplay.narration},...screenplay.dialogues.map(d=>({speaker:d.characterId,text:d.text}))],group.shots.map(s=>s.narration));
+      const speech=assignSpeech(screenplaySpeech(screenplay),group.shots.map(s=>s.narration));
       group.shots.forEach((shot,i)=>{if(shot.engine==='layered-2d'&&shot.layers?.some(l=>l.lipSync==='amplitude'&&!speech[i].some(s=>s.speaker===l.characterId)))throw new Error('Mouth animation on '+shot.id+' requires dialogue spoken by that character in this shot.');});
 
     }
