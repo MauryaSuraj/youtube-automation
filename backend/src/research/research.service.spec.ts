@@ -178,7 +178,19 @@ describe('resumable horror concept research',()=>{
    review.mockResolvedValue({text:'{"decision":"revise","issue":"The plot is incoherent."}',doneReason:'stop'});
    await expect(service.continueResearch('owner','channel','run')).rejects.toThrow('The plot is incoherent');
    expect(run.generationState.selected).toHaveLength(0);expect(run.status).toBe('FAILED');
-   expect(prisma.contentIdea.create).not.toHaveBeenCalled();expect(review).toHaveBeenCalledTimes(2);
+   expect(prisma.contentIdea.create).not.toHaveBeenCalled();expect(review).toHaveBeenCalledTimes(3);
+ });
+ it('checkpoints the repaired draft only after the new editorial pass',async()=>{
+   const {run,generate,review,service,prisma}=setup(0);
+   const first=idea(0);
+   const revised={...first,ending:'चौकीदार अंतिम दरवाजा बंद करता है और सुबह देखता है कि पुराने नक्शे पर उसका अपना घर गायब है।'};
+   generate.mockResolvedValueOnce({text:JSON.stringify({ideas:[first]}),doneReason:'stop'}).mockResolvedValueOnce({text:JSON.stringify({ideas:[revised]}),doneReason:'stop'});
+   review.mockResolvedValueOnce({text:'{"decision":"revise","issue":"Tie the ending to the disappearing rooms."}',doneReason:'stop'});
+   const result=await service.continueResearch('owner','channel','run');
+   expect(result.progress?.completed).toBe(1);
+   expect(run.generationState.selected).toEqual([revised]);
+   expect(generate).toHaveBeenCalledTimes(2);expect(review).toHaveBeenCalledTimes(2);
+   expect(prisma.contentIdea.create).not.toHaveBeenCalled();
  });
  it('does not regenerate a saved final concept if ranking must be retried',async()=>{
    const {run,generate,service,prisma}=setup(15);
