@@ -21,6 +21,10 @@ export class RenderController {
     const audio=await this.render.previewMusic(user.id,channelId,mood);
     response.setHeader('Cache-Control','no-store');response.type('audio/wav').send(audio);
   }
+  @Get('channels/:channelId/render-settings/sound-preview/:effect')
+  async soundPreview(@CurrentUser() user:AuthenticatedUser,@Param('channelId') channelId:string,@Param('effect') effect:string,@Res() response:Response){
+    const audio=await this.render.previewSound(user.id,channelId,effect);response.setHeader('Cache-Control','no-store');response.type('audio/wav').send(audio);
+  }
   @Post('channels/:channelId/render-settings')
   saveSettings(@CurrentUser() user:AuthenticatedUser,@Param('channelId') channelId:string,@Body() body:unknown){return this.render.saveEditing(user.id,channelId,body);}
 

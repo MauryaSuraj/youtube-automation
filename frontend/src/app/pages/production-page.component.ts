@@ -34,7 +34,7 @@ interface RenderProject {
   errorMessage: string | null;
   outputs: RenderOutput[];
   renderJobs: Array<{ id: string; status: string; attempts: number; progress: number; errorMessage: string | null }>;
-  timeline?: Array<{sceneNumber:number;sceneTitle:string;durationSeconds:number;musicMood?:string;musicSource?:string}>;
+  timeline?: Array<{sceneNumber:number;sceneTitle:string;durationSeconds:number;musicMood?:string;musicSource?:string;plannedDurationSeconds?:number;audioDuration?:number;captionTiming?:string;timingWarning?:string;soundCueWarnings?:string[]}>;
   qualityChecks: Array<{ passed: boolean; durationSeconds: number | null; hasVideo: boolean; hasAudio: boolean }>;
 }
 
@@ -127,6 +127,12 @@ interface RenderProject {
                     }
                   </details>
                 }
+                @if(project.timeline?.length){<details class="score-plan"><summary>Shot timing, subtitles and sound checks</summary>
+                  @for(shot of project.timeline;track shot.sceneNumber){<div><strong>{{shot.sceneNumber}}. {{shot.sceneTitle}}</strong> · {{shot.durationSeconds}}s
+                    @if(shot.audioDuration!==undefined){<small>Planned {{shot.plannedDurationSeconds??shot.durationSeconds}}s · voice {{shot.audioDuration.toFixed(1)}}s · caption timing {{shot.captionTiming??'estimated'}}</small>}
+                    @if(shot.timingWarning){<small class="error">{{shot.timingWarning}}</small>}
+                    @for(warning of shot.soundCueWarnings??[];track $index){<small class="error">{{warning}}</small>}</div>}
+                </details>}
                 @if (project.qualityChecks[0]; as quality) {
                   <div class="quality">
                     Quality: {{ quality.passed ? 'Passed' : 'Failed' }}

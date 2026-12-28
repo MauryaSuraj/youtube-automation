@@ -35,6 +35,15 @@ describe('automation flow',()=>{
     expect(f.publications.queue).toHaveBeenCalledWith('owner','channel','project',{madeForKids:false,syntheticContent:true,mode:'PRIVATE'});
     expect(f.prisma.automationRun.update).toHaveBeenCalledWith(expect.objectContaining({data:expect.objectContaining({status:'PUBLISHING'})}));
   });
+  it('requires explicit packaging approval when configured, and accepts it after review',async()=>{
+    const f=setup();const gated={...config,requirePackagingReview:true};
+    f.prisma.channelAutomation.findUnique.mockResolvedValue({enabled:true,config:gated} as any);
+    await f.service['advance']({...run,config:gated} as any);
+    expect(f.publications.queue).not.toHaveBeenCalled();
+    Object.assign(f.project.publication,{packagingApprovedAt:new Date()});
+    await f.service['advance']({...run,config:gated} as any);
+    expect(f.publications.queue).toHaveBeenCalledWith('owner','channel','project',{madeForKids:false,syntheticContent:true,mode:'PRIVATE'},true);
+  });
   it('does not upload when recurrence was disabled or audience changed',async()=>{
     const f=setup();f.prisma.channelAutomation.findUnique.mockResolvedValue({enabled:false,config});
     await f.service['advance'](run as any);

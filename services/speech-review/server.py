@@ -34,9 +34,11 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError()
             with tempfile.NamedTemporaryFile(suffix=".wav") as f:
                 f.write(raw); f.flush()
-                segments, _ = model.transcribe(f.name, language=language, beam_size=3, vad_filter=True)
+                segments, _ = model.transcribe(f.name, language=language, beam_size=3, vad_filter=True, word_timestamps=True)
+                segments = list(segments)
                 text = " ".join(segment.text.strip() for segment in segments)
-            self.reply(200, {"text": text, "model": name})
+                words = [{"word": w.word.strip(), "start": w.start, "end": w.end} for segment in segments for w in (segment.words or []) if w.word.strip() and w.start is not None and w.end is not None]
+            self.reply(200, {"text": text, "model": name, "wordTimes": words[:1200]})
         except ValueError:
             self.reply(400, {"error": "invalid audio"})
         except Exception:

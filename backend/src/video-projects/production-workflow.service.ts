@@ -389,11 +389,16 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
             asset.metadata = approved;
           }
         }
-        const allApproved = current.every(scene => requiredMediaKinds(script.productionMode,episodeShot(script.content,scene.id)?.engine).every(kind =>
+        let allApproved = current.every(scene => requiredMediaKinds(script.productionMode,episodeShot(script.content,scene.id)?.engine).every(kind =>
           assets.some(asset => asset.sceneId === scene.id && asset.kind === kind && Boolean(asset.relativePath) &&
             (guided?isHumanApprovedAsset:isApprovedAsset)(asset.metadata, script.version, scene.revision)),
         ));
-        if(!allApproved&&guided&&project.episodeImport&&startStage){
+        let dependencyIssue:string|undefined;
+        if(allApproved&&guided){
+          try{selectRenderManifest(current,assets,script.version,script.productionMode,undefined,script.content);}
+          catch(error){allApproved=false;dependencyIssue=error instanceof Error?error.message:'Selected media dependencies changed.';}
+        }
+        if(!allApproved&&guided&&startStage){
           // A separate durable stage avoids replaying the completed MEDIA queue entry.
           // The owner still reviews all stills and audio; never auto-approve or retry failed clips.
           const clipsStage=await transaction.productionWorkflowStage.findUnique({where:{workflowId_name:{workflowId,name:'CLIPS'}}});
@@ -428,7 +433,7 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
             } else if (latest.some(job => job.status === 'FAILED' || job.status === 'CANCELLED')) {
               message = 'Some media jobs failed or were cancelled. Inspect their errors and regenerate missing assets from the project.';
             } else if(hasEpisodeVideo(script.content)) {
-              message = 'Approve shot images and voices; generate or import and approve the selected 2D or LTX clips in project media.';
+              message = dependencyIssue??'Approve shot images and voices; generate or import and approve the selected 2D or LTX clips in project media.';
             }
           }
           return transaction.productionWorkflow.update({
@@ -648,11 +653,14 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
       }
       const assets = await this.prisma.mediaAsset.findMany({
         where: { ownerId, channelId, scriptId: input.scriptId, sceneId: scene.id, status: 'READY' },
-        select: { kind: true, metadata: true, relativePath: true },
+        select: { id:true,kind: true, metadata: true, relativePath: true },orderBy:[{createdAt:'desc'},{id:'desc'}],
       });
+      const image=assets.find(a=>a.kind==='SCENE_IMAGE'&&a.relativePath&&isHumanApprovedAsset(a.metadata,input.scriptVersion,scene.revision));
+      const voice=assets.find(a=>a.kind==='VOICE_AUDIO'&&a.relativePath&&isHumanApprovedAsset(a.metadata,input.scriptVersion,scene.revision));
       const hasCurrent = (kind: 'SCENE_IMAGE' | 'VOICE_AUDIO' | 'SCENE_VIDEO') => assets.some(
         asset => asset.kind === kind && Boolean(asset.relativePath) &&
-          isCurrentAsset(asset.metadata, input.scriptVersion, scene.revision),
+          isCurrentAsset(asset.metadata, input.scriptVersion, scene.revision)&&
+          (kind!=='SCENE_VIDEO'||!asset.metadata||typeof asset.metadata!=='object'||Array.isArray(asset.metadata)||(!asset.metadata.referenceImageAssetId||asset.metadata.referenceImageAssetId===image?.id)&&(!asset.metadata.referenceVoiceAssetId||asset.metadata.referenceVoiceAssetId===voice?.id)),
       );
       const mediaClaim = { ...claim, stageName, scriptVersion: input.scriptVersion, sceneRevision: scene.revision };
       if (initial.productionMode === 'VISUAL_STORY') {
@@ -667,7 +675,7 @@ export class ProductionWorkflowService implements OnModuleInit, OnModuleDestroy 
         jobs.push(job.id);
       }
       const shot=episodeShot(initial.content,scene.id),shotEngine=shot?.engine;
-      const needsVoice=shot?.layeredPlan?.layers.some(l=>l.lipSync==='amplitude');
+      const needsVoice=shotEngine==='layered-2d';
       if((!needsVoice||assets.some(a=>a.kind==='VOICE_AUDIO'&&isHumanApprovedAsset(a.metadata,input.scriptVersion,scene.revision)))&&isClipEngine(shotEngine)&&(shotEngine==='layered-2d'||(current.characterIds.length<=1&&this.media.videoConfigured()))&&!hasCurrent('SCENE_VIDEO')&&assets.some(a=>a.kind==='SCENE_IMAGE'&&isHumanApprovedAsset(a.metadata,input.scriptVersion,scene.revision))){
         const job=await this.media.requestSceneVideo(ownerId,channelId,input.scriptId,scene.id,mediaClaim);jobs.push(job.id);
       }

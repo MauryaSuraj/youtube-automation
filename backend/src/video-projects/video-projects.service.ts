@@ -1,3 +1,4 @@
+import { shotTiming } from '../media/shot-timing';
 import { parseResearchStrategy } from '../research/content-intelligence';
 import { episodeShot, isGuidedEpisode } from '../episode/episode-shot';
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
@@ -234,7 +235,8 @@ export class VideoProjectsService {
       this.prisma.scriptScene.findMany({ where: { ownerId, channelId, scriptId: script.id }, orderBy: { sceneNumber: 'asc' } }),
       this.prisma.mediaAsset.findMany({
         where: { ownerId, channelId, scriptId: script.id, status: 'READY', kind: { in: ['SCENE_IMAGE', 'VOICE_AUDIO', 'SCENE_VIDEO'] } },
-        select: { sceneId: true, kind: true, metadata: true, relativePath: true },
+        select: { id:true,sceneId: true, kind: true, metadata: true, relativePath: true },
+        orderBy:[{createdAt:'desc'},{id:'desc'}],
       }),
       this.prisma.mediaJob.findMany({
         where: { ownerId, channelId, scriptId: script.id },
@@ -257,10 +259,15 @@ export class VideoProjectsService {
     ]);
     const sceneStates = scenes.map((scene) => {
       const revision = sceneRevision(scene);
-      const approved = (kind: 'SCENE_IMAGE' | 'VOICE_AUDIO' | 'SCENE_VIDEO') => assets.some(
-        (asset) => asset.sceneId === scene.id && asset.kind === kind && Boolean(asset.relativePath) &&
-          (isGuidedEpisode(script.content)?isHumanApprovedAsset:isApprovedAsset)(asset.metadata, script.version, revision),
-      );
+      const currentApproved=(kind:string)=>assets.find(asset=>asset.sceneId===scene.id&&asset.kind===kind&&Boolean(asset.relativePath)&&(isGuidedEpisode(script.content)?isHumanApprovedAsset:isApprovedAsset)(asset.metadata,script.version,revision));
+      const image=currentApproved('SCENE_IMAGE'),voice=currentApproved('VOICE_AUDIO');
+      const video=assets.find(asset=>{
+        const metadata=asset.metadata as {referenceImageAssetId?:string;referenceVoiceAssetId?:string};
+        return asset.sceneId===scene.id&&asset.kind==='SCENE_VIDEO'&&Boolean(asset.relativePath)&&(isGuidedEpisode(script.content)?isHumanApprovedAsset:isApprovedAsset)(asset.metadata,script.version,revision)&&
+          (!metadata?.referenceImageAssetId||metadata.referenceImageAssetId===image?.id)&&(!metadata?.referenceVoiceAssetId||metadata.referenceVoiceAssetId===voice?.id);
+      });
+      const voiceDuration=(voice?.metadata as {durationSeconds?:number}|undefined)?.durationSeconds;
+      const timing=typeof voiceDuration==='number'&&Number.isFinite(voiceDuration)&&voiceDuration>0?shotTiming(scene.durationSeconds,voiceDuration,episodeShot(script.content,scene.id)?.engine):undefined;
       return {
         id: scene.id, revision, sceneNumber: scene.sceneNumber, title: scene.sceneTitle,
         narration: scene.narration, visualDescription: scene.visualDescription, durationSeconds: scene.durationSeconds,
@@ -274,7 +281,7 @@ export class VideoProjectsService {
           if(!q||typeof q.decision!=='string'||!['PASS','FAIL','REVIEW_REQUIRED'].includes(q.decision))return [];
           return [{kind:a.kind,decision:q.decision,issues:Array.isArray(q.issues)?q.issues.filter((x):x is string=>typeof x==='string').slice(0,6):[]}];
         }),
-        imageApproved: approved('SCENE_IMAGE'), voiceApproved: approved('VOICE_AUDIO'), videoApproved: approved('SCENE_VIDEO'),
+        imageApproved: !!image, voiceApproved: !!voice, videoApproved: !!video,...(timing?{timing}:{}),
       };
     });
     const characterIds = [...new Set(scenes.flatMap(scene => scene.characterIds))];

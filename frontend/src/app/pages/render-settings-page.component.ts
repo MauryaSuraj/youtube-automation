@@ -33,6 +33,10 @@ interface Config {music:string|null;musicMode:'fixed'|'adaptive';moodTracks:Part
 @if(form.controls.musicMode.value==='fixed'){<label><input type="checkbox" formControlName="duckFixed"> Lower music automatically while narration plays</label>}
 <label>Music volume (0–30%)<input type="range" min="0" max=".3" step=".01" formControlName="musicVolume"><span>{{percentage(form.controls.musicVolume.value)}}% of source level</span></label>
 <h3>Sound effects & editing</h3>
+<div class="preview"><p>Listen to the original local effect library before selecting cues in the storyboard. Auto resolves only recognized descriptions; unsupported cues are reported in Render Studio.</p>
+<label>Sound effect<select #sound>@for(item of soundEffects();track item){<option [value]="item">{{item.replaceAll('-',' ')}}</option>}</select></label>
+<button type="button" class="secondary" [disabled]="!soundEffects().length||previewBusy()" (click)="previewSound(sound.value)">Preview effect</button>
+@if(soundUrl()){<audio controls [src]="soundUrl()" aria-label="Scene sound effect"></audio>}</div>
 <label>Scene-cut sound cue (optional)<select formControlName="cue"><option value="">None</option>@for(track of tracks();track track){<option [value]="track">{{track}}</option>}</select></label>
 <label>Sound cue volume<input type="number" min="0" max=".35" step=".01" formControlName="cueVolume"></label>
 @if(usesTracks()){<label class="check"><input type="checkbox" formControlName="licensed"> I have the rights to use these tracks on this channel.</label>}
@@ -47,7 +51,7 @@ interface Config {music:string|null;musicMode:'fixed'|'adaptive';moodTracks:Part
 export class RenderSettingsPageComponent{
  readonly context=inject(ChannelContextService);private readonly http=inject(HttpClient);private readonly fb=inject(FormBuilder);private readonly destroy=inject(DestroyRef);
  readonly moods=moods;readonly moodLabel=(mood:Mood)=>labels[mood];readonly percentage=(n:number)=>Math.round(n*100);
- readonly tracks=signal<string[]>([]);readonly busy=signal(false);readonly loaded=signal(false);readonly saved=signal(false);readonly error=signal('');
+ readonly soundEffects=signal<string[]>([]);readonly soundUrl=signal('');readonly tracks=signal<string[]>([]);readonly busy=signal(false);readonly loaded=signal(false);readonly saved=signal(false);readonly error=signal('');
  readonly previewUrl=signal('');readonly previewBusy=signal(false);private previewSub?:Subscription;
  readonly form=this.fb.nonNullable.group({music:[''],musicMode:this.fb.nonNullable.control<'fixed'|'adaptive'>('fixed'),moodTracks:this.fb.nonNullable.group({calm:[''],mystery:[''],suspense:[''],fear:[''],chase:[''],sadness:[''],hope:['']}),duckFixed:[true],musicVolume:[.12],cue:[''],cueVolume:[.12],licensed:[false],captions:[true],transition:['cut'],animateStills:[true]});
  constructor(){
@@ -55,17 +59,17 @@ export class RenderSettingsPageComponent{
   this.destroy.onDestroy(()=>{changes.unsubscribe();this.clearPreview();});
   effect(cleanup=>{
    this.context.channelVersion();const id=this.context.selectedChannelId();
-   untracked(()=>this.clearPreview());this.loaded.set(false);this.saved.set(false);this.error.set('');this.tracks.set([]);
+   untracked(()=>this.clearPreview());this.loaded.set(false);this.saved.set(false);this.error.set('');this.tracks.set([]);this.soundEffects.set([]);
    if(!id)return;
-   const sub=this.http.get<{config:Config;tracks:string[]}>(this.url(id),{withCredentials:true}).subscribe({next:r=>{
+   const sub=this.http.get<{config:Config;tracks:string[];soundEffects?:string[]}>(this.url(id),{withCredentials:true}).subscribe({next:r=>{
     if(this.context.selectedChannelId()!==id)return;
-    this.tracks.set(r.tracks);this.form.reset({...r.config,music:r.config.music??'',cue:r.config.cue??'',musicMode:r.config.musicMode??'fixed',duckFixed:r.config.duckFixed??false,moodTracks:Object.fromEntries(moods.map(m=>[m,r.config.moodTracks?.[m]??'']))},{emitEvent:false});this.loaded.set(true);
+    this.tracks.set(r.tracks);this.soundEffects.set(r.soundEffects??[]);this.form.reset({...r.config,music:r.config.music??'',cue:r.config.cue??'',musicMode:r.config.musicMode??'fixed',duckFixed:r.config.duckFixed??false,moodTracks:Object.fromEntries(moods.map(m=>[m,r.config.moodTracks?.[m]??'']))},{emitEvent:false});this.loaded.set(true);
    },error:e=>this.error.set(e.error?.message??'Could not load editing preferences')});cleanup(()=>sub.unsubscribe());
   });
  }
  private url(id:string){return 'http://localhost:3000/api/v1/channels/'+id+'/render-settings';}
  usesTracks(){const v=this.form.getRawValue();return !!v.cue||(v.musicMode==='adaptive'?Object.values(v.moodTracks).some(Boolean):!!v.music);}
- private clearPreview(){this.previewSub?.unsubscribe();this.previewSub=undefined;const url=this.previewUrl();if(url)URL.revokeObjectURL(url);this.previewUrl.set('');this.previewBusy.set(false);}
+ private clearPreview(){this.previewSub?.unsubscribe();this.previewSub=undefined;const url=this.previewUrl();if(url)URL.revokeObjectURL(url);this.previewUrl.set('');if(this.soundUrl())URL.revokeObjectURL(this.soundUrl());this.soundUrl.set('');this.previewBusy.set(false);}
  preview(mood:string){
   const id=this.context.selectedChannelId();if(!id||!moods.includes(mood as Mood))return;
   this.clearPreview();this.error.set('');this.previewBusy.set(true);
@@ -74,6 +78,7 @@ export class RenderSettingsPageComponent{
    error:()=>this.error.set('Could not prepare the saved music sample. Check the selected track and try again.')
   });
  }
+ previewSound(effect:string){const id=this.context.selectedChannelId();if(!id||!this.soundEffects().includes(effect))return;this.clearPreview();this.previewBusy.set(true);this.previewSub=this.http.get(this.url(id)+'/sound-preview/'+effect,{withCredentials:true,responseType:'blob'}).pipe(finalize(()=>this.previewBusy.set(false))).subscribe({next:b=>{if(this.context.selectedChannelId()===id)this.soundUrl.set(URL.createObjectURL(b));},error:()=>this.error.set('Could not preview effect')});}
  save(){
   const id=this.context.selectedChannelId();if(!id)return;const value=this.form.getRawValue();
   if(this.usesTracks()&&!value.licensed){this.error.set('Confirm rights to the selected tracks');return;}

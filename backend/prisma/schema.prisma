@@ -893,10 +893,13 @@ model ProjectPublication {
   uploadSessionEncrypted String? @map("upload_session_encrypted")
   errorMessage String? @map("error_message")
   thumbnailStatus String? @map("thumbnail_status")
+  thumbnailDesign Json? @map("thumbnail_design")
+  packagingApprovedAt DateTime? @map("packaging_approved_at")
   statistics Json @default("{}")
   audienceInsights Json @default("{}") @map("audience_insights")
   lastSyncedAt DateTime? @map("last_synced_at")
   lastSyncAttemptAt DateTime? @map("last_sync_attempt_at")
+  lastAudienceSyncAttemptAt DateTime? @map("last_audience_sync_attempt_at")
   remotePublishedAt DateTime? @map("remote_published_at")
   metricSnapshots PublicationMetricSnapshot[]
   createdAt DateTime @default(now()) @map("created_at")

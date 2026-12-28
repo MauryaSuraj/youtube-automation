@@ -6,7 +6,7 @@ import { ChannelContextService } from '../channel-context.service';
 interface Snapshot {observedAt:string;statistics:Record<string,string|undefined>}
 interface Report {startDate:string;endDate:string;averageViewDuration?:number;averageViewPercentage?:number;estimatedMinutesWatched?:number;first30?:{seconds:number;watchRatio:number};retention:{position:number;watchRatio:number}[];retentionUnavailable?:boolean}
 interface Manual {startDate:string;endDate:string;ctrPercent?:number;first30Percent?:number;notes?:string}
-interface Stats {audienceInsights?:{report?:Report;manual?:Manual};projectId:string;projectTitle:string;youtubeVideoId:string|null;status:string;lastSyncedAt:string|null;statistics:Record<string,string | undefined>;errorMessage:string|null;metricSnapshots?:Snapshot[];remotePublishedAt?:string|null}
+interface Stats {audienceInsights?:{report?:Report;manual?:Manual;sync?:{status:string;attemptedAt:string;message?:string}};projectId:string;projectTitle:string;youtubeVideoId:string|null;status:string;lastSyncedAt:string|null;statistics:Record<string,string | undefined>;errorMessage:string|null;metricSnapshots?:Snapshot[];remotePublishedAt?:string|null}
 @Component({standalone:true,imports:[RouterLink,FormsModule],template:`
 <div class="page"><h1>Channel analytics</h1><p>Actual YouTube video statistics from the connected channel. Automatically refreshed approximately every six hours while this application is online and the channel is active. Missing metrics are unavailable, not zero. Recent observations inform future topic research.</p>
 @if(error()){<p role="alert">{{error()}}</p>}
@@ -16,6 +16,7 @@ interface Stats {audienceInsights?:{report?:Report;manual?:Manual};projectId:str
 <a [routerLink]="['/channels',context.selectedChannelId(),'publishing']" [queryParams]="{projectId:row.projectId}">Publishing details</a>
 @if(row.youtubeVideoId){<button (click)="sync(row)" [disabled]="busy()">Sync counts</button><button (click)="audience(row)" [disabled]="busy()">Fetch watch and retention report</button>
   <small style="display:block;margin:10px 0">Requires YouTube Analytics API and renewed Google consent. Reports can lag; missing values are not zero.</small>
+  @if(row.audienceInsights?.sync;as sync){<p>Automatic watch report: {{sync.status}} · {{sync.attemptedAt.slice(0,10)}} {{sync.message??''}}</p>}
   @if(row.audienceInsights?.report;as r){
     <h4>Watch performance · {{r.startDate}} to {{r.endDate}}</h4>
     <p>Average view: {{r.averageViewDuration??'—'}} seconds · {{r.averageViewPercentage??'—'}}% · Watch time: {{r.estimatedMinutesWatched??'—'}} minutes</p>

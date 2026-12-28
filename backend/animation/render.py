@@ -18,7 +18,7 @@ def load(path):
         return image.convert("RGBA")
 
 
-def sprite(path):
+def sprite(path, anchor=None, return_anchor=False):
     image = load(path)
     r, g, b, a = image.split()
     # Preserve already transparent PNGs. Otherwise remove only a dominant green screen,
@@ -38,7 +38,17 @@ def sprite(path):
     if not .04 <= visible <= .92:
         raise ValueError("Cutout alpha invalid: use a full-body subject with an isolated background.")
     box = a.point(lambda v: 255 if v > 24 else 0).getbbox()
-    return image.crop(box)
+    if anchor:
+        source_size, base_box = anchor
+        if image.size != source_size:
+            raise ValueError("Mouth/blink sprite must share the approved base pose canvas dimensions.")
+        # A fixed base crop prevents re-scaling or jumping whenever eyes/mouth change.
+        bw,bh=base_box[2]-base_box[0],base_box[3]-base_box[1]
+        if any(abs(a-b)>max(4,(bw if i%2==0 else bh)*.08) for i,(a,b) in enumerate(zip(box,base_box))):
+            raise ValueError("Mouth/blink sprite silhouette differs from base pose; align the cutout and review again.")
+        box=base_box
+    result=image.crop(box)
+    return (result,(image.size,box)) if return_anchor else result
 
 
 def mouth_active(plan, layer, frame, audio):
@@ -60,7 +70,11 @@ def mouth_active(plan, layer, frame, audio):
     start = int(second * rate)
     values = samples[start:start+max(1,rate//plan["fps"])]
     rms = math.sqrt(sum(v*v for v in values)/max(1,len(values)))
-    return rms > 360 and frame % 6 < 4
+    # The short preceding audio window reduces single-frame flicker; no fixed
+    # every-six-frame mouth cycle and no invented phoneme classification.
+    prior=samples[max(0,start-rate//plan["fps"]):start]
+    previous=math.sqrt(sum(v*v for v in prior)/max(1,len(prior)))
+    return rms > 440 or (rms > 240 and previous > 600)
 
 
 @lru_cache(maxsize=8)
@@ -129,6 +143,14 @@ def render(plan, frame, background, sprites, audio=None):
         height = max(1, round(layer["height"] * h * scale))
         width = max(1, round(height * source.width / source.height))
         resized = source.resize((width, height), Image.Resampling.LANCZOS)
+        if motion in ("lean-in","recoil"):
+            # Controlled whole-cutout pose shift with a smooth settle. This
+            # is not joint rigging; the approved anatomy stays unchanged.
+            direction=1 if layer["x"]<=.5 else -1
+            angle=(-direction*4*math.sin(math.pi*t) if motion=="lean-in"
+                   else direction*7*(math.sin(math.pi*min(1,t*2.5))**2))
+            resized=resized.rotate(angle,resample=Image.Resampling.BICUBIC,expand=True)
+            width,height=resized.size
         x = round((layer["x"]+drift)*w-width/2)
         y = round(layer["bottom"]*h-height)
         if preset != "none" and .65<=layer["bottom"]<=1.02 and layer["height"]<=1:
@@ -158,7 +180,10 @@ def main():
         plan = json.load(file)
     w, h = plan["width"], plan["height"]
     bg = ImageOps.fit(load(plan["background"]), (w,h), method=Image.Resampling.LANCZOS)
-    sprites = [(layer, sprite(layer["file"]), sprite(layer["speakingFile"]) if layer.get("speakingFile") else None, sprite(layer["blinkingFile"]) if layer.get("blinkingFile") else None) for layer in plan["layers"]]
+    sprites=[]
+    for layer in plan["layers"]:
+        base,anchor=sprite(layer["file"],return_anchor=True)
+        sprites.append((layer,base,sprite(layer["speakingFile"],anchor) if layer.get("speakingFile") else None,sprite(layer["blinkingFile"],anchor) if layer.get("blinkingFile") else None))
     audio = None
     if plan.get("audio"):
         with wave.open(plan["audio"]["file"],"rb") as wav:

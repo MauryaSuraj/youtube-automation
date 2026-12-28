@@ -1,3 +1,4 @@
+import { ThumbnailDesignSchema,ThumbnailApprovalSchema,SavedThumbnailSchema,composeThumbnail } from './thumbnail-studio';
 import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { Prisma, ProjectPublication } from '@prisma/client';
 import { z } from 'zod';
@@ -82,7 +83,7 @@ export class PublicationService implements OnModuleInit, OnModuleDestroy {
       if (current && (LOCKED as readonly string[]).includes(current.status)) throw new ConflictException('Publication already in progress');
       const item = await tx.projectPublication.upsert({ where: { projectId },
         create: { projectId, renderProjectId, scriptVersion, metadata, metadataSource },
-        update: { renderProjectId, scriptVersion, metadata, metadataSource, status: 'DRAFT', errorMessage: null, uploadSessionEncrypted: null } });
+        update: { renderProjectId, scriptVersion, metadata, metadataSource,packagingApprovedAt:null,...(current?.renderProjectId===renderProjectId&&current?.scriptVersion===scriptVersion?{}:{thumbnailDesign:Prisma.DbNull,thumbnailStatus:null}), status: 'DRAFT', errorMessage: null, uploadSessionEncrypted: null } });
       if (claim) await completeWorkflowStage(tx, claim, 'SEO', { projectId, renderProjectId, metadataSource }, {
         status: 'COMPLETED', stage: 'EXPORT_READY', message: 'Final MP4 and SEO are ready. Review Publishing, or enable your channel publishing policy.' });
       return item;
@@ -95,12 +96,70 @@ export class PublicationService implements OnModuleInit, OnModuleDestroy {
     const metadata = SeoSchema.safeParse(body);
     if (!metadata.success) throw new BadRequestException(metadata.error.message);
     const result = await this.prisma.projectPublication.updateMany({ where: { projectId, status: { in: ['DRAFT','READY','FAILED'] }, uploadSessionEncrypted: null },
-      data: { metadata: metadata.data, metadataSource: 'owner-edited', status: 'READY', errorMessage: null } });
+      data: { metadata: metadata.data, metadataSource: 'owner-edited', packagingApprovedAt:null,status: 'READY', errorMessage: null } });
     if (!result.count) throw new ConflictException('Publication is unavailable or locked');
     return this.get(ownerId, channelId, projectId);
   }
 
-  async queue(ownerId: string, channelId: string, projectId: string, body: unknown) {
+  private async thumbnailContext(ownerId:string,channelId:string,projectId:string,editable:boolean){
+    await this.project(ownerId,channelId,projectId);
+    const row=await this.prisma.projectPublication.findUnique({where:{projectId}});
+    if(!row||editable&&(!['DRAFT','READY','FAILED'].includes(row.status)||row.uploadSessionEncrypted||row.youtubeVideoId))throw new ConflictException('Thumbnail is unavailable or publication is locked');
+    const {render}=await this.verifyRender(this.prisma,ownerId,channelId,projectId,row.renderProjectId,row.scriptVersion);
+    if(render.width<render.height)throw new BadRequestException('Custom thumbnail designs are supported for landscape videos; Shorts use their platform frame.');
+    const frame=render.outputs.find(o=>o.type==='THUMBNAIL');
+    if(!frame)throw new ConflictException('Final render has no source frame');
+    const source=await fs.readFile(await resolveStorageFile(process.env.MEDIA_STORAGE_PATH??path.resolve(process.cwd(),'../storage'),frame.relativePath));
+    return {row,source};
+  }
+  async previewThumbnail(ownerId:string,channelId:string,projectId:string,body:unknown){
+    const design=ThumbnailDesignSchema.safeParse(body);if(!design.success)throw new BadRequestException(design.error.message);
+    const {source}=await this.thumbnailContext(ownerId,channelId,projectId,true);
+    const result=await composeThumbnail(source,design.data);
+    return {imageBase64:result.bytes.toString('base64'),previewSha256:result.imageSha256};
+  }
+  async approveThumbnail(ownerId:string,channelId:string,projectId:string,body:unknown){
+    const input=ThumbnailApprovalSchema.safeParse(body);if(!input.success)throw new BadRequestException(input.error.message);
+    const {row,source}=await this.thumbnailContext(ownerId,channelId,projectId,true);
+    const result=await composeThumbnail(source,input.data.design);
+    if(result.imageSha256!==input.data.previewSha256)throw new ConflictException('Thumbnail source or design changed. Preview it again.');
+    const changed=await this.prisma.projectPublication.updateMany({where:{projectId,updatedAt:row.updatedAt,renderProjectId:row.renderProjectId,status:row.status,uploadSessionEncrypted:null,youtubeVideoId:null},
+      data:{thumbnailDesign:{design:input.data.design,sourceSha256:result.sourceSha256,imageSha256:result.imageSha256,renderProjectId:row.renderProjectId,approvedAt:new Date().toISOString()},thumbnailStatus:'DESIGN_APPROVED',packagingApprovedAt:null,status:'DRAFT'}});
+    if(!changed.count)throw new ConflictException('Publication changed. Preview again.');
+    return this.get(ownerId,channelId,projectId);
+  }
+  async resetThumbnail(ownerId:string,channelId:string,projectId:string){
+    const {row}=await this.thumbnailContext(ownerId,channelId,projectId,true);
+    const result=await this.prisma.projectPublication.updateMany({where:{projectId,updatedAt:row.updatedAt,status:row.status,uploadSessionEncrypted:null,youtubeVideoId:null},data:{thumbnailDesign:Prisma.DbNull,thumbnailStatus:null,packagingApprovedAt:null,status:'DRAFT'}});
+    if(!result.count)throw new ConflictException('Publication changed. Refresh.');
+    return this.get(ownerId,channelId,projectId);
+  }
+  private async selectedThumbnail(row:ProjectPublication,source:Buffer){
+    if(!row.thumbnailDesign)return source;
+    const saved=SavedThumbnailSchema.parse(row.thumbnailDesign);
+    if(saved.renderProjectId!==row.renderProjectId)throw new ConflictException('Thumbnail was approved for another render');
+    const result=await composeThumbnail(source,saved.design);
+    if(result.sourceSha256!==saved.sourceSha256||result.imageSha256!==saved.imageSha256)throw new ConflictException('Approved thumbnail changed; preview and approve it again');
+    return result.bytes;
+  }
+  async getThumbnail(ownerId:string,channelId:string,projectId:string){
+    const {row,source}=await this.thumbnailContext(ownerId,channelId,projectId,false);
+    return this.selectedThumbnail(row,source);
+  }
+
+  async approvePackaging(ownerId:string,channelId:string,projectId:string){
+    await this.project(ownerId,channelId,projectId);
+    const row=await this.prisma.projectPublication.findUnique({where:{projectId}});
+    if(!row||!['DRAFT','READY','FAILED'].includes(row.status)||row.uploadSessionEncrypted||row.youtubeVideoId)throw new ConflictException('Publication is unavailable or locked');
+    await this.verifyRender(this.prisma,ownerId,channelId,projectId,row.renderProjectId,row.scriptVersion);
+    if(row.thumbnailDesign){const {source}=await this.thumbnailContext(ownerId,channelId,projectId,true);await this.selectedThumbnail(row,source);}
+    SeoSchema.parse(row.metadata);
+    const result=await this.prisma.projectPublication.updateMany({where:{projectId,status:row.status,updatedAt:row.updatedAt,uploadSessionEncrypted:null,youtubeVideoId:null},data:{status:'READY',packagingApprovedAt:new Date(),errorMessage:null}});
+    if(!result.count)throw new ConflictException('Publication changed. Refresh.');
+    return this.get(ownerId,channelId,projectId);
+  }
+
+  async queue(ownerId: string, channelId: string, projectId: string, body: unknown, requirePackagingReview=false) {
     const project = await this.project(ownerId, channelId, projectId);
     const request = PublishRequestSchema.safeParse(body);
     if (!request.success) throw new BadRequestException(request.error.message);
@@ -109,7 +168,9 @@ export class PublicationService implements OnModuleInit, OnModuleDestroy {
     if (!connection.configured || !connection.connection) throw new ConflictException('Connect YouTube and configure OAuth before publishing');
     const row = await this.prisma.projectPublication.findUnique({ where: { projectId } });
     if (!row || !['DRAFT','READY','FAILED'].includes(row.status) || row.uploadSessionEncrypted || row.youtubeVideoId) throw new ConflictException('Publication is not ready for a new upload');
+    if(requirePackagingReview&&(!row.packagingApprovedAt||row.status!=='READY'))throw new ConflictException('Packaging approval changed; review before automatic upload');
     await this.verifyRender(this.prisma, ownerId, channelId, projectId, row.renderProjectId, row.scriptVersion);
+    if(row.thumbnailDesign){const {source}=await this.thumbnailContext(ownerId,channelId,projectId,true);await this.selectedThumbnail(row,source);}
     const scheduled = request.data.mode === 'SCHEDULED';
     const result = await this.prisma.projectPublication.updateMany({ where: { projectId, status: row.status, updatedAt: row.updatedAt },
       data: { status: 'QUEUED', publishAt: scheduled ? new Date(request.data.publishAt!) : null, madeForKids: request.data.madeForKids,
@@ -193,7 +254,7 @@ export class PublicationService implements OnModuleInit, OnModuleDestroy {
     await this.saveAudiencePart(projectId,row.youtubeVideoId,'manual',input.data);
     return this.get(ownerId,channelId,projectId);
   }
-  private async saveAudiencePart(projectId:string,videoId:string,key:'report'|'manual',value:unknown){
+  private async saveAudiencePart(projectId:string,videoId:string,key:'report'|'manual'|'sync',value:unknown){
     await this.prisma.$transaction(async tx=>{
       const row=await tx.projectPublication.findUnique({where:{projectId}});
       if(!row||row.youtubeVideoId!==videoId)throw new ConflictException('Publication changed; refresh');
@@ -250,6 +311,26 @@ export class PublicationService implements OnModuleInit, OnModuleDestroy {
       }
     });
   }
+  /** Opt-in, one published video per scan, at most one attempted report per day.
+   * The connected channel and remote video ownership are reverified by audience(). */
+  private async syncAudienceIfDue(){
+    const cutoff=new Date(Date.now()-24*3600_000);
+    const candidate=await this.prisma.projectPublication.findFirst({where:{status:'PUBLISHED',youtubeVideoId:{not:null},
+      project:{channel:{status:'ACTIVE',youtubeConnection:{isNot:null},automation:{is:{config:{path:['autoAudienceSync'],equals:true}}}}},
+      OR:[{lastAudienceSyncAttemptAt:null},{lastAudienceSyncAttemptAt:{lt:cutoff}}]},orderBy:{lastAudienceSyncAttemptAt:{sort:'asc',nulls:'first'}},include:{project:true}});
+    if(!candidate?.youtubeVideoId)return;
+    const attemptedAt=new Date();
+    const claimed=await this.prisma.projectPublication.updateMany({where:{projectId:candidate.projectId,youtubeVideoId:candidate.youtubeVideoId,OR:[{lastAudienceSyncAttemptAt:null},{lastAudienceSyncAttemptAt:{lt:cutoff}}]},data:{lastAudienceSyncAttemptAt:attemptedAt}});
+    if(!claimed.count)return;
+    try{
+      await this.audience(candidate.project.ownerId,candidate.project.channelId,candidate.projectId);
+      await this.saveAudiencePart(candidate.projectId,candidate.youtubeVideoId,'sync',{status:'success',attemptedAt:attemptedAt.toISOString()});
+    }catch(error){
+      // Keep the last successful audience report; a missing OAuth scope is not zero retention.
+      await this.saveAudiencePart(candidate.projectId,candidate.youtubeVideoId,'sync',{status:'failed',attemptedAt:attemptedAt.toISOString(),message:'Audience report unavailable. Check Analytics API access and reconnect if necessary.'});
+      this.logger.warn('Automatic audience report unavailable for '+candidate.projectId);
+    }
+  }
   private async scan() {
     const queued = await this.prisma.projectPublication.findFirst({ where: { status: 'QUEUED' }, orderBy: { updatedAt: 'asc' },
       include: { project: true } });
@@ -273,6 +354,7 @@ export class PublicationService implements OnModuleInit, OnModuleDestroy {
       try { await this.sync(candidate.project.ownerId, candidate.project.channelId, candidate.projectId); }
       catch (error) { this.logger.warn('YouTube status or statistics sync failed: ' + (error instanceof Error ? error.message : String(error))); }
     }
+    await this.syncAudienceIfDue();
   }
   private async process(row: ProjectPublication & { project: { ownerId: string; channelId: string } }) {
     let sessionCreated = Boolean(row.uploadSessionEncrypted);
@@ -286,6 +368,11 @@ export class PublicationService implements OnModuleInit, OnModuleDestroy {
       const access = await this.youtube.access(ownerId, channelId);
       const root = process.env.MEDIA_STORAGE_PATH ?? path.resolve(process.cwd(), '../storage');
       const file = await resolveStorageFile(root, output.relativePath);
+      // Freeze the exact approved design before initiating the upload, so a
+      // rendering/font/source change cannot silently substitute another image.
+      const thumbnail=render.outputs.find(o=>o.type==='THUMBNAIL');
+      const approvedThumbnail=render.width>=render.height&&thumbnail&&row.thumbnailDesign?await this.selectedThumbnail(row,await fs.readFile(await resolveStorageFile(root,thumbnail.relativePath))):undefined;
+      if(row.thumbnailDesign&&!approvedThumbnail)throw new ConflictException('Approved thumbnail is unavailable');
       const video = await uploadVideo({ file, token: access.token, metadata: SeoSchema.parse(row.metadata),
         madeForKids: row.madeForKids, syntheticContent: row.syntheticContent, publishAt: row.publishAt ?? undefined,
         session: row.uploadSessionEncrypted ? decryptSecret(row.uploadSessionEncrypted, row.projectId) : undefined,
@@ -305,7 +392,7 @@ export class PublicationService implements OnModuleInit, OnModuleDestroy {
         const thumbnail = render.outputs.find(o => o.type === 'THUMBNAIL');
         if (thumbnail) {
           try {
-            const bytes = await fs.readFile(await resolveStorageFile(root, thumbnail.relativePath));
+            const bytes = approvedThumbnail??await fs.readFile(await resolveStorageFile(root, thumbnail.relativePath));
             if (bytes.length > 2 * 1024 * 1024) throw new Error('Thumbnail too large');
             const res = await fetch('https://www.googleapis.com/upload/youtube/v3/thumbnails/set?uploadType=media&videoId=' + encodeURIComponent(video.id),
               { method: 'POST', headers: { Authorization: 'Bearer ' + access.token, 'Content-Type': 'image/jpeg' }, body: new Uint8Array(bytes), signal: AbortSignal.timeout(30_000) });

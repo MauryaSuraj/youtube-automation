@@ -16,7 +16,7 @@ export const SpriteViewSchema=z.enum(['base','fear','anger','profile','back','se
 export const spriteReferenceKey=(id:string,view?:string)=>'character:'+id+(view&&view!=='base'?':'+view:'');
 export const LayerLayoutSchema = z.object({
   characterId:z.string(), view:SpriteViewSchema.optional(), lipSync:z.enum(['off','amplitude']).optional(), blink:z.enum(['off','sprite']).optional(), x:z.number().min(0.1).max(0.9), bottom:z.number().min(0.4).max(2.2),
-  height:z.number().min(0.15).max(2.2), motion:z.enum(['still','breathe','slide-left','slide-right']),
+  height:z.number().min(0.15).max(2.2), motion:z.enum(['still','breathe','slide-left','slide-right','lean-in','recoil']),
 }).strict();
 export const LayerLayoutsSchema = z.array(LayerLayoutSchema).max(3);
 const reference = z.object({path:z.string().min(1),sha256:z.string().regex(/^[a-f0-9]{64}$/)});

@@ -110,6 +110,10 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
       data: { status: 'QUEUED', preparationToken: null, preparationLeaseUntil: null, message: 'Interrupted research preparation; retrying safely' } });
     await this.prisma.automationRun.updateMany({ where: { ...expired, preparationAttempts: { gte: MAX_PREPARATION_ATTEMPTS } },
       data: { status: 'FAILED', preparationToken: null, preparationLeaseUntil: null, message: 'Research preparation interrupted twice; inspect and retry manually' } });
+    // A crash during operator retry can leave a project-bearing preparation.
+    // Never start duplicate work: inspect the existing workflow on the next scan.
+    await this.prisma.automationRun.updateMany({where:{status:'PREPARING',projectId:{not:null},preparationToken:null,updatedAt:{lt:new Date(Date.now()-15*60_000)}},
+      data:{status:'PRODUCING',message:'Recovered an interrupted retry; checking the existing production workflow.'}});
     // Do not accumulate a backlog of expired slots while the PC is switched off.
     const policies=await this.prisma.channelAutomation.findMany({where:{enabled:true,channel:{status:'ACTIVE'}},orderBy:{nextPublishAt:'asc'},take:100});
     for(const policy of policies){
@@ -221,9 +225,13 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
     if(!permitted){
       await this.prisma.automationRun.update({where:{id:run.id},data:{status:'COMPLETED',message:'Video and SEO ready; review or upload manually'}});return;
     }
+    if((config.requirePackagingReview||current?.requirePackagingReview)&&(!publication.packagingApprovedAt||publication.status!=='READY')){
+      await this.prisma.automationRun.update({where:{id:run.id},data:{message:'Final video and SEO ready. Review and approve the exact packaging in Publishing before automatic upload.'}});return;
+    }
     if(config.madeForKids===null)throw new Error('Audience selection required');
-    await this.publications.queue(project.ownerId,project.channelId,project.id,{madeForKids:config.madeForKids,
-      syntheticContent:config.syntheticContent,mode:config.publishMode,...(config.publishMode==='SCHEDULED'?{publishAt:run.plannedDate.toISOString()}:{})});
+    const request={madeForKids:config.madeForKids,syntheticContent:config.syntheticContent,mode:config.publishMode,...(config.publishMode==='SCHEDULED'?{publishAt:run.plannedDate.toISOString()}:{})};
+    if(config.requirePackagingReview||current?.requirePackagingReview)await this.publications.queue(project.ownerId,project.channelId,project.id,request,true);
+    else await this.publications.queue(project.ownerId,project.channelId,project.id,request);
     await this.prisma.automationRun.update({where:{id:run.id},data:{status:'PUBLISHING',message:'Upload queued'}});
   }
   private async fail(id:string,error:unknown){

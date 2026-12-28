@@ -20,11 +20,13 @@ Research & Ideas is channel-scoped and has two distinct outputs: original creati
 | Idea → project → episode → script | Fixed: durable strategy snapshot, authoritative ownership, review against the selected concept, no changing the source idea or attaching an unrelated visual storyboard once the guided plan exists. |
 | Approved script → SEO and thumbnail | Fixed: uses the approved script's snapshot; extracted original frame is matched to the approved visual description, with documented fallback. |
 | Published video → future research | Existing measured snapshots now participate in research matches. Own-channel metrics need to be synced first; competitor CTR/retention is not fabricated. |
-| Voice → shot timing | Remaining: renderer probes actual audio, extends a scene if necessary, and cinematic clips may hold the last frame. Planned scene durations aren't automatically rewritten/split before approval; long Hindi dialogue can affect pacing. Add a pre-render timing review and non-destructive shot split proposals. |
-| Narration → captions | Remaining: captions use proportional word-count timing, not speech/word timestamps. Use optional local forced alignment/ASR and verify Devanagari on actual audio. |
-| Sound design → render | Existing adaptive scene music and supported original effects render, but free-form sound descriptions do not automatically generate arbitrary effects. Add reviewable cue assets and explicit unsupported-cue diagnostics. |
-| Thumbnail direction → thumbnail design | Frame selection is now connected. Dedicated original thumbnail composition, text placement, and variants with human approval remain future work. |
-| Automation → approvals | Guided automation stops for human approval intentionally; it is not fully unattended. Build explicit opt-in review policies and quality gates rather than silently bypassing approvals. |
+| Voice → shot timing | Now covered: measured approved voice extends new 2D animation up to 30 seconds; longer speech needs a reviewed shot split. Legacy/LTX clips may hold the last frame. |
+| Narration → captions | Now covered: optional exact-match ASR timings, measured speaker segments, then labeled proportional fallback. |
+| Sound design → render | Now covered: previewable bounded procedural effects, supported bilingual automatic mapping and unsupported-cue warnings. Arbitrary effects still need external approved assets. |
+| Thumbnail direction → thumbnail design | Now covered: actual render frame, three original text layouts and exact-preview approval. |
+| Automation → approvals | Now covered: opt-in packaging gate and daily audience refresh. Human creative/asset approvals remain intentional. |
 | Model output → creative quality | Schema and editorial checks exist, but grounded research cannot guarantee fluent Hindi or coherent drafts from a small local model. Real model and laptop testing remain necessary. |
 
 Offline tests verify retrieval requests with mocked YouTube responses, matching/ranking, ownership and snapshot handoff, and thumbnail logic. They do not establish actual audience demand, live API access, or cinematic/audio quality on a particular GPU.
+
+See [Production batches](ProductionBatches.md) for upgrade and pilot instructions.

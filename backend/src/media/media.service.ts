@@ -1,3 +1,5 @@
+import { shotTiming } from './shot-timing';
+import { measureAudio } from './audio-metadata';
 import { z } from 'zod';
 import { StudioVoiceSchema,pronunciation } from '../episode/voice-direction';
 import { VisualModeSchema } from '../episode/layered-shot';
@@ -86,6 +88,8 @@ interface VideoJobPayload extends Prisma.InputJsonObject {
   videoPreset?: VideoPreset;
   aspectRatio?:'16:9'|'9:16';
   referenceVoiceAssetId?:string;
+  referenceVoiceSha256?:string;
+  plannedDurationSeconds?:number;
   layeredAudio?:Prisma.InputJsonObject;
   referenceImageAssetId?: string;
   referenceImageSha256?: string;
@@ -197,17 +201,27 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     }
 
     if(cinematic && !referenceImage) throw new BadRequestException('Approve the shot reference image before generating its cinematic video clip');
-    let referenceVoiceAssetId:string|undefined,layeredAudio:Prisma.InputJsonObject|undefined;
-    if(layered&&cinematic.layeredPlan!.layers.some(l=>l.lipSync==='amplitude')){
-      const voice= (await this.prisma.mediaAsset.findMany({where:{ownerId,channelId,scriptId,sceneId,kind:'VOICE_AUDIO',status:'READY'},orderBy:[{createdAt:'desc'},{id:'desc'}]})).find(a=>a.relativePath&&isHumanApprovedAsset(a.metadata,script.version,revision));
-      if(!voice?.relativePath)throw new BadRequestException('Approve the voice audio before generating mouth animation.');
-      const metadata=voice.metadata as {sha256?:string;speakers?:unknown;durationSeconds?:number};
-      const segments=Array.isArray(metadata.speakers)?metadata.speakers.map((s:{speaker:string;durationSeconds:number})=>({speaker:s.speaker,durationSeconds:s.durationSeconds})):[];
-      const audio=LayeredAudioSchema.safeParse({path:voice.relativePath,sha256:metadata.sha256,segments});
-      if(!audio.success||!segments.length)throw new BadRequestException('Regenerate the approved voice to obtain speaker timing metadata.');
-      if(!Number.isFinite(metadata.durationSeconds)||metadata.durationSeconds!>scene.durationSeconds+.1)throw new BadRequestException('Voice is longer than the planned lip-sync shot. Adjust the recording or disable mouth animation in a new plan.');
-      if(!cinematic.layeredPlan!.layers.some(l=>l.lipSync==='amplitude'&&segments.some(s=>s.speaker===l.characterId)))throw new BadRequestException('Mouth animation requires spoken character dialogue in this shot, not narrator-only text.');
-      referenceVoiceAssetId=voice.id;layeredAudio=audio.data as Prisma.InputJsonObject;
+    let referenceVoiceAssetId:string|undefined,referenceVoiceSha256:string|undefined,layeredAudio:Prisma.InputJsonObject|undefined;
+    let effectiveDuration=scene.durationSeconds;
+    if(layered){
+      const voice=(await this.prisma.mediaAsset.findMany({where:{ownerId,channelId,scriptId,sceneId,kind:'VOICE_AUDIO',status:'READY'},orderBy:[{createdAt:'desc'},{id:'desc'}]})).find(a=>a.relativePath&&isHumanApprovedAsset(a.metadata,script.version,revision));
+      if(!voice?.relativePath)throw new BadRequestException('Approve the voice audio before generating 2D animation so its timing follows the recording.');
+      const metadata=voice.metadata as {sha256?:string;speakers?:unknown};
+      const root=process.env.MEDIA_STORAGE_PATH??path.resolve(process.cwd(),'../storage');
+      const file=await resolveStorageFile(root,voice.relativePath);
+      const sha=createHash('sha256').update(await fs.readFile(file)).digest('hex');
+      if(!metadata.sha256||metadata.sha256!==sha)throw new ConflictException('Approved voice changed; regenerate and review it.');
+      const timing=shotTiming(scene.durationSeconds,(await measureAudio(file)).durationSeconds,'layered-2d');
+      if(timing.splitRequired)throw new BadRequestException(timing.message);
+      effectiveDuration=timing.effectiveSeconds;
+      referenceVoiceAssetId=voice.id;referenceVoiceSha256=sha;
+      if(cinematic.layeredPlan!.layers.some(l=>l.lipSync==='amplitude')){
+        const segments=Array.isArray(metadata.speakers)?metadata.speakers.map((s:{speaker:string;durationSeconds:number})=>({speaker:s.speaker,durationSeconds:s.durationSeconds})):[];
+        const audio=LayeredAudioSchema.safeParse({path:voice.relativePath,sha256:sha,segments});
+        if(!audio.success||!segments.length)throw new BadRequestException('Regenerate the approved voice to obtain speaker timing metadata.');
+        if(!cinematic.layeredPlan!.layers.some(l=>l.lipSync==='amplitude'&&segments.some(s=>s.speaker===l.characterId)))throw new BadRequestException('Mouth animation requires spoken character dialogue in this shot, not narrator-only text.');
+        layeredAudio=audio.data as Prisma.InputJsonObject;
+      }
     }
     const prompt = cinematic
       ? 'Motion: '+scene.animationDirection+'. '+scene.visualDescription+identity+'. Preserve the approved initial frame. Very subtle camera and atmospheric motion; '+(scene.characterIds.length?'stable faces, wardrobe and hands, no walking, gestures, talking or body deformation.':'no people, stable architecture and objects, no new objects or deformation.')
@@ -215,10 +229,10 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     const negativePrompt = 'deformed faces, fused bodies, duplicate limbs, text, watermark, flicker, jitter';
     return this.dispatchMediaJob<VideoJobPayload>({
       ownerId, channelId, scriptId, sceneId, queueName: 'video-generation', jobType: 'scene-video',
-      inputKey: JSON.stringify({ revision, version: script.version, provider, videoPreset, referenceImage,referenceVoiceAssetId,aspectRatio }),
+      inputKey: JSON.stringify({ revision, version: script.version, provider, videoPreset, referenceImage,referenceVoiceAssetId,referenceVoiceSha256,effectiveDuration,aspectRatio }),
       assetData: { ownerId, channelId, scriptId, sceneId, kind: 'SCENE_VIDEO', status: 'PENDING', providerName: provider,
-        metadata: { scriptVersion: script.version, sceneRevision: revision, ...(videoPreset?{videoPreset}:{}), ...referenceImage,...(referenceVoiceAssetId?{referenceVoiceAssetId}:{}) } },
-      payload: assetId => ({ assetId, prompt, initialImagePrompt,...(layered?{layeredPlan:cinematic.layeredPlan as Prisma.InputJsonObject}:{}), ...(videoPreset?{videoPreset}:{}),...(aspectRatio?{aspectRatio}:{}), ...referenceImage,...(referenceVoiceAssetId?{referenceVoiceAssetId,layeredAudio}:{}), negativePrompt, characterReferencePaths, ...(templateShot?{templateShot}:{}), durationSeconds: scene.durationSeconds,
+        metadata: { scriptVersion: script.version, sceneRevision: revision, ...(videoPreset?{videoPreset}:{}), ...referenceImage,...(referenceVoiceAssetId?{referenceVoiceAssetId,referenceVoiceSha256,plannedDurationSeconds:scene.durationSeconds,effectiveDurationSeconds:effectiveDuration}:{}) } },
+      payload: assetId => ({ assetId, prompt, initialImagePrompt,...(layered?{layeredPlan:{...cinematic.layeredPlan,durationSeconds:effectiveDuration} as Prisma.InputJsonObject}:{}), ...(videoPreset?{videoPreset}:{}),...(aspectRatio?{aspectRatio}:{}), ...referenceImage,...(referenceVoiceAssetId?{referenceVoiceAssetId,referenceVoiceSha256,plannedDurationSeconds:scene.durationSeconds}:{}),...(layeredAudio?{layeredAudio}:{}), negativePrompt, characterReferencePaths, ...(templateShot?{templateShot}:{}), durationSeconds: effectiveDuration,
         scriptVersion: script.version, sceneRevision: revision }),
       backoff: 30000, workflowClaim, maxAttempts: 2,
     });
@@ -853,17 +867,20 @@ export class MediaService implements OnModuleInit, OnModuleDestroy {
     if(payload.referenceVoiceAssetId){
       const target=await this.prisma.mediaAsset.findUnique({where:{id:payload.assetId}});
       const voice=target?await this.prisma.mediaAsset.findFirst({where:{id:payload.referenceVoiceAssetId,ownerId:target.ownerId,channelId:target.channelId,scriptId:target.scriptId,sceneId:target.sceneId,kind:'VOICE_AUDIO',status:'READY'}}):null;
-      if(!voice?.relativePath||!isHumanApprovedAsset(voice.metadata,payload.scriptVersion,payload.sceneRevision)||voice.relativePath!==payload.layeredAudio?.path)throw new ConflictException('Approved mouth-animation voice changed; generate again.');
+      if(!voice?.relativePath||!isHumanApprovedAsset(voice.metadata,payload.scriptVersion,payload.sceneRevision)||(payload.layeredAudio&&voice.relativePath!==payload.layeredAudio.path))throw new ConflictException('Approved animation voice changed; generate again.');
+      if(payload.referenceVoiceSha256){const file=await resolveStorageFile(process.env.MEDIA_STORAGE_PATH??path.resolve(process.cwd(),'../storage'),voice.relativePath);if(createHash('sha256').update(await fs.readFile(file)).digest('hex')!==payload.referenceVoiceSha256)throw new ConflictException('Approved animation voice bytes changed; generate again.');}
     }
-    const result=payload.layeredPlan?await renderLayered(LayeredPlanSchema.parse(payload.layeredPlan),process.env.MEDIA_STORAGE_PATH??path.resolve(process.cwd(),'../storage'),false,()=>this.cancellationRequested(id,attempt),payload.layeredAudio?LayeredAudioSchema.parse(payload.layeredAudio):undefined):template?await renderCpuShot(template,()=>this.cancellationRequested(id,attempt)):await this.imageProvider.generateVideo({...payload,referenceImagePath},()=>this.cancellationRequested(id,attempt));
-    let quality=this.quality ? await this.inspectGenerated(result.relativePath,()=>this.quality!.visual(result.relativePath,payload.prompt,payload.durationSeconds,payload.characterReferencePaths)) : undefined;
+    const layerPlan=payload.layeredPlan?LayeredPlanSchema.parse(payload.layeredPlan):null;
+    const intentionalStill=!!layerPlan&&layerPlan.camera==='static'&&(!layerPlan.atmosphere||['none','night'].includes(layerPlan.atmosphere))&&layerPlan.layers.every(l=>l.motion==='still'&&l.lipSync!=='amplitude'&&l.blink!=='sprite');
+    const result=layerPlan?await renderLayered(layerPlan,process.env.MEDIA_STORAGE_PATH??path.resolve(process.cwd(),'../storage'),false,()=>this.cancellationRequested(id,attempt),payload.layeredAudio?LayeredAudioSchema.parse(payload.layeredAudio):undefined):template?await renderCpuShot(template,()=>this.cancellationRequested(id,attempt)):await this.imageProvider.generateVideo({...payload,referenceImagePath},()=>this.cancellationRequested(id,attempt));
+    let quality=this.quality ? await this.inspectGenerated(result.relativePath,()=>this.quality!.visual(result.relativePath,payload.prompt,payload.durationSeconds,payload.characterReferencePaths,undefined,intentionalStill)) : undefined;
     // This authored, bounded template has fixed characters and supported actions; technical checks need not use a VLM.
     if(template&&quality?.decision==='REVIEW_REQUIRED'&&!process.env.OLLAMA_VISION_REVIEW_MODEL?.trim())quality={...quality,decision:'PASS',issues:[],model:'authored-template-v1'};
     await this.requireCurrentJobInput(payload, 'SCENE_VIDEO');
     await this.completeAsset(id, attempt, payload.assetId, {
       status: 'READY', relativePath: result.relativePath, mimeType: 'video/mp4', providerName: payload.layeredPlan?'layered-2d':template?'cpu-template':'comfyui-video',
       metadata: { ...result.metadata, ...(quality?{quality}:{}), scriptVersion: payload.scriptVersion, sceneRevision: payload.sceneRevision,
-        generationPrompt: payload.prompt, ...(payload.referenceImageAssetId?{referenceImageAssetId:payload.referenceImageAssetId,referenceImageSha256:payload.referenceImageSha256}:{}),...(payload.referenceVoiceAssetId?{referenceVoiceAssetId:payload.referenceVoiceAssetId}:{}) } as Prisma.InputJsonObject,
+        generationPrompt: payload.prompt, ...(payload.referenceImageAssetId?{referenceImageAssetId:payload.referenceImageAssetId,referenceImageSha256:payload.referenceImageSha256}:{}),...(payload.referenceVoiceAssetId?{referenceVoiceAssetId:payload.referenceVoiceAssetId,...(payload.referenceVoiceSha256?{referenceVoiceSha256:payload.referenceVoiceSha256,plannedDurationSeconds:payload.plannedDurationSeconds,effectiveDurationSeconds:payload.durationSeconds}:{})}:{}) } as Prisma.InputJsonObject,
     });
     return result.relativePath;
   }
