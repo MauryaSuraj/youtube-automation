@@ -43,6 +43,7 @@ describe('Phase 6 media providers', () => {
         COMFYUI_WORKFLOW_PATH: path.resolve(process.cwd(), '..', 'comfyui-workflows', 'scene-image.json'),
       };
       delete process.env.COMFYUI_CHECKPOINT;
+      delete process.env.COMFYUI_LAYERED_2D_CHECKPOINT;
       delete process.env.COMFYUI_SAMPLER;
       delete process.env.COMFYUI_STEPS;
     });
@@ -62,6 +63,14 @@ describe('Phase 6 media providers', () => {
       expect(fetch.mock.calls[0][0]).toContain('/object_info');
     });
 
+    it('checks the optional illustrated checkpoint independently of cinematic images',async()=>{
+      process.env.COMFYUI_LAYERED_2D_CHECKPOINT='illustration.safetensors';
+      const info=objectInfo();
+      info.CheckpointLoaderSimple.input.required.ckpt_name[0].push('illustration.safetensors');
+      jest.spyOn(global,'fetch').mockImplementation(async()=>new Response(JSON.stringify(info)));
+      await expect(provider.configurationCheck(connected)).resolves.toMatchObject({state:'checks_passed',checkpoint:'v1-5-pruned-emaonly.safetensors'});
+      await expect(provider.configurationCheck(connected,false,undefined,false,false,true)).resolves.toMatchObject({state:'checks_passed',checkpoint:'illustration.safetensors'});
+    });
     it('reports disabled, missing and malformed workflows without contacting ComfyUI', async () => {
       const fetch = jest.spyOn(global, 'fetch');
       process.env.COMFYUI_ENABLED = 'false';

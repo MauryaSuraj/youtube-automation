@@ -33,6 +33,7 @@ import { GenerateVideoDto } from './dto/generate-video.dto';
 import { GpuSchedulerService } from '../redis/gpu-scheduler.service';
 import { HealthService } from '../health/health.service';
 import { OllamaTextProvider } from '../ai/ollama-text-provider';
+import { cutoutHealth } from '../episode/cutout-preparation';
 
 @ApiTags('Media Generation')
 @ApiCookieAuth()
@@ -58,6 +59,8 @@ export class MediaController {
     return {
       image,
       imageConfiguration: await this.comfyui.configurationCheck(image),
+      ...(process.env.COMFYUI_LAYERED_2D_CHECKPOINT?.trim()?{layered2dConfiguration:await this.comfyui.configurationCheck(image,false,undefined,false,false,true)}:{}),
+      cutout:await cutoutHealth(),
       episodeReferenceConfiguration: await this.comfyui.configurationCheck(image,true),
       characterViewConfiguration: await this.comfyui.configurationCheck(image,true,'profile'),
       characterPoseConfiguration: await this.comfyui.configurationCheck(image,true,'back'),

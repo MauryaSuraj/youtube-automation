@@ -50,8 +50,11 @@ services:
       COMFYUI_EPISODE_REFERENCE_WORKFLOW_PATH: ${COMFYUI_EPISODE_REFERENCE_WORKFLOW_PATH:-/data/comfyui/workflows/episode-reference-img2img.json}
       COMFYUI_CHARACTER_VIEW_WORKFLOW_PATH: ${COMFYUI_CHARACTER_VIEW_WORKFLOW_PATH:-/data/comfyui/workflows/character-view-ipadapter.json}
       COMFYUI_CHARACTER_POSE_WORKFLOW_PATH: ${COMFYUI_CHARACTER_POSE_WORKFLOW_PATH:-/data/comfyui/workflows/character-view-pose.json}
+      CUTOUT_SERVICE_URL: ${CUTOUT_SERVICE_URL-http://cutout:5003}
+      CUTOUT_TIMEOUT_MS: ${CUTOUT_TIMEOUT_MS:-600000}
       EPISODE_ALLOW_PREVIEW_VOICE: ${EPISODE_ALLOW_PREVIEW_VOICE:-false}
       COMFYUI_CHECKPOINT: ${COMFYUI_CHECKPOINT:-}
+      COMFYUI_LAYERED_2D_CHECKPOINT: ${COMFYUI_LAYERED_2D_CHECKPOINT:-}
       COMFYUI_SAMPLER: ${COMFYUI_SAMPLER:-}
       COMFYUI_STEPS: ${COMFYUI_STEPS:-}
       ESPEAK_EXECUTABLE_PATH: ${ESPEAK_EXECUTABLE_PATH:-espeak-ng}
@@ -85,6 +88,8 @@ services:
         condition: service_healthy
       ollama:
         condition: service_healthy
+      cutout:
+        condition: service_started
     healthcheck:
       test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:3000/api/v1/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
       interval: 15s
@@ -207,6 +212,21 @@ services:
       - indic_parler_models:/models
     networks: [creator-net]
 
+  cutout:
+    build: ./services/cutout
+    restart: unless-stopped
+    environment:
+      CUTOUT_MODEL: ${CUTOUT_MODEL:-u2net}
+      CUTOUT_CPU_THREADS: ${CUTOUT_CPU_THREADS:-2}
+    volumes:
+      - cutout_models:/models
+    networks: [creator-net]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5003/health',timeout=3)"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+
   speech-review:
     build: ./services/speech-review
     profiles: ["speech-review"]
@@ -229,3 +249,4 @@ volumes:
   media_storage:
   whisper_models:
   indic_parler_models:
+  cutout_models:

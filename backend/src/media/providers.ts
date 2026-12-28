@@ -2,6 +2,7 @@ import type { CharacterDerivedView } from './character-view';
 
 export interface ImageGenerationRequest {
   prompt: string;
+  layered2d?: boolean;
   negativePrompt?: string;
   width?: number;
   height?: number;

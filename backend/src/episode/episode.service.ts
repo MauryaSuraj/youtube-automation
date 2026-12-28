@@ -10,7 +10,7 @@ import { characterFields, parseCharacterProfile, requireCompleteSheet, assetMeta
 import { assignSpeech, VoiceModel } from './speech';
 import { storyAssets,manuscriptSpeech,screenplaySpeech,projectManuscript,nameKey } from './manuscript';
 import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
-import { CutoutInvalidError, prepareCutout, validateCutout } from './cutout-preparation';
+import { CutoutInvalidError, CutoutServiceUnavailableError, prepareCutout, validateCutout } from './cutout-preparation';
 import { EpisodePlan, Prisma } from '@prisma/client';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -94,7 +94,7 @@ export class EpisodeService {
     const options=parse(z.object({visualMode:z.enum(['cinematic','layered-2d']).optional(),voice:importVoiceSchema.optional()}).strict(),body??{});
     if(options.voice){pilot.brief.voice=options.voice;this.fillVoiceDefaults('characters',pilot.content,pilot.brief);}
     if(options.visualMode==='layered-2d'){
-      pilot.brief.visualMode='layered-2d';pilot.brief.style='2D hand-drawn Indian horror illustration, moody indigo night, flat matte ink and painted backgrounds';
+      pilot.brief.visualMode='layered-2d';pilot.brief.style='Cinematic colored 2D graphic-novel animation, bold clean contour lines, cel shading, detailed painted locations, moody indigo and amber lighting';
       // Each shot with a materially different location/camera subject gets its own reviewable background.
       const base=pilot.content.environments![0], environments=[base];
       for(const group of pilot.content.shots!)for(const shot of group.shots){
@@ -427,8 +427,14 @@ export class EpisodeService {
       if(createHash('sha256').update(await fs.readFile(file)).digest('hex')!==base.sha256)throw new ConflictException('Base sprite changed; review it again');
       conditioning={characterReferencePaths:[base.path],requireReference:true,freshReference:true,referenceSubject:'character'};
     }
-    const result=await this.images.generate({...conditioning,prompt:layered?(character?'2D hand-drawn illustrated animation character, exact full body head to feet, single person, centered isolated on perfectly flat bright pure green (#00ff00) chroma background, no green in clothes, no objects or shadows outside silhouette, background must remain flat even for a horror style. ':'2D hand-painted animation background, empty location, no people. ')+entity.prompt+', '+brief.style+(character?', entire single character against a solid bright green studio backdrop, no scene elements':''):entity.prompt+', '+brief.style,
-      negativePrompt:'deformed face, overlapping faces, duplicate characters, malformed limbs, watermark, text'+(layered?', photorealistic, 3D render, CGI, glossy skin, gradient background'+(character?', cropped body, close-up, green clothing, room, furniture, landscape, walls, floor, cast shadow, character sheet, split panels':''):''),width:layered&&!character? (brief.aspectRatio==='16:9'?768:448):layered?512:768,height:layered&&!character?(brief.aspectRatio==='16:9'?448:768):768});
+    // Layered assets share a consistent colored animated-film art direction.
+    // Do not append a conflicting legacy "realistic/hand-drawn" brief to the
+    // CLIP prompt; character and location identity come from the structured bible.
+    const layeredPrompt=character
+      ? 'Full body, head to toe, shoes visible, one character, centered with margins. Modern colored 2D graphic novel animated film, bold clean dark contour lines, expressive eyes, believable proportions, solid color fills, crisp two-tone cel shading, warm natural skin tones. Flat pure bright green backdrop. '+entity.prompt.replace('Single subject character reference, ','')+', full body with space above head and below feet, solid bright green studio backdrop.'
+      : 'Wide establishing background for a colored 2D graphic novel animated film, detailed digitally painted architecture and vegetation, clean dark contour lines, rich natural colors, cinematic light and shadow, depth through foreground middle ground and far background, no people. '+entity.prompt;
+    const result=await this.images.generate({...conditioning,layered2d:layered,prompt:layered?layeredPrompt:entity.prompt+', '+brief.style,
+      negativePrompt:'deformed face, overlapping faces, duplicate characters, malformed limbs, watermark, text'+(layered?', pencil sketch, graphite, charcoal drawing, monochrome, sepia, line art without color, vintage engraving, colored pencil, photorealistic, 3D render, CGI, plastic skin, chibi, rough doodle'+(character?', headshot, portrait, close-up, cropped body, cut off feet, missing legs, half body, bust, green clothing, room, furniture, landscape, gradient background, cast shadow, character sheet, split panels':''):''),width:layered&&!character? (brief.aspectRatio==='16:9'?768:448):layered?512:768,height:layered&&!character?(brief.aspectRatio==='16:9'?448:768):768});
     // The provider owns GPU scheduling; retain only the validated reference copy.
     const filename=await resolveStorageFile(storageRoot(),result.relativePath);
     try{
@@ -438,7 +444,7 @@ export class EpisodeService {
         catch(error){
           // Retain the expensive generated reference as a draft, so the
           // operator can see or replace it; never approve failed matting.
-          if(!(error instanceof CutoutInvalidError))this.logger.warn('Cutout processor unavailable; retained original draft for review.');
+          if(!(error instanceof CutoutInvalidError))this.logger.warn('Cutout processor unavailable; retained original draft for review. '+errorMessage(error));
         }
       }
       return await this.storeReference(plan,key,buffer);
@@ -458,7 +464,8 @@ export class EpisodeService {
     let buffer:Buffer;
     try{buffer=await prepareCutout(source);}
     catch(error){
-      if(error instanceof CutoutInvalidError)throw new BadRequestException(error.message+' Regenerate on a plain bright-green background or upload a full-body transparent PNG.');
+      if(error instanceof CutoutInvalidError)throw new BadRequestException(error.message+' Regenerate a single full-body character or upload a transparent PNG.');
+      if(error instanceof CutoutServiceUnavailableError)throw new ServiceUnavailableException(error.message);
       throw new ServiceUnavailableException('Local cutout preparation failed. Check that Python and Pillow are working in the backend container.');
     }
     // Always save the altered image as an unapproved draft. Human approval
@@ -476,7 +483,7 @@ export class EpisodeService {
       if(createHash('sha256').update(await fs.readFile(source)).digest('hex')!==refs[key].sha256)throw new ConflictException('Reference changed on disk; upload again');
       try{await validateCutout(source)}
       catch(error){
-        if(error instanceof CutoutInvalidError)throw new BadRequestException(error.message+' Try Prepare cutout if the background is plain, or upload a full-body transparent PNG.');
+        if(error instanceof CutoutInvalidError)throw new BadRequestException(error.message+' Try Prepare cutout to remove the background automatically, or upload a full-body transparent PNG.');
         throw new ServiceUnavailableException('The local cutout validator could not run. Check backend Python/Pillow before reviewing this reference.');
       }
     }

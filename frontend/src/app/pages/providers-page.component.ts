@@ -13,6 +13,8 @@ interface ProviderHealth {
     checkpoint?: string;
     sampler?: string;
   };
+  cutout?:{state:string;detail:string;model?:string;busy?:boolean};
+  layered2dConfiguration?:{state:string;detail:string;checkpoint?:string};
   episodeReferenceConfiguration?:{state:string; detail:string;workflow?:string};
   characterViewConfiguration?:{state:string; detail:string;workflow?:string};
   characterFrontConfiguration?:{state:string; detail:string;workflow?:string};
@@ -74,6 +76,7 @@ interface GpuStatus {
             @if (status.characterViewConfiguration?.state==='blocked'||status.characterPoseConfiguration?.state==='blocked'||status.characterFrontConfiguration?.state==='blocked'||status.cinematicReferenceConfiguration?.state==='blocked') {
               <small>Install the compatible IPAdapter Plus node package, then run scripts/setup-character-views.ps1 on your Docker host to download the required models.</small>
             }
+            @if (status.layered2dConfiguration; as layered) {<small>Layered 2D checkpoint: {{layered.checkpoint||"not configured"}} · {{layered.state.replaceAll("_"," ")}}</small><small>{{layered.detail}}</small>}
             @if (status.imageConfiguration; as configuration) {
               <small>Configuration: {{ configuration.state === 'checks_passed' ? 'checks passed' : configuration.state }}</small>
               @if (configuration.workflow) { <small>Workflow: {{ configuration.workflow }}</small> }
@@ -91,6 +94,11 @@ interface GpuStatus {
             @if (video.preset) { <small>Configured animation preset: {{ video.preset }} @if (video.outputWidth && video.outputHeight) { · {{ video.outputWidth }} × {{ video.outputHeight }} }</small> }
             <small>{{ video.detail }}</small>
           }
+          <button type="button" [disabled]="healthLoading()" (click)="refreshHealth()">Refresh checks</button>
+        </article>
+        <article>
+          <strong>AI character cutout</strong><small>Local CPU background removal</small>
+          @if(health()?.cutout; as cutout){<small>{{cutout.state}} @if(cutout.model){· {{cutout.model}}}</small><small>{{cutout.detail}}</small>} @else {<small>Checking...</small>}
           <button type="button" [disabled]="healthLoading()" (click)="refreshHealth()">Refresh checks</button>
         </article>
         <article>

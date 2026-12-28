@@ -120,6 +120,7 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     characterView?:CharacterDerivedView,
     dual=!!characterView&&characterView!=='front',
     fresh=false,
+    layered2d=false,
   ): Promise<ComfyUiConfigurationCheck> {
     if ((process.env.COMFYUI_ENABLED ?? 'false').toLowerCase() !== 'true') {
       return { state: 'blocked', detail: 'ComfyUI is disabled' };
@@ -130,7 +131,7 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     let prepared: ReturnType<ComfyUiImageProvider['prepareWorkflow']>;
     try {
       const raw = await fs.readFile(workflowPath, 'utf8');
-      prepared = this.prepareWorkflow(JSON.parse(raw), { prompt: 'Configuration check',referenceFilename:'reference.png',poseFilename:'pose.png',wardrobeFilename:dual?'wardrobe.png':undefined,requireReference:episodeReference||!!characterView,characterView,freshReference:fresh });
+      prepared = this.prepareWorkflow(JSON.parse(raw), { prompt: 'Configuration check',layered2d,referenceFilename:'reference.png',poseFilename:'pose.png',wardrobeFilename:dual?'wardrobe.png':undefined,requireReference:episodeReference||!!characterView,characterView,freshReference:fresh });
       if(episodeReference&&!prepared.settings.referenceConditioning)throw new Error('Episode reference graph does not connect the image to the sampler');
     } catch (error) {
       return {
@@ -618,7 +619,7 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     const steps = process.env.COMFYUI_STEPS ? Number(process.env.COMFYUI_STEPS) : sampler.steps;
     const seed = request.seed ?? randomInt(0, 2 ** 48 - 1);
     const samplerName = process.env.COMFYUI_SAMPLER?.trim() || sampler.sampler_name;
-    const checkpointName = process.env.COMFYUI_CHECKPOINT?.trim() || checkpoint.ckpt_name;
+    const checkpointName = (request.layered2d&&process.env.COMFYUI_LAYERED_2D_CHECKPOINT?.trim()) || process.env.COMFYUI_CHECKPOINT?.trim() || checkpoint.ckpt_name;
     if (!Number.isInteger(width) || !Number.isInteger(height) || width < 64 || height < 64 ||
         width > 4096 || height > 4096 || width % 8 !== 0 || height % 8 !== 0 ||
         typeof steps !== 'number' || !Number.isInteger(steps) || steps < 1 || steps > 200 ||

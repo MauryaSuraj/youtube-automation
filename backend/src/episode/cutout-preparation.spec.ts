@@ -2,13 +2,16 @@ import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { prepareCutout,validateCutout,CutoutInvalidError } from './cutout-preparation';
+import { prepareCutout,validateCutout,CutoutInvalidError,CutoutServiceUnavailableError,cutoutHealth } from './cutout-preparation';
 import { createHash } from 'node:crypto';
 import { EpisodeService } from './episode.service';
 
 const available=(()=>{try{execFileSync('python3',['-c','import PIL']);return true}catch{return false}})();
 (available?describe:describe.skip)('cutout preparation and reference approval',()=>{
   let root:string;
+  const existingUrl=process.env.CUTOUT_SERVICE_URL;
+  beforeEach(()=>{delete process.env.CUTOUT_SERVICE_URL;});
+  afterEach(()=>{jest.restoreAllMocks();if(existingUrl===undefined)delete process.env.CUTOUT_SERVICE_URL;else process.env.CUTOUT_SERVICE_URL=existingUrl;});
   beforeAll(async()=>{
     root=await fs.mkdtemp(path.join(tmpdir(),'cutout-prep-test-'));
     execFileSync('python3',['-c',`from PIL import Image, ImageDraw
@@ -48,11 +51,39 @@ assert im.getpixel((85,260))[3]==255
     await expect(prepareCutout(path.join(root,'blank.png'))).rejects.toBeInstanceOf(CutoutInvalidError);
     await expect(prepareCutout(path.join(root,'scene.png'))).rejects.toBeInstanceOf(CutoutInvalidError);
   });
+  it('uses neural fallback only after local validation and requires actual alpha on the original canvas',async()=>{
+    const source=path.join(root,'scene.png');
+    const prepared=await prepareCutout(path.join(root,'white.png'));
+    const fetchMock=jest.spyOn(global,'fetch').mockResolvedValue(new Response(new Uint8Array(prepared),{headers:{'content-type':'image/png'}}));
+    process.env.CUTOUT_SERVICE_URL='http://cutout:5003';
+    await expect(prepareCutout(path.join(root,'green.png'))).resolves.toBeInstanceOf(Buffer);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(await prepareCutout(source)).toEqual(prepared);
+    expect(fetchMock).toHaveBeenCalledWith('http://cutout:5003/segment',expect.objectContaining({method:'POST',body:new Uint8Array(await fs.readFile(source))}));
+    fetchMock.mockResolvedValueOnce(new Response(new Uint8Array(await fs.readFile(path.join(root,'white.png'))),{headers:{'content-type':'image/png'}}));
+    await expect(prepareCutout(source)).rejects.toBeInstanceOf(CutoutInvalidError);
+  });
+  it('classifies neural failures without blessing an opaque result',async()=>{
+    const source=path.join(root,'scene.png');
+    process.env.CUTOUT_SERVICE_URL='http://cutout:5003';
+    const fetchMock=jest.spyOn(global,'fetch');
+    for(const status of [422,413,409,503]){
+      fetchMock.mockResolvedValueOnce(new Response('{}',{status}));
+      await expect(prepareCutout(source)).rejects.toBeInstanceOf(status===422||status===413?CutoutInvalidError:CutoutServiceUnavailableError);
+    }
+    fetchMock.mockRejectedValueOnce(new Error('connection failed'));
+    await expect(prepareCutout(source)).rejects.toBeInstanceOf(CutoutServiceUnavailableError);
+  });
+  it('distinguishes a reachable cold AI service from a loaded model',async()=>{
+    process.env.CUTOUT_SERVICE_URL='http://cutout:5003';
+    jest.spyOn(global,'fetch').mockResolvedValueOnce(new Response(JSON.stringify({status:'ready',model:'u2net',modelLoaded:false,busy:false})));
+    await expect(cutoutHealth()).resolves.toMatchObject({state:'available',model:'u2net'});
+  });
   it('prepares newly generated references before showing the draft, and retains a complex image for replacement',async()=>{
     const before=process.env.MEDIA_STORAGE_PATH;process.env.MEDIA_STORAGE_PATH=root;
     const key='character:CHAR01';
     const character={id:'CHAR01',name:'Arvind',role:'Lead',age:'32',appearance:'Illustrated man',clothing:'Navy',hairstyle:'Short',skinTone:'Brown',personality:'Quiet',voice:'Male',expressions:[],poses:[]};
-    const plan={projectId:'project',revision:1,brief:{premise:'Story',genre:'horror',durationSeconds:60,style:'2D',visualMode:'layered-2d',language:'hi',aspectRatio:'16:9'},content:{characters:[character]},references:{}};
+    const plan={projectId:'project',revision:1,brief:{premise:'Story',genre:'horror',durationSeconds:60,style:'Old pencil sketch portrait',visualMode:'layered-2d',language:'hi',aspectRatio:'16:9'},content:{characters:[character]},references:{}};
     const generate=jest.fn();
     const service=new EpisodeService({videoProject:{findFirst:jest.fn().mockResolvedValue({episodePlan:plan})}} as never,{} as never,{} as never,{generate} as never);
     const storeReference=jest.fn().mockImplementation(async(_p,_k,bytes:Buffer)=>bytes);
@@ -72,7 +103,9 @@ assert im.getpixel((85,260))[3]==255
         await expect(fs.stat(path.join(root,name))).rejects.toThrow();
       }
       expect(storeReference).toHaveBeenCalledTimes(2);
+      expect(generate).toHaveBeenCalledWith(expect.objectContaining({layered2d:true,prompt:expect.stringContaining('colored 2D graphic novel animated film'),negativePrompt:expect.stringContaining('pencil sketch')}));
       expect(generate).toHaveBeenCalledWith(expect.objectContaining({prompt:expect.stringContaining('solid bright green studio backdrop')}));
+      for(const [request] of generate.mock.calls)expect(request.prompt).not.toContain('Old pencil sketch portrait');
     }finally{if(before===undefined)delete process.env.MEDIA_STORAGE_PATH;else process.env.MEDIA_STORAGE_PATH=before;}
   });
   it('prepares an unapproved replacement through the scoped service and refuses approved or modified references',async()=>{

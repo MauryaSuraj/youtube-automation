@@ -82,6 +82,15 @@ def isolated_canvas(image, allow_plain=False):
     return image, box
 
 
+def require_sprite_margins(image):
+    # Reject obvious clipped silhouettes, not a substitute for a full-body pose
+    # review. A model may still isolate a portrait or an unwanted object.
+    alpha = image.getchannel("A")
+    box = alpha.point(lambda v: 255 if v >= 128 else 0).getbbox()
+    if not box or box[0] == 0 or box[1] == 0 or box[2] == image.width or box[3] == image.height:
+        raise ValueError("Character touches an image edge. Regenerate with the entire body and visible space around it.")
+
+
 def sprite(path, anchor=None, return_anchor=False):
     image, box = isolated_canvas(load(path))
     if anchor:
@@ -219,13 +228,21 @@ def render(plan, frame, background, sprites, audio=None):
 
 
 def main():
-    if sys.argv[1] in ("validate-sprite","prepare-sprite"):
+    if sys.argv[1] in ("validate-sprite","prepare-sprite","validate-prepared"):
         try:
             if sys.argv[1]=="validate-sprite" and len(sys.argv)==3:
-                sprite(sys.argv[2])
+                image,_ = isolated_canvas(load(sys.argv[2]))
+                require_sprite_margins(image)
             elif sys.argv[1]=="prepare-sprite" and len(sys.argv)==4:
                 image,_ = isolated_canvas(load(sys.argv[2]),allow_plain=True)
+                require_sprite_margins(image)
                 image.save(sys.argv[3],"PNG")
+            elif sys.argv[1]=="validate-prepared" and len(sys.argv)==4:
+                image=load(sys.argv[2])
+                if image.size != load(sys.argv[3]).size or image.getchannel("A").getextrema()[0]==255:
+                    raise ValueError("Prepared image must preserve the canvas and have real transparency.")
+                image,_=isolated_canvas(image)
+                require_sprite_margins(image)
             else:
                 raise ValueError("Invalid cutout command")
         except ValueError as error:
