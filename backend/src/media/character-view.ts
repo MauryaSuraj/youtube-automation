@@ -1,7 +1,8 @@
 import { deflateSync } from 'node:zlib';
 
 export type CharacterDerivedView='front'|'three-quarter'|'profile'|'back'|'fear'|'anger'|'pose';
-export type CharacterPoseView=CharacterDerivedView;
+export type CharacterPoseView=CharacterDerivedView|'side-full';
+export type LayeredPoseView='front'|'side-full'|'back'|'pose';
 
 export const CHARACTER_VIEW_SETTINGS:Record<CharacterDerivedView,{weight:number;endAt:number;pose?:CharacterPoseView;controlStrength?:number}>={
   front:{weight:0.55,endAt:0.75,pose:'front',controlStrength:0.9},
@@ -25,6 +26,7 @@ const POSES:Record<CharacterPoseView,Point[]>={
   fear:portrait([.50,.35],[.40,.28],[.60,.28],[.29,.35],[.71,.35],[.18,.66],[.82,.66]),
   anger:portrait([.50,.35],[.40,.29],[.60,.29],[.29,.35],[.71,.35],[.18,.66],[.82,.66]),
   front:[[.50,.125],[.50,.205],[.39,.235],[.34,.365],[.32,.48],[.61,.235],[.66,.365],[.68,.48],[.445,.48],[.43,.685],[.42,.895],[.555,.48],[.57,.685],[.58,.895],[.48,.113],[.52,.113],[.45,.126],[.55,.126]],
+  'side-full':[[.43,.125],[.50,.205],[.48,.235],[.47,.365],[.46,.48],[.54,.235],[.56,.36],[.57,.48],[.49,.48],[.48,.685],[.47,.895],[.53,.48],[.55,.685],[.55,.895],[.47,.113],null,[.53,.126],null],
   back:[null,[.50,.205],[.61,.235],[.66,.365],[.68,.48],[.39,.235],[.34,.365],[.32,.48],[.555,.48],[.57,.685],[.58,.895],[.445,.48],[.43,.685],[.42,.895],null,null,null,null],
   pose:[[.46,.155],[.47,.235],[.36,.26],[.32,.40],[.42,.52],[.59,.257],[.65,.40],[.60,.53],[.42,.51],[.56,.64],[.52,.855],[.54,.51],[.72,.62],[.72,.85],[.445,.143],[.48,.143],[.415,.158],[.505,.158]],
 };

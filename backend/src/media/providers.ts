@@ -1,8 +1,9 @@
-import type { CharacterDerivedView } from './character-view';
+import type { CharacterDerivedView, LayeredPoseView } from './character-view';
 
 export interface ImageGenerationRequest {
   prompt: string;
   layered2d?: boolean;
+  layeredPose?: LayeredPoseView;
   negativePrompt?: string;
   width?: number;
   height?: number;

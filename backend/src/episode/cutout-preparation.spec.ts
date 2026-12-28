@@ -74,6 +74,14 @@ assert im.getpixel((85,260))[3]==255
     fetchMock.mockRejectedValueOnce(new Error('connection failed'));
     await expect(prepareCutout(source)).rejects.toBeInstanceOf(CutoutServiceUnavailableError);
   });
+  it('shows the service-specific reason when an isolated foreground is clipped',async()=>{
+    const source=path.join(root,'scene.png');
+    process.env.CUTOUT_SERVICE_URL='http://cutout:5003';
+    const error='The foreground is clipped by an image edge. Regenerate with space around the full body.';
+    const body=JSON.stringify({error});
+    jest.spyOn(global,'fetch').mockResolvedValue(new Response(body,{status:422,headers:{'content-type':'application/json','content-length':String(Buffer.byteLength(body))}}));
+    await expect(prepareCutout(source)).rejects.toThrow('foreground is clipped by an image edge');
+  });
   it('distinguishes a reachable cold AI service from a loaded model',async()=>{
     process.env.CUTOUT_SERVICE_URL='http://cutout:5003';
     jest.spyOn(global,'fetch').mockResolvedValueOnce(new Response(JSON.stringify({status:'ready',model:'u2net',modelLoaded:false,busy:false})));
@@ -82,17 +90,17 @@ assert im.getpixel((85,260))[3]==255
   it('prepares newly generated references before showing the draft, and retains a complex image for replacement',async()=>{
     const before=process.env.MEDIA_STORAGE_PATH;process.env.MEDIA_STORAGE_PATH=root;
     const key='character:CHAR01';
-    const character={id:'CHAR01',name:'Arvind',role:'Lead',age:'32',appearance:'Illustrated man',clothing:'Navy',hairstyle:'Short',skinTone:'Brown',personality:'Quiet',voice:'Male',expressions:[],poses:[]};
+    const character={id:'CHAR01',name:'Arvind',role:'Lead',age:'32',appearance:'Photorealistic head-and-shoulders portrait, middle-aged man, thick beard',clothing:'Navy shirt, trousers, brown shoes',hairstyle:'Short',skinTone:'Brown',personality:'Quiet',voice:'Male',expressions:[],poses:[]};
     const plan={projectId:'project',revision:1,brief:{premise:'Story',genre:'horror',durationSeconds:60,style:'Old pencil sketch portrait',visualMode:'layered-2d',language:'hi',aspectRatio:'16:9'},content:{characters:[character]},references:{}};
     const generate=jest.fn();
     const service=new EpisodeService({videoProject:{findFirst:jest.fn().mockResolvedValue({episodePlan:plan})}} as never,{} as never,{} as never,{generate} as never);
-    const storeReference=jest.fn().mockImplementation(async(_p,_k,bytes:Buffer)=>bytes);
+    const storeReference=jest.fn().mockImplementation(async(_p,_k,bytes:Buffer,_metadata?:unknown)=>bytes);
     Object.assign(service,{storeReference});
     try{
       for(const original of ['white','scene']){
         const name='generated-'+original+'.png';
         await fs.copyFile(path.join(root,original+'.png'),path.join(root,name));
-        generate.mockResolvedValueOnce({relativePath:name});
+        generate.mockResolvedValueOnce({relativePath:name,providerModel:'arthemy-comics-v07baked.safetensors',metadata:{workflow:'layered-2d-character.json',poseGuided:true,seed:123}});
         const buffer=await service.generateReference('owner','channel','project',key,{revision:1}) as unknown as Buffer;
         if(original==='white'){
           const dest=path.join(root,'auto-prepared.png');await fs.writeFile(dest,buffer);
@@ -103,9 +111,11 @@ assert im.getpixel((85,260))[3]==255
         await expect(fs.stat(path.join(root,name))).rejects.toThrow();
       }
       expect(storeReference).toHaveBeenCalledTimes(2);
-      expect(generate).toHaveBeenCalledWith(expect.objectContaining({layered2d:true,prompt:expect.stringContaining('colored 2D graphic novel animated film'),negativePrompt:expect.stringContaining('pencil sketch')}));
+      expect(generate).toHaveBeenCalledWith(expect.objectContaining({layered2d:true,layeredPose:'front',prompt:expect.stringContaining('colored 2D graphic novel animated film'),negativePrompt:expect.stringContaining('pencil sketch')}));
       expect(generate).toHaveBeenCalledWith(expect.objectContaining({prompt:expect.stringContaining('solid bright green studio backdrop')}));
-      for(const [request] of generate.mock.calls)expect(request.prompt).not.toContain('Old pencil sketch portrait');
+      for(const [request] of generate.mock.calls){expect(request.prompt).not.toMatch(/Old pencil sketch portrait|photorealistic|head-and-shoulders|portrait/i);expect(request.prompt).toContain('thick beard');}
+      expect(storeReference.mock.calls[0][3]).toMatchObject({generation:{checkpoint:'arthemy-comics-v07baked.safetensors',poseGuided:true,seed:123}});
+      expect(storeReference.mock.calls[1][3]).toMatchObject({cutoutIssue:expect.any(String)});
     }finally{if(before===undefined)delete process.env.MEDIA_STORAGE_PATH;else process.env.MEDIA_STORAGE_PATH=before;}
   });
   it('prepares an unapproved replacement through the scoped service and refuses approved or modified references',async()=>{

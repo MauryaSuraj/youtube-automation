@@ -14,7 +14,9 @@ interface ProviderHealth {
     sampler?: string;
   };
   cutout?:{state:string;detail:string;model?:string;busy?:boolean};
-  layered2dConfiguration?:{state:string;detail:string;checkpoint?:string};
+  layered2dConfiguration?:{state:string;detail:string;checkpoint?:string;workflow?:string};
+  layered2dVariantConfiguration?:{state:string;detail:string;checkpoint?:string;workflow?:string};
+  layered2dBackgroundConfiguration?:{state:string;detail:string;checkpoint?:string;workflow?:string};
   episodeReferenceConfiguration?:{state:string; detail:string;workflow?:string};
   characterViewConfiguration?:{state:string; detail:string;workflow?:string};
   characterFrontConfiguration?:{state:string; detail:string;workflow?:string};
@@ -76,7 +78,9 @@ interface GpuStatus {
             @if (status.characterViewConfiguration?.state==='blocked'||status.characterPoseConfiguration?.state==='blocked'||status.characterFrontConfiguration?.state==='blocked'||status.cinematicReferenceConfiguration?.state==='blocked') {
               <small>Install the compatible IPAdapter Plus node package, then run scripts/setup-character-views.ps1 on your Docker host to download the required models.</small>
             }
-            @if (status.layered2dConfiguration; as layered) {<small>Layered 2D checkpoint: {{layered.checkpoint||"not configured"}} · {{layered.state.replaceAll("_"," ")}}</small><small>{{layered.detail}}</small>}
+            @if (status.layered2dConfiguration; as layered) {<small>Layered 2D full-body characters: {{layered.checkpoint||"not configured"}} · {{layered.state.replaceAll("_"," ")}}</small><small>{{layered.detail}}</small>@if(layered.state==="blocked"){<small>Run scripts/setup-layered-2d.ps1 to install the illustration checkpoint and OpenPose.</small>}}
+            @if(status.layered2dVariantConfiguration;as variant){<small>Layered 2D variants: {{variant.state.replaceAll("_"," ")}}</small><small>{{variant.detail}}</small>}
+            @if(status.layered2dBackgroundConfiguration;as bg){<small>Layered 2D environments: {{bg.state.replaceAll("_"," ")}}</small><small>{{bg.detail}}</small>}
             @if (status.imageConfiguration; as configuration) {
               <small>Configuration: {{ configuration.state === 'checks_passed' ? 'checks passed' : configuration.state }}</small>
               @if (configuration.workflow) { <small>Workflow: {{ configuration.workflow }}</small> }

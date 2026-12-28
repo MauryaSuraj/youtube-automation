@@ -20,8 +20,14 @@ async function neuralCutout(source:string,output:string,baseUrl:string){
       body:new Uint8Array(await fs.readFile(source)),signal:AbortSignal.timeout(timeout),redirect:'error'
     });
     if(response.status===422||response.status===413){
-      await response.body?.cancel();
-      throw new CutoutInvalidError('AI could not isolate a usable character from this reference. Use one full-body character with visible head, hands and feet.');
+      // The private service reports a bounded set of known validation reasons.
+      // Surface framing failures specifically instead of implying a download/GPU issue.
+      const known=['The foreground is clipped by an image edge. Regenerate with space around the full body.','AI did not find a sufficiently isolated character.','AI could not confidently separate a subject from this background.','AI did not find a usable foreground.','The image is blank or uniform; use a visible character.','Cannot decode the reference image.','Prepared PNG exceeds 10 MB; resize the source image.','Use a PNG or JPEG between 16 and 4096 pixels.','Upload an image under 10 MB.'];
+      let reason:string|undefined;
+      if(response.headers.get('content-type')?.includes('application/json')&&Number(response.headers.get('content-length'))>0&&Number(response.headers.get('content-length'))<=1024){
+        try{const data=await response.json() as {error?:string};if(known.includes(data.error??''))reason=data.error;}catch{/* use safe generic guidance */}
+      }else await response.body?.cancel();
+      throw new CutoutInvalidError(reason||'AI could not isolate a usable character from this reference. Use one full-body character with visible head, hands and feet.');
     }
     if(response.status===409){
       await response.body?.cancel();

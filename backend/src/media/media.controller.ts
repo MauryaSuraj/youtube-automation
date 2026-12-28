@@ -59,7 +59,9 @@ export class MediaController {
     return {
       image,
       imageConfiguration: await this.comfyui.configurationCheck(image),
-      ...(process.env.COMFYUI_LAYERED_2D_CHECKPOINT?.trim()?{layered2dConfiguration:await this.comfyui.configurationCheck(image,false,undefined,false,false,true)}:{}),
+      layered2dConfiguration:await this.comfyui.configurationCheck(image,false,undefined,false,false,true,'front'),
+      layered2dVariantConfiguration:await this.comfyui.configurationCheck(image,true,undefined,false,true,true,'front'),
+      layered2dBackgroundConfiguration:await this.comfyui.configurationCheck(image,false,undefined,false,false,true),
       cutout:await cutoutHealth(),
       episodeReferenceConfiguration: await this.comfyui.configurationCheck(image,true),
       characterViewConfiguration: await this.comfyui.configurationCheck(image,true,'profile'),

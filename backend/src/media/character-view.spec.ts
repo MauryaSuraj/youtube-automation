@@ -46,7 +46,7 @@ describe('character view workflows',()=>{
   });
   (process.env.TEST_FFMPEG==='1'?it:it.skip)('decodes all pose-guidance PNGs as real images',async()=>{
     const root=await fs.mkdtemp(path.join(tmpdir(),'pose-png-'));
-    try{for(const view of ['front','back','pose','profile','three-quarter','fear','anger'] as const){
+    try{for(const view of ['front','back','pose','profile','side-full','three-quarter','fear','anger'] as const){
       const file=path.join(root,view+'.png');await fs.writeFile(file,characterPosePng(view,448,672));
       await promisify(execFile)('ffmpeg',['-v','error','-xerror','-i',file,'-frames:v','1','-f','null','-']);
     }}finally{await fs.rm(root,{recursive:true,force:true})}

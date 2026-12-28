@@ -22,8 +22,9 @@ import { PrismaService } from '../prisma/prisma.service';
 import { ModelRegistryService } from '../ai/model-registry.service';
 import { OllamaTextProvider } from '../ai/ollama-text-provider';
 import { ComfyUiImageProvider } from '../media/comfyui-image-provider';
+import type { LayeredPoseView } from '../media/character-view';
 import { resolveStorageFile } from '../common/storage-path';
-import { BriefSchema, CharacterSchema, ContentSchema, ReferenceSchema, StageSchemas, StageSchema, Stage, STAGES, Brief, Content, References, validateStage, pruneAfter, ScreenplaySceneSchema } from './episode.schema';
+import { BriefSchema, CharacterSchema, ContentSchema, ReferenceSchema, ReferenceGenerationSchema, StageSchemas, StageSchema, Stage, STAGES, Brief, Content, References, validateStage, pruneAfter, ScreenplaySceneSchema } from './episode.schema';
 
 const json = (value: unknown) => value as Prisma.InputJsonValue;
 const revisionSchema = z.number().int().nonnegative();
@@ -369,13 +370,19 @@ export class EpisodeService {
     if(createHash('sha256').update(buffer).digest('hex')!==ref.sha256)throw new ConflictException('Source background changed; review it again');
     return this.storeReference(plan,key,buffer);
   }
-  private referenceEntity(content:Content,key:string){
+  private referenceEntity(content:Content,key:string,layered=false){
     const [kind,id,view,...extra]=key.split(':');
     if(extra.length||(view&&(kind!=='character'||!SpriteViewSchema.safeParse(view).success||view==='base')))throw new BadRequestException('Unknown character sprite view');
     if(kind==='character'){
       const c=content.characters?.find(x=>x.id===id);
       if(c){
         const directions:Record<string,string>={fear:'frightened facial expression, standing',anger:'angry facial expression, standing',profile:'strict side profile, standing',back:'full rear view facing away',seated:'seated in neutral position',speaking:'same neutral standing pose and framing as base, mouth slightly open while speaking, no other change',blink:'exactly the same standing pose and framing as base, both eyes gently closed for a blink, no other change'};
+        if(layered){
+          const details=[c.age,c.appearance,c.clothing,c.hairstyle,c.skinTone].map(v=>v.replace(/\b(?:photo[- ]?realistic|photorealism|photograph(?:ic|y)?|head[- ]and[- ]shoulders|headshot|close[- ]?up|half[- ]body|portrait|pencil sketch|charcoal drawing|graphite drawing|3d render|cgi|studio portrait|studio lighting|background|watermark)\b/gi,'').replace(/ {2,}/g,' ').trim()).filter(Boolean);
+          // Retain the age, facial features, clothes and hairstyle; do not let
+          // portrait-oriented descriptions imported from prior stories instruct framing.
+          return {prompt:[directions[view??'']??'neutral standing pose',...details].join(', ').slice(0,2000)};
+        }
         return {prompt:`Single subject character reference, ${directions[view??'']??'neutral standing pose'}, clean background. ${c.age}, ${c.appearance}, ${c.clothing}, ${c.hairstyle}, ${c.skinTone}`};
       }
     }
@@ -385,7 +392,7 @@ export class EpisodeService {
     }
     throw new NotFoundException('Reference entity not found');
   }
-  private async storeReference(plan:EpisodePlan,key:string,buffer:Buffer){
+  private async storeReference(plan:EpisodePlan,key:string,buffer:Buffer,metadata?:Pick<References[string],'generation'|'cutoutIssue'>){
     if(!buffer.length||buffer.length>10*1024*1024)throw new BadRequestException('Upload a PNG or JPEG under 10 MB');
     const png=buffer.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10]));
     const jpg=buffer[0]===255&&buffer[1]===216&&buffer[2]===255;
@@ -402,7 +409,7 @@ export class EpisodeService {
     }catch{await fs.rm(full,{force:true});throw new BadRequestException('Reference must be a decodable PNG/JPEG image between 16 and 4096 pixels')}
     const refs=parse(ReferenceSchema,plan.references);
     if(key.startsWith('character:')&&key.split(':').length===2)for(const k of Object.keys(refs))if(k.startsWith(key+':'))delete refs[k];
-    refs[key]={path:relativePath,mimeType:png?'image/png':'image/jpeg',approved:false,sha256:createHash('sha256').update(buffer).digest('hex')};
+    refs[key]={path:relativePath,mimeType:png?'image/png':'image/jpeg',approved:false,sha256:createHash('sha256').update(buffer).digest('hex'),...metadata};
     try{return await this.persist(plan,'reference:'+key,{references:refs})}
     catch(e){await fs.rm(full,{force:true});throw e}
   }
@@ -415,8 +422,8 @@ export class EpisodeService {
   async generateReference(ownerId:string,channelId:string,projectId:string,key:string,body:unknown){
     const {revision}=parse(z.object({revision:revisionSchema}).strict(),body);
     const {plan}=await this.plan(ownerId,channelId,projectId);this.writable(plan,revision);
-    const entity=this.referenceEntity(parse(ContentSchema,plan.content),key);
     const brief=parse(BriefSchema,plan.brief),layered=brief.visualMode==='layered-2d',character=key.startsWith('character:');
+    const entity=this.referenceEntity(parse(ContentSchema,plan.content),key,layered);
     const parts=key.split(':'),variant=parts[2];
     if(variant&&!layered)throw new BadRequestException('Sprite variations are available only for layered episodes');
     let conditioning:{characterReferencePaths:string[];requireReference:true;freshReference:true;referenceSubject:'character'}|undefined;
@@ -430,24 +437,28 @@ export class EpisodeService {
     // Layered assets share a consistent colored animated-film art direction.
     // Do not append a conflicting legacy "realistic/hand-drawn" brief to the
     // CLIP prompt; character and location identity come from the structured bible.
+    const pose:LayeredPoseView|undefined=layered&&character?(variant==='back'?'back':variant==='seated'?'pose':variant==='profile'?'side-full':'front'):undefined;
     const layeredPrompt=character
-      ? 'Full body, head to toe, shoes visible, one character, centered with margins. Modern colored 2D graphic novel animated film, bold clean dark contour lines, expressive eyes, believable proportions, solid color fills, crisp two-tone cel shading, warm natural skin tones. Flat pure bright green backdrop. '+entity.prompt.replace('Single subject character reference, ','')+', full body with space above head and below feet, solid bright green studio backdrop.'
+      ? '(colored 2D graphic novel animated film:1.35), (full body, entire figure head to toe, shoes visible:1.35), one person, clean bold dark outlines, flat color fills, cel shading, solid bright green studio backdrop, clear space around the figure. '+entity.prompt
       : 'Wide establishing background for a colored 2D graphic novel animated film, detailed digitally painted architecture and vegetation, clean dark contour lines, rich natural colors, cinematic light and shadow, depth through foreground middle ground and far background, no people. '+entity.prompt;
-    const result=await this.images.generate({...conditioning,layered2d:layered,prompt:layered?layeredPrompt:entity.prompt+', '+brief.style,
+    const result=await this.images.generate({...conditioning,layered2d:layered,...(pose?{layeredPose:pose}:{}),prompt:layered?layeredPrompt:entity.prompt+', '+brief.style,
       negativePrompt:'deformed face, overlapping faces, duplicate characters, malformed limbs, watermark, text'+(layered?', pencil sketch, graphite, charcoal drawing, monochrome, sepia, line art without color, vintage engraving, colored pencil, photorealistic, 3D render, CGI, plastic skin, chibi, rough doodle'+(character?', headshot, portrait, close-up, cropped body, cut off feet, missing legs, half body, bust, green clothing, room, furniture, landscape, gradient background, cast shadow, character sheet, split panels':''):''),width:layered&&!character? (brief.aspectRatio==='16:9'?768:448):layered?512:768,height:layered&&!character?(brief.aspectRatio==='16:9'?448:768):768});
     // The provider owns GPU scheduling; retain only the validated reference copy.
     const filename=await resolveStorageFile(storageRoot(),result.relativePath);
     try{
       let buffer=await fs.readFile(filename);
+      const generation=ReferenceGenerationSchema.optional().safeParse(result.providerModel?{checkpoint:result.providerModel,workflow:result.metadata?.workflow,poseGuided:result.metadata?.poseGuided,seed:result.metadata?.seed}:undefined);
+      const metadata:Pick<References[string],'generation'|'cutoutIssue'>={...(generation.success&&generation.data?{generation:generation.data}:{})};
       if(layered&&character){
         try{buffer=await prepareCutout(filename);}
         catch(error){
           // Retain the expensive generated reference as a draft, so the
           // operator can see or replace it; never approve failed matting.
+          metadata.cutoutIssue=error instanceof CutoutInvalidError||error instanceof CutoutServiceUnavailableError?error.message.slice(0,400):'Cutout preparation could not run. Check the local service and retry.';
           if(!(error instanceof CutoutInvalidError))this.logger.warn('Cutout processor unavailable; retained original draft for review. '+errorMessage(error));
         }
       }
-      return await this.storeReference(plan,key,buffer);
+      return await this.storeReference(plan,key,buffer,metadata);
     }finally{await fs.rm(filename,{force:true})}
   }
   async prepareReferenceCutout(ownerId:string,channelId:string,projectId:string,key:string,body:unknown){
@@ -470,7 +481,7 @@ export class EpisodeService {
     }
     // Always save the altered image as an unapproved draft. Human approval
     // is separate and derived poses are invalidated if the base is replaced.
-    return this.storeReference(plan,key,buffer);
+    return ref.generation?this.storeReference(plan,key,buffer,{generation:ref.generation}):this.storeReference(plan,key,buffer);
   }
   async reviewReference(ownerId:string,channelId:string,projectId:string,key:string,body:unknown){
     const {revision,approved}=parse(z.object({revision:revisionSchema,approved:z.boolean()}).strict(),body);
