@@ -32,6 +32,40 @@ describe('ResearchService', () => {
 });
 
 describe('native research skill flow',()=>{
+  it('persists targeted sources and ranks an evidence-linked idea above an equally scored unrelated idea',async()=>{
+    const previousKey=process.env.YOUTUBE_API_KEY;
+    process.env.YOUTUBE_API_KEY='fixture-only';
+    const id='abcdefghijk',publishedAt=new Date(Date.now()-10*86400000).toISOString();
+    const fetch=jest.spyOn(global,'fetch').mockImplementation(async input=>{
+      const url=new URL(String(input));
+      if(url.pathname.endsWith('/search')){
+        expect(url.searchParams.get('q')).toBe('Hindi railway horror');
+        return new Response(JSON.stringify({items:[{id:{videoId:id}}]}));
+      }
+      return new Response(JSON.stringify({items:[{id,snippet:{title:'रेलवे स्टेशन की कहानी',publishedAt},statistics:{viewCount:'12000'},contentDetails:{duration:'PT10M'}}]}));
+    });
+    try{
+      const prisma:any={
+        channel:{findFirst:jest.fn().mockResolvedValue({name:'Hindi Horror',language:'hi',niche:'horror'})},
+        channelCompetitor:{findMany:jest.fn().mockResolvedValue([])},projectPublication:{findMany:jest.fn().mockResolvedValue([])},
+        researchRun:{create:jest.fn().mockResolvedValue({id:'run'}),update:jest.fn(),findFirst:jest.fn().mockResolvedValue({id:'run',status:'COMPLETED',generationState:null})},
+        researchSource:{createMany:jest.fn()},contentIdea:{create:jest.fn().mockResolvedValue({id:'idea'})},topicScore:{create:jest.fn()},keyword:{createMany:jest.fn()},
+        $transaction:async(fn:any)=>fn(prisma),
+      };
+      const base={description:'Hook: A stranger vanishes.\nStory premise: An original protagonist investigates.',rationale:'Why viewers click/watch: An unusual mystery.\nThumbnail: Empty station',productionComplexity:2,relevance:80,demand:80,feasibility:80,freshness:80};
+      const ideas=[{...base,title:'The forest mystery',keywords:['forest']},{...base,title:'The railway mystery',keywords:['railway']}];
+      const writer={generate:jest.fn().mockResolvedValue({text:JSON.stringify({ideas})})};
+      const service=new ResearchService(prisma,writer as never,{resolve:jest.fn().mockResolvedValue('local')} as never);
+      await service.createResearch('owner','channel',{mode:'standard',prompt:'Invent original horror stories',useYoutubeEvidence:true,youtubeQuery:'Hindi railway horror'});
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(prisma.researchSource.createMany).toHaveBeenCalledWith({data:[expect.objectContaining({runId:'run',sourceType:'youtube-niche-search',verified:true})]});
+      expect(writer.generate.mock.calls[0][0].prompt).toContain('रेलवे स्टेशन की कहानी');
+      const saved=prisma.contentIdea.create.mock.calls.map(([arg]:any)=>arg.data);
+      expect(saved[0]).toMatchObject({title:'The railway mystery',researchStrategy:{strategyStatus:'matched',sources:[{views:'12000'}]}});
+      expect(saved[1]).toMatchObject({title:'The forest mystery',researchStrategy:{strategyStatus:'unmatched',sources:[]}});
+      expect(saved[0].estimatedScore).toBeGreaterThan(saved[1].estimatedScore);
+    }finally{fetch.mockRestore();if(previousKey===undefined)delete process.env.YOUTUBE_API_KEY;else process.env.YOUTUBE_API_KEY=previousKey;}
+  });
   it('passes channel-scoped feedback to the model and persists estimated ideas without fake demand stats',async()=>{
     const now=new Date();
     const feedback={youtubeVideoId:'own-video',remotePublishedAt:now,project:{title:'Earlier original horror story'},metricSnapshots:[

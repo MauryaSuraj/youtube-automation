@@ -330,6 +330,7 @@ model ContentIdea {
   title         String
   description   String
   rationale     String
+  researchStrategy Json? @map("research_strategy")
   language      String     @default("en")
   status        IdeaStatus @default(SUGGESTED)
   productionComplexity Int @default(3) @map("production_complexity")
@@ -410,6 +411,7 @@ model VideoProject {
   script     Script?          @relation(fields: [scriptId], references: [id], onDelete: SetNull)
   productionMode ProductionMode @default(NARRATED_STORY) @map("production_mode")
   contextVersion Int          @default(0) @map("context_version")
+  researchStrategy Json? @map("research_strategy")
   automationRun AutomationRun?
   publication ProjectPublication?
   workflows  ProductionWorkflow[]

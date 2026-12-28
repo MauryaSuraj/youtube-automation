@@ -1,3 +1,4 @@
+import {ResearchStrategyComponent,ResearchStrategy} from './research-strategy.component';
 import { Component, effect, inject, signal } from '@angular/core';
 import { HttpClient, HttpHeaders } from '@angular/common/http';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
@@ -24,6 +25,7 @@ interface Workflow {
   stages: Array<{ id: string; name: 'SCRIPT' | 'STORYBOARD' | 'MEDIA' | 'CLIPS' | 'RENDER' | 'FINAL_RENDER' | 'SEO'; status: JobStatus; progress: number; attempts: number; errorMessage: string | null; output?: { renderProjectId?: string } | null }>;
 }
 interface Project {
+  researchStrategy?:ResearchStrategy|null;
   id: string;
   title: string;
   ideaId: string | null;
@@ -51,7 +53,7 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
 
 @Component({
   standalone: true,
-  imports: [FormsModule,ReactiveFormsModule, RouterLink],
+  imports: [FormsModule,ReactiveFormsModule, RouterLink,ResearchStrategyComponent],
   template: `
     <div class="page">
       <header><p>CHANNEL WORKSPACE</p><h1>Video Projects</h1></header>
@@ -108,7 +110,7 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
                   <button [disabled]="editForm.invalid || busy()">Save project</button>
                   <button type="button" [disabled]="busy()" (click)="editing.set(false)">Cancel</button>
                 </form>
-                <p>The idea cannot be changed after a script or workflow has been created. A calendar entry must match the selected idea.</p>
+                <p>The idea cannot be changed after an episode, script or workflow has been created. A calendar entry must match the selected idea.</p>
               }
               <p class="breadcrumbs"><a routerLink="/channels">Channels</a> › {{ project.channel.name }} › {{ project.title }} › {{ tabLabel() }}</p>
               <nav class="tabs" aria-label="Project workspace">
@@ -118,7 +120,7 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
               </nav>
               @if (tab() === 'overview') {
               <p>Format: {{ project.channel.contentFormat || 'Not specified' }}</p>
-              @if (project.idea) { <p>Idea: {{ project.idea.title }}</p> }
+              @if (project.idea) { <p>Idea: {{ project.idea.title }}</p><research-strategy [strategy]="project.researchStrategy"/> }
               @if (project.calendar) { <p>Planned: {{ project.calendar.plannedDate.slice(0, 10) }} ({{ project.calendar.timezone }})</p> }
               @if (project.blocker) { <p class="notice">{{ project.blocker }}</p> }
               @if (project.episodePlan || (!project.script && project.productionMode !== "VISUAL_STORY")) { <div class="notice"><h3>Guided cinematic episode</h3><p>Import a completed story document or create a new story with AI. Prepare characters, locations, screenplay and shots in the background, then review and render.</p><a [routerLink]="['/channels',context.selectedChannelId(),'episode']" [queryParams]="{projectId:project.id}">{{ project.episodePlan?.handoffScriptId ? "View approved episode plan" : project.episodePlan ? "Continue guided episode" : "Import story or start guided episode" }} →</a></div> }
@@ -254,7 +256,8 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
               }
               }
               @if (tab() === 'research') {
-                <h3>Project research</h3>
+                <h3>Project research</h3><research-strategy [strategy]="project.researchStrategy" [expanded]="true"/>
+                @if(!project.researchStrategy&&project.idea){<p>No linked research strategy was frozen for this older project. Start a new project from a newly researched idea to use evidence-linked generation.</p>}
                 @if (project.idea; as idea) {
                   <p><strong>{{ idea.title }}</strong></p><p>{{ idea.description }}</p><p>{{ idea.rationale }}</p>
                   @if (idea.keywords.length) { <p>Keywords: @for (keyword of idea.keywords; track keyword.id; let last = $last) { {{ keyword.term }}{{ last ? '' : ', ' }} }</p> }

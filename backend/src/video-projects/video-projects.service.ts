@@ -1,3 +1,4 @@
+import { parseResearchStrategy } from '../research/content-intelligence';
 import { episodeShot, isGuidedEpisode } from '../episode/episode-shot';
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
@@ -47,10 +48,9 @@ export class VideoProjectsService {
           throw new BadRequestException('The calendar entry belongs to a different idea');
         }
         const ideaId = dto.ideaId ?? calendar?.ideaId ?? undefined;
-        if (ideaId) {
-          const idea = await transaction.contentIdea.findFirst({ where: { id: ideaId, ownerId, channelId }, select: { id: true } });
-          if (!idea) throw new NotFoundException('Content idea not found');
-        }
+        const idea=ideaId?await transaction.contentIdea.findFirst({where:{id:ideaId,ownerId,channelId},select:{id:true,researchStrategy:true}}):null;
+        if(ideaId&&!idea)throw new NotFoundException('Content idea not found');
+        const strategy=parseResearchStrategy(idea?.researchStrategy);
         let productionMode = dto.productionMode ?? 'NARRATED_STORY';
         if (dto.scriptId) {
           const script = await transaction.script.findFirst({ where: { id: dto.scriptId, ownerId, channelId }, select: { id: true, productionMode: true } });
@@ -58,7 +58,7 @@ export class VideoProjectsService {
           productionMode = script.productionMode;
         }
         return transaction.videoProject.create({
-          data: { ownerId, channelId, title, ideaId, calendarId: dto.calendarId, scriptId: dto.scriptId, productionMode },
+          data: { ownerId, channelId, title, ideaId, calendarId: dto.calendarId, scriptId: dto.scriptId, productionMode,...(strategy?{researchStrategy:strategy}:{}) },
         });
       });
     } catch (error) {
@@ -74,8 +74,8 @@ export class VideoProjectsService {
     const story = validation.data;
     return this.prisma.$transaction(async transaction => {
       const locked = await transaction.videoProject.updateMany({
-        where: { id: projectId, ownerId, channelId, scriptId: null },
-        data: { updatedAt: new Date() },
+        where: { id: projectId, ownerId, channelId, scriptId: null,episodePlan:{is:null} },
+        data: { updatedAt: new Date(),contextVersion:{increment:1} },
       });
       if (!locked.count) throw new ConflictException('Project is unavailable or already has a script');
       const active = await transaction.productionWorkflow.findFirst({
@@ -147,11 +147,12 @@ export class VideoProjectsService {
           data: { updatedAt: new Date() },
         });
         if (!locked.count) throw new NotFoundException('Video project not found');
-        const project = await transaction.videoProject.findUniqueOrThrow({ where: { id: projectId } });
+        const project = await transaction.videoProject.findUniqueOrThrow({ where: { id: projectId },include:{episodePlan:{select:{projectId:true}}} });
         const calendarId = dto.calendarId === undefined ? project.calendarId : dto.calendarId;
         const ideaId = dto.ideaId === undefined ? project.ideaId : dto.ideaId;
         const ideaChanged = ideaId !== project.ideaId;
         const calendarChanged = calendarId !== project.calendarId;
+        let strategy=undefined as ReturnType<typeof parseResearchStrategy>;
         if (ideaChanged || calendarChanged) {
           const calendar = calendarId
             ? await transaction.contentCalendar.findFirst({ where: { id: calendarId, ownerId, channelId } })
@@ -161,21 +162,22 @@ export class VideoProjectsService {
             throw new BadRequestException('The calendar entry belongs to a different idea');
           }
           if (ideaId) {
-            const idea = await transaction.contentIdea.findFirst({ where: { id: ideaId, ownerId, channelId }, select: { id: true } });
+            const idea = await transaction.contentIdea.findFirst({ where: { id: ideaId, ownerId, channelId }, select: { id: true,researchStrategy:true } });
             if (!idea) throw new NotFoundException('Content idea not found');
+            strategy=parseResearchStrategy(idea.researchStrategy);
           }
         }
         if (ideaChanged) {
           const workflow = await transaction.productionWorkflow.findFirst({ where: { projectId }, select: { id: true } });
-          if (project.scriptId || workflow) {
-            throw new ConflictException('The idea cannot be changed after a script or workflow has been created');
+          if (project.scriptId || workflow || project.episodePlan) {
+            throw new ConflictException('The idea cannot be changed after an episode, script or workflow has been created');
           }
         }
         return transaction.videoProject.update({
           where: { id: projectId },
           data: {
             ...(title === undefined ? {} : { title }), ideaId, calendarId,
-            ...(ideaChanged ? { contextVersion: { increment: 1 } } : {}),
+            ...(ideaChanged ? { contextVersion: { increment: 1 },researchStrategy:strategy??Prisma.DbNull } : {}),
           },
         });
       });
@@ -202,7 +204,7 @@ export class VideoProjectsService {
       ? await this.prisma.contentIdea.findFirst({
         where: { id: project.ideaId, ownerId, channelId },
         select: {
-          id: true, title: true, description: true, rationale: true, researchRunId: true,
+          id: true, title: true, description: true, rationale: true, researchRunId: true,researchStrategy:true,
           keywords: { select: { id: true, term: true } },
         },
       })

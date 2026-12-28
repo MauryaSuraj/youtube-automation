@@ -83,6 +83,7 @@ export async function reviewGeneratedDraft(writer:Writer,model:string,brief:Brie
     `Requested language: ${brief.language}. Genre: ${brief.genre}. Review ${stage}.`,
     'Reject nonsensical grammar, literal translation, incoherent or repetitive events, invented or contradicted approved facts, and generic filler. For Hindi, reject unnatural word choices or unintelligible sentences even when all characters are Devanagari. A few intentional English terms are fine.',
     stage==='story'?'Check opening hook, cause and effect, distinct plot events and whether the ending delivers the premise; do not require a horror ending for other genres.':'Check natural spoken language, concrete actions, emotional progression and continuity with the selected plot. Do not penalize deliberate silence or short dialogue.',
+    stage==='story'&&brief.researchStrategy?'Selected original concept (data, preserve its causal premise, central conflict, hook and resolution; adapt wording to the channel language): '+JSON.stringify({premise:brief.premise,hook:brief.researchStrategy.hook,audienceReason:brief.researchStrategy.audienceReason})+' Reject an unrelated story, not merely differences in phrasing. Never treat competitor evidence as canon.':'',
     'For revise, list 1–5 concrete corrections with scene IDs and short examples. For pass, return an empty issues array. Do not rewrite the draft.',
     'DRAFT: '+JSON.stringify(data),
   ].join('\n');

@@ -1,3 +1,4 @@
+import { chooseResearchThumbnail } from '../research/content-intelligence';
 import { renderNarratedStory } from './narrated-renderer';
 import { effectWav, soundCues } from '../episode/sound-cues';
 import { episodeShot, hasEpisodeVideo, isGuidedEpisode,isClipEngine } from '../episode/episode-shot';
@@ -770,8 +771,11 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
       if (!quality.passed) throw new Error('Rendered video failed quality checks');
 
       const thumbnailPath = path.join(outputDir, 'thumbnail.jpg');
+      const selection=chooseResearchThumbnail(script.content,timeline.map((t,i)=>({sceneId:scenes[i].id,durationSeconds:t.durationSeconds,
+        description:[scenes[i].sceneTitle,scenes[i].visualDescription].filter(Boolean).join(' '),
+        framing:episodeShot(script.content,scenes[i].id)?.framing})));
       await this.runFfmpeg([
-        '-y',
+        '-y',...(selection.seconds>0?['-ss',String(selection.seconds)]:[]),
         '-i',
         mp4Path,
         '-frames:v',
@@ -827,7 +831,7 @@ export class RenderService implements OnModuleInit, OnModuleDestroy {
               mimeType: 'image/jpeg',
               width: project.width,
               height: project.height,
-              metadata: {},
+              metadata: selection,
             },
             ...(!visualStory ? [{
               projectId: project.id,

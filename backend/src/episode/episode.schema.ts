@@ -1,3 +1,4 @@
+import { ResearchStrategySchema } from '../research/content-intelligence';
 import { z } from 'zod';
 import { MusicMoodSchema } from '../render/adaptive-music';
 import { VisualModeSchema,AtmosphereSchema,LayerLayoutsSchema,defaultLayouts,validateLayouts } from './layered-shot';
@@ -12,6 +13,7 @@ export const STAGES = ['story', 'characters', 'environments', 'screenplay', 'sho
 export type Stage = typeof STAGES[number];
 export const StageSchema = z.enum(STAGES);
 export const BriefSchema = z.object({
+  researchStrategy:ResearchStrategySchema.optional(),
   premise: text(5000), genre: text(100), durationSeconds: z.number().int().min(15).max(1800),
   storyMode:z.enum(['outline','full-manuscript']).optional(), visualMode:VisualModeSchema.optional(), voice:StudioVoiceSchema.optional(), style: text(500), language: text(35), aspectRatio: z.enum(['16:9','9:16']),
 }).strict();

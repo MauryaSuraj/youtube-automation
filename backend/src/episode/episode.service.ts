@@ -1,3 +1,4 @@
+import { parseResearchStrategy } from '../research/content-intelligence';
 import { defaultLayouts,LayeredPlanSchema,SpriteViewSchema,spriteReferenceKey } from './layered-shot';
 import { pronunciation,ParlerSpeakers,StudioVoiceSchema as importVoiceSchema } from './voice-direction';
 import { cinematicPilot } from './cinematic-pilot';
@@ -55,13 +56,17 @@ export class EpisodeService {
     const project=await this.project(ownerId,channelId,projectId);
     const settings=await this.prisma.channelSettings.findUnique({where:{channelId}});
     const config=(settings?.aiPromptConfig as Record<string,unknown>|null)?.productionStudio;
-    return {studioDefaults:config,projectId,title:project.title,ideaPremise:this.ideaPremise(project,ownerId,channelId),language:project.channel.language,aspectRatio:project.channel.preferredAspectRatio,
+    return {studioDefaults:config,researchStrategy:parseResearchStrategy(project.researchStrategy),projectId,title:project.title,ideaPremise:this.ideaPremise(project,ownerId,channelId),language:project.channel.language,aspectRatio:project.channel.preferredAspectRatio,
       targetDuration:project.channel.defaultVideoDuration,scriptId:project.scriptId,productionMode:project.productionMode,
       plan:project.episodePlan?this.withQuality(project.episodePlan):null};
   }
   async start(ownerId:string,channelId:string,projectId:string,body:unknown,seed?:Content,importJob?:{source:Prisma.InputJsonValue;mode:string}){
     const project=await this.project(ownerId,channelId,projectId);
     const brief=parse(BriefSchema,body);
+    // The project snapshot is authoritative; clients cannot submit fabricated evidence.
+    delete brief.researchStrategy;
+    const strategy=parseResearchStrategy(project.researchStrategy);
+    if(strategy&&!seed&&!importJob)brief.researchStrategy=strategy;
     // Preserve the selected research concept for both manual and automated projects.
     if(!seed&&brief.premise.trim()===project.title.trim())brief.premise=this.ideaPremise(project,ownerId,channelId);
     if(brief.voice?.provider==='indic-parler'&&!isHindi(brief.language))throw new BadRequestException('Indic Parler Studio supports Hindi. Choose a different voice for this channel.');

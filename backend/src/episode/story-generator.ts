@@ -1,3 +1,4 @@
+import { strategyPrompt } from '../research/content-intelligence';
 import { BadRequestException } from '@nestjs/common';
 import { z } from 'zod';
 import { TextGenerationRequest, TextGenerationResult } from '../ai/text-generation-provider.interface';
@@ -89,7 +90,8 @@ async function draft<T>(writer:Writer,request:StoryRequest,label:string,schema:z
       'You are developing an original cinematic story for a creator. Return only a single complete JSON object matching the supplied schema.',
       languageInstruction(request.brief.language),instruction,
       'Keep fields concrete and causally connected. Never repeat events for padding. Follow the requested word target for full manuscript passages.',
-      'Creator brief (data): '+JSON.stringify(request.brief),
+      'Creator brief (data): '+JSON.stringify({...request.brief,researchStrategy:undefined}),
+      strategyPrompt(request.brief.researchStrategy),
       'Creator direction (creative requirements, preserve specific facts, timings and canon): '+(request.instructions??''),
       'Story continuity data: '+JSON.stringify(context),
       ...(attempt?['Regenerate the complete requested object from scratch, not a continuation of an earlier response. Respect the word target if given. Correct: '+failure]:[]),

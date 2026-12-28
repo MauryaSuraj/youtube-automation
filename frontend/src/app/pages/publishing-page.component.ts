@@ -1,3 +1,4 @@
+import {ResearchStrategyComponent,ResearchStrategy} from './research-strategy.component';
 import { Component, effect, inject, signal } from '@angular/core';
 import { HttpClient, HttpHeaders } from '@angular/common/http';
 import { FormBuilder, ReactiveFormsModule, Validators } from '@angular/forms';
@@ -6,11 +7,11 @@ import { ChannelContextService } from '../channel-context.service';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { interval, forkJoin, finalize } from 'rxjs';
 
-interface Publication {
+interface Publication {researchStrategy?:ResearchStrategy;
   projectId: string; renderProjectId: string; status: string; metadataSource: string; metadata: { title: string; description: string; tags: string[]; categoryId: string };
   youtubeVideoId: string | null; publishAt: string | null; errorMessage: string | null; resumable: boolean; thumbnailStatus?: string;
 }
-@Component({ standalone: true, imports: [ReactiveFormsModule, RouterLink], template: `
+@Component({ standalone: true, imports: [ReactiveFormsModule, RouterLink,ResearchStrategyComponent], template: `
 <div class="page"><h1>Publishing &amp; SEO</h1>
 @if (!context.selectedChannelId()) { <p>Select a channel first.</p> } @else {
   <section><h2>YouTube connection</h2>
@@ -29,7 +30,7 @@ interface Publication {
         @if(p.errorMessage){<p class="error">{{p.errorMessage}}</p>}
         <div class="preview"><video controls preload="metadata" crossorigin="use-credentials" [src]="output(p,'MP4')"></video>
           <img [src]="output(p,'THUMBNAIL')" crossorigin="use-credentials" alt="Generated thumbnail frame"></div>
-        <p>For Shorts, custom thumbnail upload is not guaranteed. The rendered frame is available locally.</p>
+        <p>The thumbnail is an extracted approved video frame. When an approved script includes a research thumbnail direction, the renderer attempts to select a matching early shot. Review it before upload. For Shorts, custom thumbnail upload is not guaranteed.</p><research-strategy [strategy]="p.researchStrategy"/>
         <form [formGroup]="metadata" (ngSubmit)="save()">
           <label>Title<input formControlName="title" maxlength="100"></label>
           <label>Description<textarea rows="7" formControlName="description"></textarea></label>

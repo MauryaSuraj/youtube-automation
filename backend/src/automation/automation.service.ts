@@ -4,6 +4,7 @@ import { BadRequestException, ConflictException, Injectable, Logger, NotFoundExc
 import { randomUUID } from 'node:crypto';
 import { AutomationRun, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { parseResearchStrategy } from '../research/content-intelligence';
 import { ResearchService } from '../research/research.service';
 import { ProductionWorkflowService } from '../video-projects/production-workflow.service';
 import { PublicationService } from '../publishing/publication.service';
@@ -177,7 +178,7 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
       const calendar=await tx.contentCalendar.create({data:{ownerId,channelId:run.channelId,ideaId:chosen.id,title:chosen.title,
         plannedDate:run.plannedDate,timezone,status:'IN_PRODUCTION',notes:'Created by channel automation; research score is an estimate.'}});
       const project=await tx.videoProject.create({data:{ownerId,channelId:run.channelId,title:chosen.title.slice(0,200),ideaId:chosen.id,
-        calendarId:calendar.id,productionMode:config.productionMode}});
+        calendarId:calendar.id,productionMode:config.productionMode,...(parseResearchStrategy(chosen.researchStrategy)?{researchStrategy:parseResearchStrategy(chosen.researchStrategy)!}:{})}});
       await tx.automationRun.update({where:{id:run.id},data:{projectId:project.id,status:'PRODUCING',preparationToken:null,preparationLeaseUntil:null,message:'Project created; production starting'}});
     },{isolationLevel:Prisma.TransactionIsolationLevel.Serializable});
   }

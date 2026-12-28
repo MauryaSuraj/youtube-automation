@@ -1,3 +1,4 @@
+import {ResearchStrategyComponent,ResearchStrategy} from './research-strategy.component';
 import type { StudioPreferences,StudioVoice } from './voice-studio-page.component';
 import { Component, computed, DestroyRef, effect, inject, signal } from '@angular/core';
 import { HttpClient, HttpErrorResponse, HttpHeaders } from '@angular/common/http';
@@ -20,11 +21,11 @@ const stages=[
 type Stage=typeof stages[number]['id'];
 interface Reference {approved:boolean;sha256:string;libraryVersionId?:string}
 interface CreativeIssue {stage:Stage;severity:'blocker'|'warning';location:string;message:string}
-interface Plan {creativeIssues?:CreativeIssue[];projectId:string; revision:number;brief:{premise:string;genre:string;durationSeconds:number;style:string;language:string;aspectRatio:string;storyMode?:string;visualMode?:string;voice?:StudioVoice};content:Record<string,any>;approvedStages:string[];references:Record<string,Reference>;handoffScriptId:string|null}
+interface Plan {creativeIssues?:CreativeIssue[];projectId:string; revision:number;brief:{premise:string;genre:string;durationSeconds:number;style:string;language:string;aspectRatio:string;storyMode?:string;visualMode?:string;voice?:StudioVoice;researchStrategy?:ResearchStrategy};content:Record<string,any>;approvedStages:string[];references:Record<string,Reference>;handoffScriptId:string|null}
 interface ImportRun {status:string;mode:string;step:string;message?:string;error?:string;pauseRequested?:boolean}
 interface ImportPreview {format:'manuscript'|'package';text?:string;package?:Record<string,any>;files:string[];ocr?:boolean}
-interface Project {projectId:string;title:string;ideaPremise?:string;language:string;aspectRatio:string;targetDuration:number;scriptId:string|null;productionMode:string;studioDefaults?:StudioPreferences;plan:Plan|null}
-@Component({standalone:true,imports:[FormsModule,RouterLink,EpisodeFieldEditorComponent],template:`
+interface Project {researchStrategy?:ResearchStrategy;projectId:string;title:string;ideaPremise?:string;language:string;aspectRatio:string;targetDuration:number;scriptId:string|null;productionMode:string;studioDefaults?:StudioPreferences;plan:Plan|null}
+@Component({standalone:true,imports:[FormsModule,RouterLink,EpisodeFieldEditorComponent,ResearchStrategyComponent],template:`
 <div class="episode">
   <a class="back" [routerLink]="['/channels',context.selectedChannelId(),'video-projects']" [queryParams]="{projectId:projectId()}">← Back to video project</a>
   <header><div><h1>Guided episode studio</h1><p>Develop an original story, approve its creative assets, then send the shots to production.</p></div><button class="secondary" (click)="reload()" [disabled]="busy()">Refresh</button></header>
@@ -34,6 +35,7 @@ interface Project {projectId:string;title:string;ideaPremise?:string;language:st
   @else if(!projectId()){<div class="panel">Open a video project first. <a [routerLink]="['/channels',context.selectedChannelId(),'video-projects']">View projects</a></div>}
   @else if(project();as p){
     <h2 class="project-title">{{p.title}}</h2>
+    @if(p.researchStrategy){<research-strategy [strategy]="p.plan?.brief?.researchStrategy??p.researchStrategy"/><p class="helper">AI-generated episodes use this frozen research strategy. Imported manuscripts retain their original story and are not rewritten to follow research.</p>}
     @if(importRun();as run){
       <section class="panel import-status" aria-live="polite">
         <div class="import-heading"><div><h2>Story-to-video preparation</h2><p>{{run.step}} · {{importStatusLabel(run.status)}}</p></div>

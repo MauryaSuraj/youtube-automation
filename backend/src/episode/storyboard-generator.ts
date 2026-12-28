@@ -49,6 +49,7 @@ async function draft<T>(writer:Writer,request:Request,label:string,schema:z.ZodT
       instruction,
       'Scene context (data): '+JSON.stringify(context),
       'Creator direction: '+(request.instructions??''),
+      request.brief.researchStrategy?.hook||request.brief.researchStrategy?.thumbnailDirection?'Original hook/visual direction (data, adapt only when consistent with the approved scene; never introduce new plot or copy references): '+JSON.stringify({hook:request.brief.researchStrategy.hook,thumbnail:request.brief.researchStrategy.thumbnailDirection}):'',
       ...(attempt?['Replace the entire response, not a continuation. Keep each field concise. Correct: '+failure]:[]),
     ].join('\n');
     const estimate=Math.ceil(Buffer.byteLength(prompt,'utf8')/2.5)+limit+768;

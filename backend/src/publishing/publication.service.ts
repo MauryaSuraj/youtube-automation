@@ -1,6 +1,7 @@
 import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { Prisma, ProjectPublication } from '@prisma/client';
 import { z } from 'zod';
+import { strategyFromScript,strategyPrompt } from '../research/content-intelligence';
 import { ManualAudienceSchema } from './audience-insights';
 import { PrismaService } from '../prisma/prisma.service';
 import { OllamaTextProvider } from '../ai/ollama-text-provider';
@@ -39,9 +40,9 @@ export class PublicationService implements OnModuleInit, OnModuleDestroy {
     return project;
   }
   async get(ownerId: string, channelId: string, projectId: string) {
-    await this.project(ownerId, channelId, projectId);
+    const project=await this.project(ownerId, channelId, projectId);
     const row = await this.prisma.projectPublication.findUnique({ where: { projectId } });
-    return row ? this.publicView(row) : null;
+    return row ? {...this.publicView(row),researchStrategy:strategyFromScript(project.script?.content)} : null;
   }
   private publicView(row: ProjectPublication) {
     const { uploadSessionEncrypted, ...data } = row;
@@ -61,14 +62,15 @@ export class PublicationService implements OnModuleInit, OnModuleDestroy {
     const existing = await this.prisma.projectPublication.findUnique({ where: { projectId } });
     if (existing && (LOCKED as readonly string[]).includes(existing.status)) throw new ConflictException('This project already has a queued or completed publication; create a new project for another upload');
     const content = project.script.content as { summary?: string };
-    const keywords = project.idea?.keywords.map(k => k.term) ?? [];
+    const strategy=strategyFromScript(project.script.content);
+    const keywords = strategy?.keywords??(project.researchStrategy?[]:project.idea?.keywords.map(k => k.term)??[]);
     let metadata = fallbackSeo(project.script.title, content.summary ?? project.title, keywords, project.script.productionMode === 'VISUAL_STORY');
     let metadataSource = 'script-and-research';
     try {
       const model = await this.models.resolve('editing', channelId);
       const result = await this.ollama.generate({ model, temperature: 0.25, timeoutMs: 120_000, numPredict: 1400,
         formatSchema: z.toJSONSchema(SeoSchema) as Record<string,unknown>,
-        prompt: 'Write honest YouTube SEO in ' + project.channel.language + '. Use the actual script and keywords only. No false claims, misleading clickbait, unrelated tags, fake metrics or keyword stuffing. Title max 100 characters; plain description; 3–10 relevant tags; categoryId as string (24 for entertainment). Return JSON only. DATA: ' +
+        prompt: 'Write honest YouTube SEO in ' + project.channel.language + '. The actual approved script is authoritative. Use relevant keywords and compatible original packaging direction; ignore irrelevant research. No false claims, misleading clickbait, unrelated tags, fake metrics or keyword stuffing. Title max 100 characters; plain description; 3–10 relevant tags; categoryId as string (24 for entertainment). Never include competitor names or observed statistics in metadata. Return JSON only. '+strategyPrompt(strategy)+'\nAPPROVED SCRIPT DATA: ' +
           JSON.stringify({ title: project.script.title, summary: content.summary, keywords, script: project.script.content }).slice(0, 12000) });
       metadata = SeoSchema.parse(JSON.parse(result.text));
       metadataSource = 'ollama:' + model;
