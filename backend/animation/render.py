@@ -6,7 +6,7 @@ import wave
 import array
 import random
 from functools import lru_cache
-from PIL import Image, ImageChops, ImageOps, ImageFilter, ImageDraw
+from PIL import Image, ImageChops, ImageOps, ImageFilter, ImageDraw, ImageStat
 
 Image.MAX_IMAGE_PIXELS = 4096 * 4096
 
@@ -18,19 +18,58 @@ def load(path):
         return image.convert("RGBA")
 
 
-def sprite(path, anchor=None, return_anchor=False):
-    image = load(path)
+def plain_background_alpha(image):
+    """Conservative solid light studio backgrounds, never arbitrary scenery.
+    Match a dominant border color and erase only its connected exterior."""
+    w, h = image.size
+    if w * h > 2048 * 2048:
+        raise ValueError("Flat-background preparation supports up to 2048×2048 pixels; resize or upload a transparent cutout.")
+    rgb = image.convert("RGB")
+    patch = max(2, min(w,h)//20)
+    corners = [(0,0,patch,patch), (w-patch,0,w,patch),
+               (0,h-patch,patch,h), (w-patch,h-patch,w,h)]
+    color = tuple(int(c) for c in ImageStat.Stat(rgb.crop(corners[0])).median)
+    if min(color) < 155 or max(color)-min(color) > 26:
+        raise ValueError("Background is neither a green screen nor a plain light neutral studio color.")
+    dr,dg,db = ImageChops.difference(rgb, Image.new("RGB",rgb.size,color)).split()
+    candidate = ImageChops.lighter(ImageChops.lighter(dr,dg),db).point(lambda v: 255 if v <= 18 else 0)
+    # A full perimeter and all four corner patches must match. A room,
+    # gradient, cropped portrait, or subject at an edge is not a studio matte.
+    border = max(1,min(w,h)//50)
+    edges = [(0,0,w,border),(0,h-border,w,h),(0,0,border,h),(w-border,0,w,h)]
+    for region in corners+edges:
+        part = candidate.crop(region)
+        if part.histogram()[255] < .97 * part.width * part.height:
+            raise ValueError("Background has texture, shadows or foreground at the edges; use an isolated cutout.")
+    seed = next(((x,0) for x in range(w) if candidate.getpixel((x,0)) == 255),None)
+    if seed is None:
+        raise ValueError("No connected exterior background found.")
+    ImageDraw.floodfill(candidate,seed,128,thresh=0)
+    # Retain disconnected light-colored details in clothing, eyes, etc.
+    for region in corners+edges:
+        part = candidate.crop(region)
+        if part.histogram()[128] < .95 * part.width * part.height:
+            raise ValueError("Background is not one continuous exterior; upload a transparent cutout.")
+    alpha = candidate.point(lambda v: 0 if v==128 else 255)
+    box = alpha.getbbox()
+    if not box or box[0]==0 or box[1]==0 or box[2]==w or box[3]==h:
+        raise ValueError("Subject is empty or touches the image edge; keep the whole body visible.")
+    return alpha.filter(ImageFilter.GaussianBlur(.5))
+
+
+def isolated_canvas(image, allow_plain=False):
     r, g, b, a = image.split()
-    # Preserve already transparent PNGs. Otherwise remove only a dominant green screen,
-    # not arbitrary scenery or a real person's background.
+    # Preserve existing transparent PNGs. Keep the original canvas for variants.
     if a.getextrema()[0] == 255:
         green = ImageChops.subtract(g, ImageChops.lighter(r, b))
         mask = green.point(lambda v: 255 if v >= 55 else 0)
-        # Require green at the four corners so ordinary portraits cannot be used as sprites.
         w, h = image.size
-        if sum(mask.getpixel(p) > 0 for p in [(0, 0), (w-1, 0), (0, h-1), (w-1, h-1)]) < 3:
-            raise ValueError("Character needs transparent PNG or solid green-screen background; regenerate or upload a cutout.")
-        a = ImageChops.invert(mask).filter(ImageFilter.GaussianBlur(.5))
+        if sum(mask.getpixel(p) > 0 for p in [(0, 0), (w-1, 0), (0, h-1), (w-1, h-1)]) >= 3:
+            a = ImageChops.invert(mask).filter(ImageFilter.GaussianBlur(.5))
+        elif allow_plain:
+            a = plain_background_alpha(image)
+        else:
+            raise ValueError("Character needs transparent PNG or solid green-screen background; prepare or upload a cutout.")
         image.putalpha(a)
     # Fail rather than silently output a blank sprite or an opaque rectangle.
     histogram = a.histogram()
@@ -38,6 +77,13 @@ def sprite(path, anchor=None, return_anchor=False):
     if not .04 <= visible <= .92:
         raise ValueError("Cutout alpha invalid: use a full-body subject with an isolated background.")
     box = a.point(lambda v: 255 if v > 24 else 0).getbbox()
+    if box is None:
+        raise ValueError("No visible character after background preparation.")
+    return image, box
+
+
+def sprite(path, anchor=None, return_anchor=False):
+    image, box = isolated_canvas(load(path))
     if anchor:
         source_size, base_box = anchor
         if image.size != source_size:
@@ -173,8 +219,18 @@ def render(plan, frame, background, sprites, audio=None):
 
 
 def main():
-    if len(sys.argv)==3 and sys.argv[1]=="validate-sprite":
-        sprite(sys.argv[2])
+    if sys.argv[1] in ("validate-sprite","prepare-sprite"):
+        try:
+            if sys.argv[1]=="validate-sprite" and len(sys.argv)==3:
+                sprite(sys.argv[2])
+            elif sys.argv[1]=="prepare-sprite" and len(sys.argv)==4:
+                image,_ = isolated_canvas(load(sys.argv[2]),allow_plain=True)
+                image.save(sys.argv[3],"PNG")
+            else:
+                raise ValueError("Invalid cutout command")
+        except ValueError as error:
+            print("CUTOUT_INVALID: "+str(error),file=sys.stderr)
+            sys.exit(2)
         return
     with open(sys.argv[1], encoding="utf-8") as file:
         plan = json.load(file)

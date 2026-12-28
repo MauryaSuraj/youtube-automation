@@ -9,7 +9,8 @@ import { generateEpisodeStory,generateEpisodeManuscriptScene } from './story-gen
 import { characterFields, parseCharacterProfile, requireCompleteSheet, assetMeta } from '../creative/character-sheet';
 import { assignSpeech, VoiceModel } from './speech';
 import { storyAssets,manuscriptSpeech,screenplaySpeech,projectManuscript,nameKey } from './manuscript';
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import { CutoutInvalidError, prepareCutout, validateCutout } from './cutout-preparation';
 import { EpisodePlan, Prisma } from '@prisma/client';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -36,6 +37,7 @@ const parse = <T>(schema:z.ZodType<T>,value:unknown):T => {
 
 @Injectable()
 export class EpisodeService {
+  private readonly logger=new Logger(EpisodeService.name);
   constructor(private readonly prisma: PrismaService, private readonly models:ModelRegistryService,
     private readonly ollama:OllamaTextProvider, private readonly images:ComfyUiImageProvider) {}
   private async project(ownerId:string,channelId:string,projectId:string){
@@ -425,11 +427,43 @@ export class EpisodeService {
       if(createHash('sha256').update(await fs.readFile(file)).digest('hex')!==base.sha256)throw new ConflictException('Base sprite changed; review it again');
       conditioning={characterReferencePaths:[base.path],requireReference:true,freshReference:true,referenceSubject:'character'};
     }
-    const result=await this.images.generate({...conditioning,prompt:layered?(character?'2D hand-drawn illustrated animation character, exact full body head to feet, single person, centered isolated on perfectly flat bright pure green (#00ff00) chroma background, no green in clothes, no objects or shadows outside silhouette. ':'2D hand-painted animation background, empty location, no people. ')+entity.prompt+', '+brief.style:entity.prompt+', '+brief.style,
-      negativePrompt:'deformed face, overlapping faces, duplicate characters, malformed limbs, watermark, text'+(layered?', photorealistic, 3D render, CGI, glossy skin, gradient background'+(character?', cropped body, close-up, green clothing':''):''),width:layered&&!character? (brief.aspectRatio==='16:9'?768:448):layered?512:768,height:layered&&!character?(brief.aspectRatio==='16:9'?448:768):768});
+    const result=await this.images.generate({...conditioning,prompt:layered?(character?'2D hand-drawn illustrated animation character, exact full body head to feet, single person, centered isolated on perfectly flat bright pure green (#00ff00) chroma background, no green in clothes, no objects or shadows outside silhouette, background must remain flat even for a horror style. ':'2D hand-painted animation background, empty location, no people. ')+entity.prompt+', '+brief.style+(character?', entire single character against a solid bright green studio backdrop, no scene elements':''):entity.prompt+', '+brief.style,
+      negativePrompt:'deformed face, overlapping faces, duplicate characters, malformed limbs, watermark, text'+(layered?', photorealistic, 3D render, CGI, glossy skin, gradient background'+(character?', cropped body, close-up, green clothing, room, furniture, landscape, walls, floor, cast shadow, character sheet, split panels':''):''),width:layered&&!character? (brief.aspectRatio==='16:9'?768:448):layered?512:768,height:layered&&!character?(brief.aspectRatio==='16:9'?448:768):768});
     // The provider owns GPU scheduling; retain only the validated reference copy.
     const filename=await resolveStorageFile(storageRoot(),result.relativePath);
-    try{return await this.storeReference(plan,key,await fs.readFile(filename))}finally{await fs.rm(filename,{force:true})}
+    try{
+      let buffer=await fs.readFile(filename);
+      if(layered&&character){
+        try{buffer=await prepareCutout(filename);}
+        catch(error){
+          // Retain the expensive generated reference as a draft, so the
+          // operator can see or replace it; never approve failed matting.
+          if(!(error instanceof CutoutInvalidError))this.logger.warn('Cutout processor unavailable; retained original draft for review.');
+        }
+      }
+      return await this.storeReference(plan,key,buffer);
+    }finally{await fs.rm(filename,{force:true})}
+  }
+  async prepareReferenceCutout(ownerId:string,channelId:string,projectId:string,key:string,body:unknown){
+    const {revision}=parse(z.object({revision:revisionSchema}).strict(),body);
+    const {plan}=await this.plan(ownerId,channelId,projectId);this.writable(plan,revision);
+    this.referenceEntity(parse(ContentSchema,plan.content),key);
+    if(!key.startsWith('character:')||parse(BriefSchema,plan.brief).visualMode!=='layered-2d')throw new BadRequestException('Cutout preparation is only available for layered 2D character references.');
+    const ref=parse(ReferenceSchema,plan.references)[key];
+    if(!ref)throw new NotFoundException('Generate or upload a reference first');
+    if(ref.approved)throw new ConflictException('Revoke approval before replacing a reviewed character reference.');
+    if(ref.libraryVersionId)throw new BadRequestException('Generate or upload an independent character cutout instead of changing a linked library reference.');
+    const source=await resolveStorageFile(storageRoot(),ref.path);
+    if(createHash('sha256').update(await fs.readFile(source)).digest('hex')!==ref.sha256)throw new ConflictException('Reference changed on disk; upload again');
+    let buffer:Buffer;
+    try{buffer=await prepareCutout(source);}
+    catch(error){
+      if(error instanceof CutoutInvalidError)throw new BadRequestException(error.message+' Regenerate on a plain bright-green background or upload a full-body transparent PNG.');
+      throw new ServiceUnavailableException('Local cutout preparation failed. Check that Python and Pillow are working in the backend container.');
+    }
+    // Always save the altered image as an unapproved draft. Human approval
+    // is separate and derived poses are invalidated if the base is replaced.
+    return this.storeReference(plan,key,buffer);
   }
   async reviewReference(ownerId:string,channelId:string,projectId:string,key:string,body:unknown){
     const {revision,approved}=parse(z.object({revision:revisionSchema,approved:z.boolean()}).strict(),body);
@@ -440,8 +474,11 @@ export class EpisodeService {
     if(approved&&key.startsWith('character:')&&parse(BriefSchema,plan.brief).visualMode==='layered-2d'){
       const source=await resolveStorageFile(storageRoot(),refs[key].path);
       if(createHash('sha256').update(await fs.readFile(source)).digest('hex')!==refs[key].sha256)throw new ConflictException('Reference changed on disk; upload again');
-      try{await promisify(execFile)('python3',[path.resolve(process.cwd(),'animation/render.py'),'validate-sprite',source],{timeout:20000,maxBuffer:65536})}
-      catch{throw new BadRequestException('This character is not an isolated cutout. Upload a transparent PNG or regenerate on a plain bright-green background; keep the whole body visible.')}
+      try{await validateCutout(source)}
+      catch(error){
+        if(error instanceof CutoutInvalidError)throw new BadRequestException(error.message+' Try Prepare cutout if the background is plain, or upload a full-body transparent PNG.');
+        throw new ServiceUnavailableException('The local cutout validator could not run. Check backend Python/Pillow before reviewing this reference.');
+      }
     }
     refs[key].approved=approved;
     return this.persist(plan,'review-reference:'+key,{references:refs});

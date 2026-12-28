@@ -47,6 +47,10 @@ The default Indic Parler synthesis HTTP deadline is 900000 ms (15 minutes), Pipe
 
 Pronunciation overrides affect only spoken input, not approved text/subtitles. Each line is `original = spoken replacement`. The actual spoken variant is stored in speaker metadata.
 
+## Recover a rejected character reference
+
+An opaque studio image is not necessarily a usable character layer. New generated 2D character references now attempt local PNG isolation before review. Existing unapproved references can use **Prepare cutout** in Guided Episode Studio → Characters (including pose variants). This supports existing alpha, green screens, or genuinely plain light neutral backgrounds. For neutral backgrounds the processor requires a matching continuous perimeter and removes only connected exterior pixels; it keeps the original canvas, and isolated light clothing details are not deliberately removed. Inspect the checkerboard preview for remaining background, missing limbs or halos before selecting **Approve reference**. A replacement is always an unapproved draft; base replacement invalidates dependent poses. Complex or textured backgrounds are not automatically segmented, and a blank/invalid matte still cannot be approved. Regenerate on a solid bright-green background or upload a transparent full-body PNG if preparation fails. No new model or GPU is required for this local Pillow processing.
+
 ## Guided production
 
 1. Create a new narrated video project and open Guided Episode Studio. Select **2D illustrated cutout animation**. The channel defaults are applied in the brief; changing defaults later doesn't change handed-off episodes.

@@ -49,6 +49,8 @@ export class EpisodeController {
   @Post('references/:key/upload')
   @UseInterceptors(FileInterceptor('file',{limits:{fileSize:10*1024*1024,files:1,fields:1,parts:3}}))
   upload(@CurrentUser() u:AuthenticatedUser,@Param('channelId',ParseUUIDPipe)c:string,@Param('projectId',ParseUUIDPipe)p:string,@Param('key')k:string,@Body('revision')r:string,@UploadedFile()f?:{buffer:Buffer}){return this.episodes.uploadReference(u.id,c,p,k,r,f?.buffer)}
+  @Post('references/:key/prepare-cutout')
+  prepareCutout(@CurrentUser() u:AuthenticatedUser,@Param('channelId',ParseUUIDPipe)c:string,@Param('projectId',ParseUUIDPipe)p:string,@Param('key')k:string,@Body()b:unknown){return this.episodes.prepareReferenceCutout(u.id,c,p,k,b)}
   @Post('references/:key/review')
   review(@CurrentUser() u:AuthenticatedUser,@Param('channelId',ParseUUIDPipe)c:string,@Param('projectId',ParseUUIDPipe)p:string,@Param('key')k:string,@Body()b:unknown){return this.episodes.reviewReference(u.id,c,p,k,b)}
   @Get('references/:key/file')
