@@ -1,4 +1,4 @@
-import { Component, DestroyRef, effect, inject, signal } from '@angular/core';
+import { Component, DestroyRef, effect, inject, signal, untracked } from '@angular/core';
 import { HttpClient, HttpErrorResponse, HttpHeaders } from '@angular/common/http';
 import { FormsModule } from '@angular/forms';
 import { RouterLink } from '@angular/router';
@@ -38,7 +38,12 @@ const choices:Record<Provider,{id:string;label:string}[]>={
       @if(form.voice.provider==='indic-parler'){<small>For the first preview, use one short Hindi sentence and pause other AI workloads. Longer samples can take much longer on CPU.</small>
       <button type="button" (click)="sample=shortSample" [disabled]="busy()">Use short test sentence</button>}
       <button (click)="preview()" [disabled]="busy()||!sample.trim()">Generate voice preview</button>
-      @if(audio()){<audio controls [src]="audio()" preload="metadata"></audio>}
+      @if(previewStatus()){<p class="notice" role="status">{{previewStatus()}}</p>}
+      @if(previewError()){<p class="error" role="alert">{{previewError()}}</p>}
+      @if(audio();as source){
+        <audio controls [src]="source" preload="metadata" aria-label="Generated voice preview" (error)="playbackFailed()"></audio>
+        <a [href]="source" download="voice-preview.wav">Download voice preview (WAV)</a>
+      }
     </article>
   </div>
   <div class="actions"><button class="primary" (click)="save()" [disabled]="busy()">Save channel defaults</button><a [routerLink]="['/channels',context.selectedChannelId(),'video-projects']">Open video projects</a></div>
@@ -49,32 +54,57 @@ const choices:Record<Provider,{id:string;label:string}[]>={
 export class VoiceStudioPageComponent{
  readonly context=inject(ChannelContextService);private http=inject(HttpClient);private destroy=inject(DestroyRef);
  readonly busy=signal(false);readonly error=signal('');readonly message=signal('');readonly audio=signal('');
+ readonly previewStatus=signal('');readonly previewError=signal('');
  readonly providers=signal<{provider:string;status:string;detail?:string}[]>([]);
  readonly emotions=['neutral','suspense','fear','anger','sadness','calm','excited'];
  readonly shortSample='कौन है वहाँ?';
  form=defaultStudio();sample=this.shortSample;pronunciations='';
  private sequence=0;private dead=false;private previewTicker?:ReturnType<typeof setInterval>;
- constructor(){effect(()=>{const channel=this.context.selectedChannelId();if(channel){this.clearAudio();this.form=defaultStudio();this.pronunciations='';void this.load()}});this.destroy.onDestroy(()=>{this.dead=true;this.sequence++;clearInterval(this.previewTicker);this.clearAudio()})}
+ constructor(){
+  // Only a real channel change should reset the preview. Reading audio() inside
+  // this effect would subscribe to the generated blob and immediately revoke it.
+  effect(()=>{const channel=this.context.selectedChannelId();untracked(()=>{
+    this.form=defaultStudio();this.pronunciations='';
+    if(channel)void this.load();
+    else{this.sequence++;clearInterval(this.previewTicker);this.resetPreview();this.busy.set(false);this.providers.set([]);}
+  })});
+  this.destroy.onDestroy(()=>{this.dead=true;this.sequence++;clearInterval(this.previewTicker);this.clearAudio()});
+ }
  private endpoint(){return 'http://localhost:3000/api/v1/channels/'+this.context.selectedChannelId()+'/production-studio'}
  private headers(){return new HttpHeaders({'X-CSRF-Token':this.context.csrfToken()})}
- private async fail(e:unknown,token:number){
+ private async fail(e:unknown,token:number,target=this.error){
   const err=e as HttpErrorResponse;
   let detail=err.error?.message??err.message??'Request failed. Check local provider logs.';
   // Angular treats error responses as Blobs too when requesting a WAV.
   if(err.error instanceof Blob){
     try{const body=JSON.parse(await err.error.text());if(typeof body.message==='string')detail=body.message;}catch{/* keep HTTP status text */}
   }
-  if(token===this.sequence&&!this.dead)this.error.set(detail);
+  if(token===this.sequence&&!this.dead)target.set(detail);
  }
- private clearAudio(){if(this.audio())URL.revokeObjectURL(this.audio());this.audio.set('')}
+ private clearAudio(){const source=this.audio();if(source)URL.revokeObjectURL(source);this.audio.set('')}
+ private resetPreview(){this.clearAudio();this.previewStatus.set('');this.previewError.set('')}
+ playbackFailed(){this.previewError.set('The browser could not play this recording. Download the WAV to inspect it or try another voice.');}
  voices(){return choices[this.form.voice.provider]}
  changeProvider(){this.form.voice.narrator=this.voices()[0].id}
- async load(){clearInterval(this.previewTicker);const token=++this.sequence;this.busy.set(true);this.error.set('');this.message.set('');try{const result=await firstValueFrom(this.http.get<{preferences:StudioPreferences|null;providers:{provider:string;status:string;detail?:string}[]}>(this.endpoint(),{withCredentials:true}));if(this.dead||token!==this.sequence)return;this.providers.set(result.providers);if(result.preferences){this.form=result.preferences;this.pronunciations=(this.form.voice.pronunciations??[]).map(p=>p.original+' = '+p.spoken).join('\n')}}catch(e){if(token===this.sequence)await this.fail(e,token)}finally{if(token===this.sequence)this.busy.set(false)}}
+ async load(){clearInterval(this.previewTicker);const token=++this.sequence;this.resetPreview();this.busy.set(true);this.error.set('');this.message.set('');try{const result=await firstValueFrom(this.http.get<{preferences:StudioPreferences|null;providers:{provider:string;status:string;detail?:string}[]}>(this.endpoint(),{withCredentials:true}));if(this.dead||token!==this.sequence)return;this.providers.set(result.providers);if(result.preferences){this.form=result.preferences;this.pronunciations=(this.form.voice.pronunciations??[]).map(p=>p.original+' = '+p.spoken).join('\n')}}catch(e){if(token===this.sequence)await this.fail(e,token)}finally{if(token===this.sequence)this.busy.set(false)}}
  private data(){const pronunciations=this.pronunciations.split('\n').filter(s=>s.trim()).map(s=>{const i=s.indexOf('=');if(i<1||!s.slice(i+1).trim())throw new Error('Use phrase = pronunciation on each line.');return {original:s.slice(0,i).trim(),spoken:s.slice(i+1).trim()}});return {...this.form,voice:{...this.form.voice,pronunciations}}}
  async save(){const token=this.sequence;this.busy.set(true);this.error.set('');this.message.set('');try{await firstValueFrom(this.http.post(this.endpoint(),this.data(),{withCredentials:true,headers:this.headers()}));if(token===this.sequence)this.message.set('Saved for new episodes.')}catch(e){if(token===this.sequence)await this.fail(e,token)}finally{if(token===this.sequence)this.busy.set(false)}}
- async preview(){const token=this.sequence;this.clearAudio();this.busy.set(true);this.error.set('');const started=Date.now();
- const provider=this.form.voice.provider;
- const status=()=>{if(token===this.sequence&&!this.dead)this.message.set('Recording locally with '+provider+' ('+Math.floor((Date.now()-started)/1000)+'s elapsed). '+(provider==='indic-parler'?'CPU synthesis may take several minutes.':'Please wait.'))};
- status();const ticker=this.previewTicker=setInterval(status,1000);
- try{const blob=await firstValueFrom(this.http.post(this.endpoint()+'/voice-preview',{voice:this.data().voice,text:this.sample},{withCredentials:true,headers:this.headers(),responseType:'blob'}));if(token===this.sequence&&!this.dead){this.audio.set(URL.createObjectURL(blob));this.message.set('Listen and compare delivery before saving.')}}catch(e){if(token===this.sequence){await this.fail(e,token);if(token===this.sequence)this.message.set('')}}finally{clearInterval(ticker);if(token===this.sequence)this.busy.set(false)}}
+ async preview(){
+  const token=this.sequence;this.resetPreview();this.busy.set(true);this.error.set('');this.message.set('');const started=Date.now();
+  const provider=this.form.voice.provider;
+  const status=()=>{if(token===this.sequence&&!this.dead)this.previewStatus.set('Recording locally with '+provider+' ('+Math.floor((Date.now()-started)/1000)+'s elapsed). '+(provider==='indic-parler'?'CPU synthesis may take several minutes.':'Please wait.'))};
+  status();const ticker=this.previewTicker=setInterval(status,1000);
+  try{
+    const blob=await firstValueFrom(this.http.post(this.endpoint()+'/voice-preview',{voice:this.data().voice,text:this.sample},{withCredentials:true,headers:this.headers(),responseType:'blob'}));
+    // A successful HTTP status alone does not guarantee usable audio.
+    const header=new Uint8Array(await blob.slice(0,12).arrayBuffer());
+    if(blob.size<44||String.fromCharCode(...header.slice(0,4))!=='RIFF'||String.fromCharCode(...header.slice(8,12))!=='WAVE')throw new Error('The voice service returned a successful response but not a WAV recording. Check the provider logs.');
+    if(token===this.sequence&&!this.dead){
+      this.audio.set(URL.createObjectURL(new Blob([blob],{type:'audio/wav'})));
+      this.previewStatus.set('Recording ready. Listen and compare delivery before saving.');
+    }
+  }catch(e){
+    if(token===this.sequence&&!this.dead){await this.fail(e,token,this.previewError);if(token===this.sequence)this.previewStatus.set('');}
+  }finally{clearInterval(ticker);if(token===this.sequence&&!this.dead)this.busy.set(false)}
+ }
 }
