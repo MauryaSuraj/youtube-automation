@@ -14,6 +14,7 @@ import { UpdateIdeaDto } from './dto/idea.dto';
 import { CreateCalendarDto } from './dto/calendar.dto';
 import { ResearchIdeaResult, ResearchIdeaSchema } from './research.schema';
 import { collectYoutubeEvidence } from './youtube-evidence';
+import { researchAudience } from '../publishing/audience-insights';
 import { performanceEvidence } from '../publishing/performance-evidence';
 import { ModelRegistryService } from '../ai/model-registry.service';
 import { generateHorrorIdea,rankHorrorIdeas,HorrorCheckpoint,HORROR_IDEA_COUNT,horrorIdeaScore,conceptLanguage,isHindi,horrorIdeaDescription,horrorIdeaRationale,savedHorrorQualityIssue } from './horror-ideas';
@@ -63,14 +64,14 @@ export class ResearchService {
     const measured = await this.prisma.projectPublication.findMany({
       where: { status: 'PUBLISHED', youtubeVideoId: { not: null }, project: { ownerId, channelId },
         metricSnapshots: { some: { observedAt: { gte: new Date(Date.now() - 30 * 86400_000) } } } },
-      select: { youtubeVideoId: true, remotePublishedAt: true, project: { select: { title: true } },
+      select: { youtubeVideoId: true, remotePublishedAt: true, audienceInsights:true, project: { select: { title: true } },
         metricSnapshots: { take: 2, orderBy: { observedAt: 'desc' } } },
       orderBy: { lastSyncedAt: 'desc' }, take: 8,
     });
     const feedback = measured.flatMap(item => {
       const observed = performanceEvidence(item.metricSnapshots);
       return observed ? [{ title: item.project.title, url: 'https://www.youtube.com/watch?v=' + item.youtubeVideoId,
-        metadata: { ...observed, publishedAt: item.remotePublishedAt?.toISOString() ?? null } }] : [];
+        metadata: { ...observed, ...researchAudience(item.audienceInsights), publishedAt: item.remotePublishedAt?.toISOString() ?? null } }] : [];
     });
     const run = await this.prisma.researchRun.create({
       data: {

@@ -26,7 +26,7 @@ export function episodeShot(content:unknown, sceneId:string):EpisodeShotMeta|und
     for(const group of episode.shots){
       const shot=Array.isArray(group?.shots)?group.shots.find((s:unknown)=>s&&typeof s==='object'&&'id' in s&&s.id===result.data.id):undefined;
       if(shot){
-        const enriched=Meta.safeParse({...result.data,framing:shot.framing,action:shot.action,emotion:shot.emotion,characterView:shot.characterView,musicMood:shot.musicMood});
+        const enriched=Meta.safeParse({...result.data,framing:shot.framing,action:shot.action,emotion:shot.emotion,characterView:shot.characterView,musicMood:result.data.musicMood??shot.musicMood});
         if(enriched.success)return enriched.data;
       }
     }

@@ -1,7 +1,7 @@
 import { Component, effect, inject, signal } from '@angular/core';
 import { HttpClient, HttpHeaders } from '@angular/common/http';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
-import { FormBuilder, ReactiveFormsModule, Validators } from '@angular/forms';
+import { FormBuilder, FormsModule, ReactiveFormsModule, Validators } from '@angular/forms';
 import { ActivatedRoute, RouterLink } from '@angular/router';
 import { forkJoin, finalize, interval } from 'rxjs';
 import { ChannelContextService } from '../channel-context.service';
@@ -11,7 +11,7 @@ interface Idea { id: string; title: string }
 interface CalendarEntry { id: string; title: string; ideaId: string | null; plannedDate: string }
 interface Script { id: string; title: string; version: number; status: string; language?: string; productionMode?: 'NARRATED_STORY' | 'VISUAL_STORY'; content?: { summary?: string; qualityWarnings?:string[];qualityReview?:{decision:string} } }
 interface Character { id: string; name: string; status: string }
-interface Scene { id: string; sceneNumber: number; title: string; narration: string; visualDescription: string; animationDirection?: string | null; durationSeconds: number; characterIds: string[]; imageApproved: boolean; voiceApproved: boolean; videoApproved: boolean; shotEngine?:string }
+interface Scene { id: string; sceneNumber: number; title: string; narration: string; visualDescription: string; animationDirection?: string | null; durationSeconds: number; characterIds: string[]; imageApproved: boolean; voiceApproved: boolean; videoApproved: boolean; shotEngine?:string;camera?:string;atmosphere?:string;musicMood?:string;quality?:{kind:string;decision:string;issues:string[]}[] }
 type JobStatus = 'QUEUE_PENDING' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'CANCELLED';
 interface Job { id: string; status: JobStatus; progress: number; attempts: number; errorMessage: string | null }
 type WorkflowMode = 'MANUAL' | 'HYBRID' | 'AUTOMATIC';
@@ -51,7 +51,7 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
 
 @Component({
   standalone: true,
-  imports: [ReactiveFormsModule, RouterLink],
+  imports: [FormsModule,ReactiveFormsModule, RouterLink],
   template: `
     <div class="page">
       <header><p>CHANNEL WORKSPACE</p><h1>Video Projects</h1></header>
@@ -288,12 +288,23 @@ type WorkspaceTab = 'overview' | 'research' | 'script' | 'characters' | 'storybo
                 <a [routerLink]="['/channels',context.selectedChannelId(),'characters']">Open channel character library</a>
               }
               @if (tab() === 'storyboard') {
-                <h3>Project scenes</h3>
+                <h3>Production timeline</h3>
+                <p>{{project.scenes.length}} shots · {{totalDuration(project)}} seconds · {{readyCount(project)}} ready for review/render</p>
+                <div style="display:flex;gap:4px;overflow:auto;margin-bottom:16px">@for(shot of project.scenes;track shot.id;let i=$index){<a [href]="'#timeline-'+shot.id" [style.flexGrow]="shot.durationSeconds" [style.background]="(project.productionMode==='VISUAL_STORY'?shot.videoApproved:shot.imageApproved&&shot.voiceApproved&&(!['layered-2d','ltx'].includes(shot.shotEngine||'')||shot.videoApproved))?'#d7f4e3':'#fff0cc'" style="min-width:86px;flex-basis:0;padding:8px;border-radius:6px;color:#243047">{{i+1}} · {{timelineStart(project,i)}}s<br>{{shot.durationSeconds}}s</a>}</div>
+                <p>Amber shots need approved media. Use Media to regenerate only missing or rejected assets.</p>
+                @if(project.mediaJobs.length){<details><summary>Generation diagnostics · {{failedCount(project)}} failed jobs</summary>@for(job of project.mediaJobs;track job.id){@if(job.status==='FAILED'){<p class="error">{{job.jobType}} · {{job.errorMessage||'Generation failed'}}</p>}}</details>}
                 @for (scene of project.scenes; track scene.id) {
-                  <article>
+                  <article [id]="'timeline-'+scene.id">
                     <strong>{{ scene.sceneNumber }}. {{ scene.title }}</strong><small>{{ scene.durationSeconds }} seconds</small>
-                    <p>{{ scene.narration }}</p><p>{{ scene.visualDescription }}</p>@if (scene.animationDirection) { <p>Motion: {{ scene.animationDirection }}</p> }
-                    @if(scene.shotEngine==='layered-2d'){<small>Approved 2D layout is frozen. Review or import a clip in Media; change creative layout in a new guided episode.</small>}@else{<button type="button" [disabled]="busy()" (click)="beginSceneEdit(scene)">Edit scene</button>}
+                    <p>{{ scene.narration }}</p><p>{{ scene.visualDescription }}</p>
+                    <small>Image {{scene.imageApproved?'approved':'pending'}} · Voice {{scene.voiceApproved?'approved':'pending'}} · Clip {{scene.videoApproved?'approved':'pending (if required)'}}</small>
+                    @for(q of scene.quality??[];track $index){<small [class.error]="q.decision==='FAIL'">{{q.kind}} technical/editorial check: {{q.decision}} {{q.issues.join(' · ')}}</small>}
+                    <a [routerLink]="['/channels',context.selectedChannelId(),'media']" [queryParams]="{projectId:project.id}">Review assets in Media</a>@if (scene.animationDirection) { <p>Motion: {{ scene.animationDirection }}</p> }
+                    @if(scene.shotEngine==='layered-2d'){<small>Cast, speech and timing remain locked. Camera and atmosphere edits invalidate only this shot's frame and clip; music edits retain approved media.</small>
+                      <div style="display:flex;gap:8px;flex-wrap:wrap"><label>Camera<select [ngModel]="directorChoices[scene.id]?.camera??scene.camera??'static'" (ngModelChange)="setDirection(scene,'camera',$event)">@for(c of ['static','slow-push','slow-pull','pan-left','pan-right'];track c){<option [value]="c">{{c}}</option>}</select></label>
+                      <label>Atmosphere<select [ngModel]="directorChoices[scene.id]?.atmosphere??scene.atmosphere??'none'" (ngModelChange)="setDirection(scene,'atmosphere',$event)">@for(c of ['none','fog','rain','dust','uneasy-light','night'];track c){<option [value]="c">{{c}}</option>}</select></label>
+                      <label>Music<select [ngModel]="directorChoices[scene.id]?.musicMood??scene.musicMood??'auto'" (ngModelChange)="setDirection(scene,'musicMood',$event)">@for(c of ['auto','silence','calm','mystery','suspense','fear','chase','sadness','hope'];track c){<option [value]="c">{{c}}</option>}</select></label>
+                      <button [disabled]="busy()||!directorChoices[scene.id]" (click)="saveDirection(project,scene)">Save shot direction</button></div>}@else{<button type="button" [disabled]="busy()" (click)="beginSceneEdit(scene)">Edit scene</button>}
                     @if (editingSceneId() === scene.id) {
                       <form [formGroup]="sceneForm" (ngSubmit)="saveScene()">
                         <label>Scene title<input formControlName="sceneTitle" maxlength="200"></label>
@@ -685,6 +696,15 @@ export class VideoProjectsPageComponent {
     });
   }
 
+  directorChoices:Record<string,{camera?:string;atmosphere?:string;musicMood?:string}>={};
+  failedCount(p:ProjectDetail){return p.mediaJobs.filter(j=>j.status==='FAILED').length}
+  totalDuration(p:ProjectDetail){return p.scenes.reduce((s,r)=>s+r.durationSeconds,0)}
+  timelineStart(p:ProjectDetail,i:number){return p.scenes.slice(0,i).reduce((s,r)=>s+r.durationSeconds,0)}
+  readyCount(p:ProjectDetail){return p.scenes.filter(s=>p.productionMode==='VISUAL_STORY'?s.videoApproved:s.imageApproved&&s.voiceApproved&&(!['layered-2d','ltx'].includes(s.shotEngine??'')||s.videoApproved)).length}
+  setDirection(scene:Scene,k:'camera'|'atmosphere'|'musicMood',v:string){this.directorChoices[scene.id]={...this.directorChoices[scene.id],[k]:v}}
+  saveDirection(p:ProjectDetail,s:Scene){const ch=this.context.selectedChannelId(),d=this.directorChoices[s.id];if(!ch||!p.script||!d||this.busy()||!window.confirm('Save a new script revision? Approve it again before producing media.'))return;
+    this.busy.set(true);this.error.set('');this.http.patch(this.base(ch)+'/scripts/'+p.script.id+'/scenes/'+s.id,{expectedScriptVersion:p.script.version,...(d.camera?{layeredCamera:d.camera}:{}),...(d.atmosphere?{layeredAtmosphere:d.atmosphere}:{}),...(d.musicMood?{musicMood:d.musicMood}:{})},{withCredentials:true,headers:new HttpHeaders({'X-CSRF-Token':this.context.csrfToken()})}).pipe(finalize(()=>this.busy.set(false))).subscribe({next:()=>{delete this.directorChoices[s.id];if(this.context.selectedChannelId()===ch)this.load(ch,false,p.id)},error:e=>this.error.set(e.error?.message??'Could not save shot direction')});
+  }
   beginSceneEdit(scene: Scene): void {
     const script = this.detail()?.script;
     if (!script) return;

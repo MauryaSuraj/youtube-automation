@@ -1,6 +1,7 @@
 import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { Prisma, ProjectPublication } from '@prisma/client';
 import { z } from 'zod';
+import { ManualAudienceSchema } from './audience-insights';
 import { PrismaService } from '../prisma/prisma.service';
 import { OllamaTextProvider } from '../ai/ollama-text-provider';
 import { ModelRegistryService } from '../ai/model-registry.service';
@@ -169,6 +170,34 @@ export class PublicationService implements OnModuleInit, OnModuleDestroy {
         data: { errorMessage: error instanceof Error ? error.message : 'Status sync failed' } });
       throw error;
     }
+  }
+  async audience(ownerId:string,channelId:string,projectId:string){
+    await this.project(ownerId,channelId,projectId);
+    const row=await this.prisma.projectPublication.findUnique({where:{projectId}});
+    if(!row?.youtubeVideoId)throw new ConflictException('Upload a video first');
+    const access=await this.youtube.access(ownerId,channelId);
+    const video=await this.youtube.getVideo(access.token,row.youtubeVideoId);
+    if(!video||video.snippet?.channelId!==access.youtubeChannelId)throw new ConflictException('Video does not belong to the connected channel');
+    const date=(days:number)=>new Date(Date.now()-days*86400000).toISOString().slice(0,10);
+    const report=await this.youtube.audience(access.token,video,date(29),date(1));
+    await this.saveAudiencePart(projectId,row.youtubeVideoId,'report',report);
+    return this.get(ownerId,channelId,projectId);
+  }
+  async manualAudience(ownerId:string,channelId:string,projectId:string,body:unknown){
+    await this.project(ownerId,channelId,projectId);
+    const input=ManualAudienceSchema.safeParse(body);if(!input.success)throw new BadRequestException(input.error.issues.map(x=>x.message).join('; '));
+    const row=await this.prisma.projectPublication.findUnique({where:{projectId}});
+    if(!row?.youtubeVideoId)throw new ConflictException('Upload a video first');
+    await this.saveAudiencePart(projectId,row.youtubeVideoId,'manual',input.data);
+    return this.get(ownerId,channelId,projectId);
+  }
+  private async saveAudiencePart(projectId:string,videoId:string,key:'report'|'manual',value:unknown){
+    await this.prisma.$transaction(async tx=>{
+      const row=await tx.projectPublication.findUnique({where:{projectId}});
+      if(!row||row.youtubeVideoId!==videoId)throw new ConflictException('Publication changed; refresh');
+      const current=row.audienceInsights&&typeof row.audienceInsights==='object'&&!Array.isArray(row.audienceInsights)?row.audienceInsights:{};
+      await tx.projectPublication.update({where:{projectId},data:{audienceInsights:JSON.parse(JSON.stringify({...current,[key]:value}))}});
+    },{isolationLevel:Prisma.TransactionIsolationLevel.Serializable});
   }
   /** Both upload and SEO validate the exact workflow-managed final render and current approved revision. */
   private async verifyRender(db: Prisma.TransactionClient | PrismaService, ownerId: string, channelId: string,

@@ -8,7 +8,7 @@ import {ChannelContextService} from '../channel-context.service';
 const moods=['calm','mystery','suspense','fear','chase','sadness','hope'] as const;
 type Mood=typeof moods[number];
 const labels:Record<Mood,string>={calm:'Calm / documentary',mystery:'Mystery / discovery',suspense:'Suspense / tension',fear:'Fear / horror',chase:'Chase / urgency',sadness:'Sadness / loss',hope:'Hope / relief'};
-interface Config {music:string|null;musicMode:'fixed'|'adaptive';moodTracks:Partial<Record<Mood,string>>;musicVolume:number;cue:string|null;cueVolume:number;licensed:boolean;captions:boolean;transition:string;animateStills:boolean}
+interface Config {music:string|null;musicMode:'fixed'|'adaptive';moodTracks:Partial<Record<Mood,string>>;musicVolume:number;duckFixed?:boolean;cue:string|null;cueVolume:number;licensed:boolean;captions:boolean;transition:string;animateStills:boolean}
 @Component({standalone:true,imports:[ReactiveFormsModule,RouterLink],template:`
 <div class="page"><h1>Music & editing preferences</h1><a [routerLink]="['/channels',context.selectedChannelId(),'production']">Back to Render Studio</a>
 @if(!context.selectedChannelId()){<p>Select a channel.</p>}@else{
@@ -30,6 +30,7 @@ interface Config {music:string|null;musicMode:'fixed'|'adaptive';moodTracks:Part
 }@else{
 <label>Background music<select formControlName="music"><option value="">None</option>@for(track of tracks();track track){<option [value]="track">{{track}}</option>}</select></label>
 }
+@if(form.controls.musicMode.value==='fixed'){<label><input type="checkbox" formControlName="duckFixed"> Lower music automatically while narration plays</label>}
 <label>Music volume (0–30%)<input type="range" min="0" max=".3" step=".01" formControlName="musicVolume"><span>{{percentage(form.controls.musicVolume.value)}}% of source level</span></label>
 <h3>Sound effects & editing</h3>
 <label>Scene-cut sound cue (optional)<select formControlName="cue"><option value="">None</option>@for(track of tracks();track track){<option [value]="track">{{track}}</option>}</select></label>
@@ -48,7 +49,7 @@ export class RenderSettingsPageComponent{
  readonly moods=moods;readonly moodLabel=(mood:Mood)=>labels[mood];readonly percentage=(n:number)=>Math.round(n*100);
  readonly tracks=signal<string[]>([]);readonly busy=signal(false);readonly loaded=signal(false);readonly saved=signal(false);readonly error=signal('');
  readonly previewUrl=signal('');readonly previewBusy=signal(false);private previewSub?:Subscription;
- readonly form=this.fb.nonNullable.group({music:[''],musicMode:this.fb.nonNullable.control<'fixed'|'adaptive'>('fixed'),moodTracks:this.fb.nonNullable.group({calm:[''],mystery:[''],suspense:[''],fear:[''],chase:[''],sadness:[''],hope:['']}),musicVolume:[.12],cue:[''],cueVolume:[.12],licensed:[false],captions:[true],transition:['cut'],animateStills:[true]});
+ readonly form=this.fb.nonNullable.group({music:[''],musicMode:this.fb.nonNullable.control<'fixed'|'adaptive'>('fixed'),moodTracks:this.fb.nonNullable.group({calm:[''],mystery:[''],suspense:[''],fear:[''],chase:[''],sadness:[''],hope:['']}),duckFixed:[true],musicVolume:[.12],cue:[''],cueVolume:[.12],licensed:[false],captions:[true],transition:['cut'],animateStills:[true]});
  constructor(){
   const changes=this.form.valueChanges.subscribe(()=>{this.saved.set(false);this.clearPreview();});
   this.destroy.onDestroy(()=>{changes.unsubscribe();this.clearPreview();});
@@ -58,7 +59,7 @@ export class RenderSettingsPageComponent{
    if(!id)return;
    const sub=this.http.get<{config:Config;tracks:string[]}>(this.url(id),{withCredentials:true}).subscribe({next:r=>{
     if(this.context.selectedChannelId()!==id)return;
-    this.tracks.set(r.tracks);this.form.reset({...r.config,music:r.config.music??'',cue:r.config.cue??'',musicMode:r.config.musicMode??'fixed',moodTracks:Object.fromEntries(moods.map(m=>[m,r.config.moodTracks?.[m]??'']))},{emitEvent:false});this.loaded.set(true);
+    this.tracks.set(r.tracks);this.form.reset({...r.config,music:r.config.music??'',cue:r.config.cue??'',musicMode:r.config.musicMode??'fixed',duckFixed:r.config.duckFixed??false,moodTracks:Object.fromEntries(moods.map(m=>[m,r.config.moodTracks?.[m]??'']))},{emitEvent:false});this.loaded.set(true);
    },error:e=>this.error.set(e.error?.message??'Could not load editing preferences')});cleanup(()=>sub.unsubscribe());
   });
  }

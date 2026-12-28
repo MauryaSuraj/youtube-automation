@@ -17,7 +17,7 @@ export async function renderLayered(planValue:LayeredPlan,root:string,preview:bo
   };
   const audio=audioValue?LayeredAudioSchema.parse(audioValue):undefined;
   if(!preview&&plan.layers.some(l=>l.lipSync==='amplitude')&&!audio)throw new Error('Approve the current voice recording before mouth animation.');
-  const local={...plan,background:await verify(plan.background),layers:await Promise.all(plan.layers.map(async l=>({...l,file:await verify(l.reference),...(l.speakingReference?{speakingFile:await verify(l.speakingReference)}:{})}))),...(audio?{audio:{...audio,file:await verify(audio)}}:{})};
+  const local={...plan,background:await verify(plan.background),layers:await Promise.all(plan.layers.map(async l=>({...l,file:await verify(l.reference),...(l.speakingReference?{speakingFile:await verify(l.speakingReference)}:{}),...(l.blinkingReference?{blinkingFile:await verify(l.blinkingReference)}:{})}))),...(audio?{audio:{...audio,file:await verify(audio)}}:{})};
   if(await cancelled())throw new ImageGenerationCancelled();
   const relativePath='generated/layered/'+randomUUID()+(preview?'.png':'.mp4'), destination=path.resolve(root,relativePath);
   await fs.mkdir(path.dirname(destination),{recursive:true});
@@ -43,7 +43,7 @@ export async function renderLayered(planValue:LayeredPlan,root:string,preview:bo
     });
     if(await cancelled())throw new ImageGenerationCancelled();
     const info=preview?{width:plan.width,height:plan.height}:await validateSceneVideo(destination,plan.durationSeconds);
-    return {providerName:'layered-2d',providerModel:'cutout-v1',relativePath,mimeType:preview?'image/png':'video/mp4',
+    return {providerName:'layered-2d',providerModel:'cutout-v2',relativePath,mimeType:preview?'image/png':'video/mp4',
       metadata:{...info,sha256:createHash('sha256').update(await fs.readFile(destination)).digest('hex'),layeredPlan:plan}};
   }catch(e){await fs.rm(destination,{force:true});throw e}finally{await fs.rm(dir,{recursive:true,force:true})}
 }

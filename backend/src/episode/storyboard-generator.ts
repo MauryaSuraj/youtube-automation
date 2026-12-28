@@ -1,4 +1,5 @@
-import { defaultLayouts } from './layered-shot';
+import { directAtmosphere,defaultLayouts } from './layered-shot';
+import { directVoice } from './voice-direction';
 import { screenplaySpeech } from './manuscript';
 import { BadRequestException } from '@nestjs/common';
 import { z } from 'zod';
@@ -126,7 +127,7 @@ export async function generateStoryboard(writer:Writer,request:Request):Promise<
         });
       value.shots.forEach((s,i)=>{
         const {id,durationSeconds,environmentId,characterIds,narration}=targets[i];
-        shots.push(ShotSchema.parse({...s,...(brief.visualMode==='layered-2d'?{engine:'layered-2d',layers:defaultLayouts(characterIds,s.framing),voiceEmotion:brief.voice?.emotion??'neutral',voicePace:brief.voice?.pace??'normal'}:{}),id,durationSeconds,environmentId,characterIds,narration,characterView:characterIds.length?s.characterView??'auto':'auto'}));
+        shots.push(ShotSchema.parse({...s,...(brief.visualMode==='layered-2d'?{engine:'layered-2d',layers:defaultLayouts(characterIds,s.framing),atmosphere:s.atmosphere??directAtmosphere([s.action,s.emotion,s.imagePrompt].join(' ')),voiceEmotion:s.voiceEmotion??directVoice(s.emotion,brief.voice).emotion,voicePace:s.voicePace??directVoice(s.emotion,brief.voice).pace}:{}),id,durationSeconds,environmentId,characterIds,narration,characterView:characterIds.length?s.characterView??'auto':'auto'}));
       });
     }catch(e){
       if(!(e instanceof StoryboardDraftError)||targets.length===1)throw e;

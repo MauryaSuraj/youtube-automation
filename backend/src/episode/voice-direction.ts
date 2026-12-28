@@ -18,3 +18,17 @@ export function pronunciation(text:string,rules:StudioVoice['pronunciations']){
   while(i<text.length){const rule=sorted.find(r=>text.startsWith(r.original,i));if(rule){result+=rule.spoken;i+=rule.original.length}else result+=text[i++]}
   return result;
 }
+
+/** Use the shot's emotional situation unless a creator supplied a specific non-neutral default. */
+export function directVoice(text:string,voice?:StudioVoice):z.infer<typeof VoiceDirectionSchema>{
+  const t=text.toLowerCase();
+  const mood=voice?.emotion&&voice.emotion!=='neutral'?voice.emotion:
+    /fear|terrified|panic|डर|भय|खौफ/u.test(t)?'fear':
+    /anger|angry|rage|गुस्सा|क्रोध/u.test(t)?'anger':
+    /sad|grief|mourning|दुःख|दुख|उदास/u.test(t)?'sadness':
+    /suspense|uneasy|anxious|tension|तनाव|बेचैन/u.test(t)?'suspense':
+    /excit|joy|खुशी|उत्साह/u.test(t)?'excited':
+    /calm|peaceful|शांत/u.test(t)?'calm':'neutral';
+  const pace=voice?.pace&&voice.pace!=='normal'?voice.pace:mood==='suspense'||mood==='sadness'?'slow':mood==='excited'?'fast':'normal';
+  return {emotion:mood,pace};
+}

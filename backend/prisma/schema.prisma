@@ -892,6 +892,7 @@ model ProjectPublication {
   errorMessage String? @map("error_message")
   thumbnailStatus String? @map("thumbnail_status")
   statistics Json @default("{}")
+  audienceInsights Json @default("{}") @map("audience_insights")
   lastSyncedAt DateTime? @map("last_synced_at")
   lastSyncAttemptAt DateTime? @map("last_sync_attempt_at")
   remotePublishedAt DateTime? @map("remote_published_at")

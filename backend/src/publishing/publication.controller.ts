@@ -67,6 +67,10 @@ export class PublicationController {
   reconcile(@CurrentUser() user: AuthenticatedUser, @Param('channelId', ParseUUIDPipe) channelId: string, @Param('projectId', ParseUUIDPipe) projectId: string, @Body() body: { videoId: string }) {
     return this.publications.reconcile(user.id, channelId, projectId, body.videoId);
   }
+  @Post('channels/:channelId/video-projects/:projectId/publication/audience')
+  audience(@CurrentUser() user:AuthenticatedUser,@Param('channelId',ParseUUIDPipe)c:string,@Param('projectId',ParseUUIDPipe)p:string){return this.publications.audience(user.id,c,p)}
+  @Post('channels/:channelId/video-projects/:projectId/publication/audience/manual')
+  manualAudience(@CurrentUser() user:AuthenticatedUser,@Param('channelId',ParseUUIDPipe)c:string,@Param('projectId',ParseUUIDPipe)p:string,@Body()b:unknown){return this.publications.manualAudience(user.id,c,p,b)}
   @Post('channels/:channelId/video-projects/:projectId/publication/sync')
   sync(@CurrentUser() user: AuthenticatedUser, @Param('channelId', ParseUUIDPipe) channelId: string, @Param('projectId', ParseUUIDPipe) projectId: string) {
     return this.publications.sync(user.id, channelId, projectId);

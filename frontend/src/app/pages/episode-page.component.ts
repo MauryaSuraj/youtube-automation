@@ -170,6 +170,7 @@ interface Project {projectId:string;title:string;ideaPremise?:string;language:st
             <article [id]="'episode-reference-'+refKey(item.id)"><h4>{{item.name}} <small>{{item.id}}</small></h4>
               @if(stage()==='characters'&&ep.references[refKey(item.id)]?.libraryVersionId){<span class="good">Linked approved character</span>}
               @if(stage()==='characters'&&!ep.handoffScriptId&&library().length){<label>Reuse approved character<select [ngModel]="libraryChoice[item.id]||''" (ngModelChange)="libraryChoice[item.id]=$event" [disabled]="busy()||dirty()"><option value="">Choose a character revision</option>@for(option of library();track option.id){<option [value]="option.id">{{option.label}}</option>}</select></label><button class="secondary" [disabled]="busy()||dirty()||!libraryChoice[item.id]" (click)="useLibrary(item.id)">Link character</button>}
+              @if(stage()==='environments'&&!ep.handoffScriptId){<label>Reuse a reviewed background / prop setting<select [ngModel]="environmentChoice[item.id]||''" (ngModelChange)="environmentChoice[item.id]=$event" [disabled]="busy()||dirty()"><option value="">Choose a compatible background</option>@for(option of environments();track option.projectId+option.key){<option [value]="option.projectId+'|'+option.key">{{option.name}} · {{option.title}} {{option.props.length?'· '+option.props.join(', '):''}}</option>}</select></label><button class="secondary" [disabled]="busy()||dirty()||!environmentChoice[item.id]" (click)="reuseEnvironment(item.id)">Copy for review</button>}
               @if(ep.references[refKey(item.id)];as ref){<img [src]="fileUrl(refKey(item.id),ep.revision)" crossorigin="use-credentials" alt="Reference for {{item.name}}"><span [class.good]="ref.approved">{{ref.approved?'Approved reference':'Needs review'}}</span>}
               @else{<div class="placeholder">No reference yet</div>}
               @if(!ep.handoffScriptId){
@@ -178,7 +179,7 @@ interface Project {projectId:string;title:string;ideaPremise?:string;language:st
               }
               @if(stage()==='characters'&&ep.brief.visualMode==='layered-2d'){
                 <details><summary>Extra expressions & poses</summary>
-                <small>Optional. Choose a variant on a storyboard character layer to require it before production. For mouth animation, upload a matching open-mouth version of the base sprite with identical pose and framing.</small>
+                <small>Optional. Choose a variant on a storyboard character layer (blink uses a matching eyes-closed base sprite) to require it before production. For mouth animation, upload a matching open-mouth version of the base sprite with identical pose and framing.</small>
                 @for(view of spriteViews;track view){
                   <div class="sprite-view" [id]="'episode-reference-character:'+item.id+':'+view">
                     <strong>{{view}}</strong>
@@ -238,7 +239,7 @@ export class EpisodePageComponent{
   readonly project=signal<Project|null>(null);readonly plan=signal<Plan|null>(null);readonly stage=signal<Stage>('story');
   readonly draft=signal<any>(null);readonly dirty=signal(false);readonly editingApproved=signal(false);
   readonly error=signal('');readonly message=signal('');readonly busy=signal(false);readonly steps=stages;
-  readonly spriteViews=['fear','anger','profile','back','seated','speaking'];
+  readonly spriteViews=['fear','anger','profile','back','seated','speaking','blink'];
   readonly selectedStep=computed(()=>stages.find(s=>s.id===this.stage())!);
   readonly readiness=computed(()=>episodeHandoffReadiness(this.plan()));
   readonly stageIssues=computed(()=>(this.plan()?.creativeIssues??[]).filter(i=>i.stage===this.stage()));
@@ -250,10 +251,10 @@ export class EpisodePageComponent{
   manuscriptWords(){return (this.draft()?.scenes??[]).flatMap((s:any)=>s.manuscript??[]).reduce((n:number,p:any)=>n+String(p.text).trim().split(/\s+/u).filter(Boolean).length,0)}
   reviewInstruction(){return this.stage()==='story'?'Read the complete story. Confirm the opening, cause and effect, distinct events, ending and understandable language.':this.stage()==='screenplay'?'Read every scene aloud: natural Hindi, clear meaning, appropriate pacing and coherent dialogue.':'Review every shot: a specific visual action, varied framing, correct cast, continuity and feasible local animation.'}
   startPilot(){if(!this.project()||this.plan()||!this.isHindi())return;void this.action('Loading the 45-second cinematic test pilot…',()=>this.post('/pilot',{visualMode:this.brief.visualMode,...(this.brief.voice?{voice:this.brief.voice}:{})}),plan=>this.apply(plan));}
-  direction='';sceneId='';importText='';private generation=0;readonly library=signal<{id:string;label:string}[]>([]);libraryChoice:Record<string,string>={};
+  direction='';sceneId='';importText='';private generation=0;readonly environments=signal<{projectId:string;key:string;name:string;title:string;props:string[]}[]>([]);environmentChoice:Record<string,string>={};readonly library=signal<{id:string;label:string}[]>([]);libraryChoice:Record<string,string>={};
   brief:{premise:string;genre:string;durationSeconds:number;style:string;storyMode:'outline'|'full-manuscript';visualMode:'cinematic'|'layered-2d';voice?:StudioVoice}={storyMode:'full-manuscript',visualMode:'cinematic',premise:'',genre:'Psychological horror',durationSeconds:60,style:'Cinematic Indian atmosphere, realistic illustrated characters, natural lighting, no text'};
   changeVisualMode(){this.brief.style=this.brief.visualMode==='layered-2d'?'2D hand-drawn Indian horror illustration, matte ink outlines, painted backgrounds, dark indigo and amber palette, no text':'Cinematic Indian atmosphere, realistic illustrated characters, natural lighting, no text'}
-  constructor(){effect(()=>{const channel=this.context.selectedChannelId(),id=this.projectId();const token=++this.generation;this.project.set(null);this.plan.set(null);this.importRun.set(null);this.importPreview.set(null);this.importManuscript='';this.entryMode='import';this.library.set([]);this.libraryChoice={};this.error.set('');this.message.set('');this.busy.set(false);if(channel&&id)void this.load(token)});const timer=setInterval(()=>void this.pollImport(),3500);this.destroyRef.onDestroy(()=>clearInterval(timer))}
+  constructor(){effect(()=>{const channel=this.context.selectedChannelId(),id=this.projectId();const token=++this.generation;this.project.set(null);this.plan.set(null);this.importRun.set(null);this.importPreview.set(null);this.importManuscript='';this.entryMode='import';this.library.set([]);this.libraryChoice={};this.environments.set([]);this.environmentChoice={};this.error.set('');this.message.set('');this.busy.set(false);if(channel&&id)void this.load(token)});const timer=setInterval(()=>void this.pollImport(),3500);this.destroyRef.onDestroy(()=>clearInterval(timer))}
   private url(){return 'http://localhost:3000/api/v1/channels/'+this.context.selectedChannelId()+'/video-projects/'+this.projectId()+'/episode'}
   private async load(token=this.generation){
     try{const [p,run]=await Promise.all([firstValueFrom(this.http.get<Project>(this.url(),{withCredentials:true})),firstValueFrom(this.http.get<ImportRun|null>(this.url()+'/import',{withCredentials:true}))]);if(token!==this.generation)return;
@@ -266,7 +267,7 @@ export class EpisodePageComponent{
   accessible(s:Stage){return stages.slice(0,stages.findIndex(x=>x.id===s)).every(x=>this.plan()?.approvedStages.includes(x.id))}
   select(s:Stage,force=false){if(!force&&this.dirty()&&!window.confirm('Discard unsaved edits?'))return;
     this.stage.set(s);this.draft.set(this.plan()?.content[s]===undefined?null:structuredClone(this.plan()!.content[s]));this.dirty.set(false);this.editingApproved.set(false);this.importText='';
-    this.sceneId=this.plan()?.content['story']?.scenes?.[0]?.id??'';if(s==='characters')void this.loadLibrary();
+    this.sceneId=this.plan()?.content['story']?.scenes?.[0]?.id??'';if(s==='characters')void this.loadLibrary();if(s==='environments')void this.loadEnvironments();
   }
   private err(e:unknown){const x=e as HttpErrorResponse;return Array.isArray(x.error?.message)?x.error.message.join('; '):x.error?.message||x.message||'Request failed. Please retry.'}
   private async action<T>(label:string,fn:()=>Promise<T>,onDone:(result:T)=>void){if(this.busy())return;const token=this.generation;this.busy.set(true);this.error.set('');this.message.set(label);
@@ -332,6 +333,8 @@ export class EpisodePageComponent{
       }return current;
     },v=>this.apply(v));
   }
+  async loadEnvironments(){const token=this.generation;try{const data=await firstValueFrom(this.http.get<ReturnType<typeof this.environments>>(this.url()+'/library/environments',{withCredentials:true}));if(token===this.generation)this.environments.set(data)}catch(e){if(token===this.generation)this.error.set(this.err(e))}}
+  reuseEnvironment(id:string){const p=this.plan(),choice=this.environmentChoice[id];if(!p||!choice||this.dirty())return;const [sourceProjectId,sourceKey]=choice.split('|');if(p.references['environment:'+id]&&!window.confirm('Replace this reference with a copy requiring fresh review?'))return;void this.action('Copying reviewed background…',()=>this.post('/references/'+encodeURIComponent('environment:'+id)+'/reuse',{revision:p.revision,sourceProjectId,sourceKey}),v=>this.apply(v))}
   async loadLibrary(){const token=this.generation,ch=this.context.selectedChannelId();if(!ch)return;try{const data=await firstValueFrom(this.http.get<any[]>('http://localhost:3000/api/v1/channels/'+ch+'/characters',{withCredentials:true}));if(token!==this.generation)return;this.library.set(data.flatMap(c=>c.versions.filter((v:any)=>v.approved&&(this.plan()?.brief.visualMode==='layered-2d'?v.assets.some((a:any)=>a.kind==='reference'&&a.metadata?.visualMode==='layered-2d'):v.assets.some((a:any)=>a.kind==='sheet')&&v.assets.filter((a:any)=>['three-quarter','profile','back','fear','anger','pose'].includes(a.kind)&&a.metadata?.review==='APPROVED'&&a.metadata?.sourceWardrobeId===v.assets.find((r:any)=>r.kind==='front')?.id&&!!a.metadata?.sourceWardrobeId).length===6)).map((v:any)=>({id:v.id,label:c.name+' · v'+v.version}))));}catch(e){if(token===this.generation)this.error.set(this.err(e))}}
   useLibrary(id:string){const p=this.plan(),versionId=this.libraryChoice[id];if(!p||!versionId||this.dirty())return;const resetLater=p.approvedStages.includes('characters');if((resetLater||this.hasDependentDrafts('characters'))&&!window.confirm('Linking a character changes the cast and removes later drafts and approvals, including preloaded pilot steps. Upload a matching reference image instead to preserve the pilot. Continue?'))return;void this.action('Linking the approved sheet…',()=>this.post('/characters/use-library',{revision:p.revision,characterId:id,versionId,resetLater}),v=>this.apply(v))}
   refKey(id:string){return (this.stage()==='characters'?'character:':'environment:')+id}

@@ -12,7 +12,7 @@ const exec=promisify(execFile);
 const TrackName=z.string().max(150).regex(/^[a-zA-Z0-9][a-zA-Z0-9 _.-]*\.(wav|mp3|ogg|m4a)$/i);
 const Hash=z.string().regex(/^[a-f0-9]{64}$/);
 export const EditingConfigSchema=z.object({music:TrackName.nullable().default(null),musicVolume:z.number().min(0).max(.3).default(.12),
-  musicMode:z.enum(['fixed','adaptive']).default('fixed'),moodTracks:z.partialRecord(ScoreMoodSchema,TrackName).default({}),
+  musicMode:z.enum(['fixed','adaptive']).default('fixed'),duckFixed:z.boolean().optional(),moodTracks:z.partialRecord(ScoreMoodSchema,TrackName).default({}),
   cue:TrackName.nullable().default(null),cueVolume:z.number().min(0).max(.35).default(.12),licensed:z.boolean().default(false),
   captions:z.boolean().default(true),transition:z.enum(['cut','fade']).default('cut'),animateStills:z.boolean().default(true)}).strict()
   .refine(x=>!(x.music||x.cue||Object.keys(x.moodTracks).length)||x.licensed,'Confirm rights to use selected audio')
@@ -117,10 +117,11 @@ export async function previewMood(mood:ScoreMood,value:unknown):Promise<Buffer>{
 
 /** Licensed library or original local ambient beds; preserve video stream,
  * duration and speech. Adaptive music is dynamically ducked by the existing
- * narration/SFX bus. Fixed-track settings retain their previous behavior. */
+ * narration/SFX bus. Fixed tracks may opt into the same ducking; legacy settings retain prior behavior. */
 export async function mixEditingAudio(input:string,output:string,timeline:MusicScene[],hasNarration:boolean,snapshot:EditingSnapshot){
   const parsed=EditingSnapshotSchema.parse(snapshot);
   const {config,musicSha256,cueSha256}=parsed,adaptive=config.musicMode==='adaptive';
+  const duck=adaptive||Boolean(config.music&&config.duckFixed);
   const duration=timeline.reduce((sum,s)=>sum+s.durationSeconds,0),cueCount=config.cue?Math.max(0,timeline.length-1):0;
   if(!hasEditingAudio(config,timeline.length)){await exec('ffmpeg',['-v','error','-y','-i',input,'-c','copy','-movflags','+faststart',output],{timeout:120000});return;}
   const work=adaptive?await fs.mkdtemp(path.join(path.dirname(path.resolve(output)),'score-')):undefined;
@@ -128,7 +129,7 @@ export async function mixEditingAudio(input:string,output:string,timeline:MusicS
     const args=['-v','error','-xerror','-y','-protocol_whitelist','file,pipe','-i',input];const filters:string[]=[],tracks:string[]=[];
     if(hasNarration){
       const voice='[0:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,apad,atrim=duration='+duration;
-      filters.push(adaptive?voice+',asplit=2[voice][sidechain]':voice+'[voice]');tracks.push('[voice]');
+      filters.push(duck?voice+',asplit=2[voice][sidechain]':voice+'[voice]');tracks.push('[voice]');
     }
     let index=1;
     if(adaptive){
@@ -140,7 +141,8 @@ export async function mixEditingAudio(input:string,output:string,timeline:MusicS
     }else if(config.music){
       const music=await audioFile(config.music,musicSha256);
       args.push('-stream_loop','-1','-protocol_whitelist','file,pipe','-i',music.file);
-      filters.push(`[${index++}:a:0]aresample=48000,atrim=duration=${duration},volume=${config.musicVolume},afade=t=in:d=0.2,afade=t=out:st=${Math.max(0,duration-.5)}:d=0.5[music]`);tracks.push('[music]');
+      filters.push(`[${index++}:a:0]aresample=48000,atrim=duration=${duration},volume=${config.musicVolume},afade=t=in:d=0.2,afade=t=out:st=${Math.max(0,duration-.5)}:d=0.5${duck?'[bed]':'[music]'}`);
+      if(duck)filters.push(hasNarration?'[bed][sidechain]sidechaincompress=threshold=0.025:ratio=6:attack=25:release=650:makeup=1[music]':'[bed]anull[music]');tracks.push('[music]');
     }
     if(config.cue&&cueCount){
       const cue=await audioFile(config.cue,cueSha256);args.push('-protocol_whitelist','file,pipe','-i',cue.file);

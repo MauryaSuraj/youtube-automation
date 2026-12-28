@@ -2,7 +2,7 @@ import { episodeShot, isGuidedEpisode } from '../episode/episode-shot';
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { isUUID } from 'class-validator';
-import { isApprovedAsset, isHumanApprovedAsset, sceneRevision } from '../common/production-prerequisites';
+import { isApprovedAsset, isCurrentAsset, isHumanApprovedAsset, sceneRevision } from '../common/production-prerequisites';
 import { VisualStoryboardSchema, mediaRequirement } from '../common/visual-story';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateVideoProjectDto, UpdateVideoProjectDto } from './dto/create-video-project.dto';
@@ -264,6 +264,14 @@ export class VideoProjectsService {
         narration: scene.narration, visualDescription: scene.visualDescription, durationSeconds: scene.durationSeconds,
         characterIds: scene.characterIds, animationDirection: scene.animationDirection,
         shotEngine: episodeShot(script.content,scene.id)?.engine,
+        camera: episodeShot(script.content,scene.id)?.layeredPlan?.camera,
+        atmosphere: episodeShot(script.content,scene.id)?.layeredPlan?.atmosphere,
+        musicMood: episodeShot(script.content,scene.id)?.musicMood,
+        quality: assets.filter(a=>a.sceneId===scene.id&&isCurrentAsset(a.metadata,script.version,revision)).flatMap(a=>{
+          const q=(a.metadata as {quality?:{decision?:unknown;issues?:unknown}}|null)?.quality;
+          if(!q||typeof q.decision!=='string'||!['PASS','FAIL','REVIEW_REQUIRED'].includes(q.decision))return [];
+          return [{kind:a.kind,decision:q.decision,issues:Array.isArray(q.issues)?q.issues.filter((x):x is string=>typeof x==='string').slice(0,6):[]}];
+        }),
         imageApproved: approved('SCENE_IMAGE'), voiceApproved: approved('VOICE_AUDIO'), videoApproved: approved('SCENE_VIDEO'),
       };
     });

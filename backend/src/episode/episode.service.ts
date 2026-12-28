@@ -334,13 +334,41 @@ export class EpisodeService {
     this.checked('characters',next,parse(BriefSchema,plan.brief));
     return this.persist(plan,'link-character:'+current.id,{...pruneAfter('characters',next,plan.approvedStages),references:refs});
   }
+  /** Reuse a reviewed background by copying bytes, never share mutable files across projects. */
+  async environmentLibrary(ownerId:string,channelId:string,projectId:string){
+    const {plan}=await this.plan(ownerId,channelId,projectId);
+    const brief=parse(BriefSchema,plan.brief);
+    const rows=await this.prisma.episodePlan.findMany({where:{projectId:{not:projectId},project:{ownerId,channelId}},include:{project:{select:{title:true}}},orderBy:{updatedAt:'desc'},take:60});
+    return rows.flatMap(row=>{
+      const other=BriefSchema.safeParse(row.brief),content=ContentSchema.safeParse(row.content),refs=ReferenceSchema.safeParse(row.references);
+      if(!other.success||!content.success||!refs.success||(other.data.visualMode??'cinematic')!==(brief.visualMode??'cinematic')||other.data.aspectRatio!==brief.aspectRatio)return [];
+      return (content.data.environments??[]).filter(e=>refs.data['environment:'+e.id]?.approved).map(e=>({projectId:row.projectId,key:'environment:'+e.id,name:e.name,props:e.props,title:row.project.title}));
+    });
+  }
+  async reuseEnvironment(ownerId:string,channelId:string,projectId:string,key:string,body:unknown){
+    const input=parse(z.object({revision:revisionSchema,sourceProjectId:z.string().uuid(),sourceKey:z.string().regex(/^environment:[A-Z][A-Z0-9_-]{1,23}$/)}).strict(),body);
+    const {plan}=await this.plan(ownerId,channelId,projectId);this.writable(plan,input.revision);
+    if(!key.startsWith('environment:')||input.sourceProjectId===projectId)throw new BadRequestException('Select a background from another episode');
+    this.referenceEntity(parse(ContentSchema,plan.content),key);
+    const {plan:source}=await this.plan(ownerId,channelId,input.sourceProjectId);
+    const a=parse(BriefSchema,plan.brief),b=parse(BriefSchema,source.brief);
+    if((a.visualMode??'cinematic')!==(b.visualMode??'cinematic')||a.aspectRatio!==b.aspectRatio)throw new BadRequestException('Background format or visual mode does not match');
+    this.referenceEntity(parse(ContentSchema,source.content),input.sourceKey);
+    const ref=parse(ReferenceSchema,source.references)[input.sourceKey];
+    if(!ref?.approved)throw new ConflictException('Source background is not approved');
+    const file=await resolveStorageFile(storageRoot(),ref.path);
+    if((await fs.stat(file)).size>10*1024*1024)throw new BadRequestException('Source background exceeds 10 MB');
+    const buffer=await fs.readFile(file);
+    if(createHash('sha256').update(buffer).digest('hex')!==ref.sha256)throw new ConflictException('Source background changed; review it again');
+    return this.storeReference(plan,key,buffer);
+  }
   private referenceEntity(content:Content,key:string){
     const [kind,id,view,...extra]=key.split(':');
     if(extra.length||(view&&(kind!=='character'||!SpriteViewSchema.safeParse(view).success||view==='base')))throw new BadRequestException('Unknown character sprite view');
     if(kind==='character'){
       const c=content.characters?.find(x=>x.id===id);
       if(c){
-        const directions:Record<string,string>={fear:'frightened facial expression, standing',anger:'angry facial expression, standing',profile:'strict side profile, standing',back:'full rear view facing away',seated:'seated in neutral position',speaking:'same neutral standing pose and framing as base, mouth slightly open while speaking, no other change'};
+        const directions:Record<string,string>={fear:'frightened facial expression, standing',anger:'angry facial expression, standing',profile:'strict side profile, standing',back:'full rear view facing away',seated:'seated in neutral position',speaking:'same neutral standing pose and framing as base, mouth slightly open while speaking, no other change',blink:'exactly the same standing pose and framing as base, both eyes gently closed for a blink, no other change'};
         return {prompt:`Single subject character reference, ${directions[view??'']??'neutral standing pose'}, clean background. ${c.age}, ${c.appearance}, ${c.clothing}, ${c.hairstyle}, ${c.skinTone}`};
       }
     }
@@ -429,7 +457,7 @@ export class EpisodeService {
     for(const stage of STAGES)this.checked(stage,content,brief,true);
     if(project.channel.language!==brief.language||project.channel.preferredAspectRatio!==brief.aspectRatio)throw new ConflictException('Channel language or aspect ratio changed; use a new episode');
     const shotGroups=content.story!.scenes.map(scene=>content.shots!.find(g=>g.sceneId===scene.id)!);
-    const required=new Set(shotGroups.flatMap(g=>g.shots.flatMap(s=>['environment:'+s.environmentId,...s.characterIds.map(c=>'character:'+c),...(s.engine==='layered-2d'?(s.layers??[]).flatMap(l=>[spriteReferenceKey(l.characterId,l.view),...(l.lipSync==='amplitude'?[spriteReferenceKey(l.characterId,'speaking')]:[])]):[])])));
+    const required=new Set(shotGroups.flatMap(g=>g.shots.flatMap(s=>['environment:'+s.environmentId,...s.characterIds.map(c=>'character:'+c),...(s.engine==='layered-2d'?(s.layers??[]).flatMap(l=>[spriteReferenceKey(l.characterId,l.view),...(l.lipSync==='amplitude'?[spriteReferenceKey(l.characterId,'speaking')]:[]),...(l.blink==='sprite'?[spriteReferenceKey(l.characterId,'blink')]:[])]):[])])));
     const missingReferences=[...required].filter(key=>!refs[key]?.approved);
     if(missingReferences.length)throw new BadRequestException({
       message:'Review and approve the storyboard reference images: '+missingReferences.join(', '),
@@ -485,7 +513,7 @@ export class EpisodeService {
         const env=content.environments!.find(e=>e.id===s.environmentId)!;
         const cast=content.characters!.filter(c=>s.characterIds.includes(c.id));
         const prompt=buildShotPrompt(brief,s,env,cast);
-        const layeredPlan=s.engine==='layered-2d'?LayeredPlanSchema.parse({background:refs['environment:'+s.environmentId],layers:(s.layers??defaultLayouts(s.characterIds,s.framing)).map(l=>({...l,reference:refs[spriteReferenceKey(l.characterId,l.view)],...(l.lipSync==='amplitude'?{speakingReference:refs[spriteReferenceKey(l.characterId,'speaking')]}:{})})),camera:s.camera,width:brief.aspectRatio==='16:9'?960:540,height:brief.aspectRatio==='16:9'?540:960,fps:24,durationSeconds:s.durationSeconds}):undefined;
+        const layeredPlan=s.engine==='layered-2d'?LayeredPlanSchema.parse({background:refs['environment:'+s.environmentId],layers:(s.layers??defaultLayouts(s.characterIds,s.framing)).map(l=>({...l,reference:refs[spriteReferenceKey(l.characterId,l.view)],...(l.lipSync==='amplitude'?{speakingReference:refs[spriteReferenceKey(l.characterId,'speaking')]}:{}),...(l.blink==='sprite'?{blinkingReference:refs[spriteReferenceKey(l.characterId,'blink')]}:{})})),camera:s.camera,atmosphere:s.atmosphere,width:brief.aspectRatio==='16:9'?960:540,height:brief.aspectRatio==='16:9'?540:960,fps:24,durationSeconds:s.durationSeconds}):undefined;
         const spoken=speech[shotIndex].map(p=>({...p,...(brief.voice?{emotion:s.voiceEmotion??brief.voice.emotion,pace:s.voicePace??brief.voice.pace,spokenText:pronunciation(p.text,brief.voice.pronunciations)}:{})}));
         return {id:randomUUID(),ownerId,channelId,scriptId,sceneNumber:0,sceneTitle:`${g.sceneId} · ${s.id}`,durationSeconds:s.durationSeconds,
           narration:s.narration,dialogues:json(spoken.filter(p=>p.speaker!=='narrator').map(p=>({characterId:p.speaker,text:p.text}))),

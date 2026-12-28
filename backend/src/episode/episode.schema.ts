@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { MusicMoodSchema } from '../render/adaptive-music';
-import { VisualModeSchema,LayerLayoutsSchema,defaultLayouts,validateLayouts } from './layered-shot';
+import { VisualModeSchema,AtmosphereSchema,LayerLayoutsSchema,defaultLayouts,validateLayouts } from './layered-shot';
 import { StudioVoiceSchema,EmotionSchema,PaceSchema } from './voice-direction';
 import { VoiceModelSchema, assignSpeech } from './speech';
 import { ManuscriptSchema,SceneAssetsSchema,manuscriptSpeech,screenplaySpeech,projectManuscript,wordCount } from './manuscript';
@@ -49,7 +49,7 @@ export const ShotSchema = z.object({
   camera: z.enum(['static','slow-push','slow-pull','pan-left','pan-right']),
   imagePrompt: text(3000), motionPrompt: text(1500), narration: z.string().trim().max(3000),
   soundCues: z.array(z.object({ description:text(300), offsetSeconds:z.number().int().min(0), effect:z.enum(['phone-vibration','clock-tick','footstep','electrical-hum','wind','none']).optional() })).max(12),
-  continuity: text(), engine: z.enum(['still-motion','ltx','layered-2d']), layers:LayerLayoutsSchema.optional(), voiceEmotion:EmotionSchema.optional(),voicePace:PaceSchema.optional(),
+  continuity: text(), engine: z.enum(['still-motion','ltx','layered-2d']), layers:LayerLayoutsSchema.optional(), atmosphere:AtmosphereSchema.optional(), voiceEmotion:EmotionSchema.optional(),voicePace:PaceSchema.optional(),
 }).strict();
 export const ShotGroupSchema = z.object({sceneId:id, shots:z.array(ShotSchema).min(1).max(40)}).strict();
 export const ShotsSchema = z.array(ShotGroupSchema).max(30);

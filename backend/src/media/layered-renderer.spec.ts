@@ -6,8 +6,8 @@ import { execFileSync } from 'node:child_process';
 import { renderLayered } from './layered-renderer';
 import { LayeredPlan } from '../episode/layered-shot';
 import { probeSceneVideo } from './scene-video';
-import { defaultLayouts,validateLayouts } from '../episode/layered-shot';
-import { pronunciation,StudioVoiceSchema } from '../episode/voice-direction';
+import { defaultLayouts,validateLayouts,directAtmosphere } from '../episode/layered-shot';
+import { pronunciation,StudioVoiceSchema,directVoice } from '../episode/voice-direction';
 import { requiredMediaKinds } from '../common/visual-story';
 
 const available=(()=>{try{execFileSync('python3',['-c','import PIL']);execFileSync('ffmpeg',['-version']);return true}catch{return false}})();
@@ -22,6 +22,12 @@ describe('2D production contracts',()=>{
     expect(layers[0].x).toBeLessThan(layers[1].x);
     expect(()=>validateLayouts(['CHAR001','CHAR002'],layers)).not.toThrow();
     expect(()=>validateLayouts(['CHAR001','CHAR002'],[layers[0],layers[0]])).toThrow();
+  });
+  it('directs subtle localized effects and voice while respecting explicit defaults',()=>{
+    expect(directAtmosphere('fog on a rainy platform')).toBe('rain');
+    expect(directAtmosphere('quiet room')).toBe('none');
+    expect(directVoice('suspense')).toEqual({emotion:'suspense',pace:'slow'});
+    expect(()=>validateLayouts(['C1'],[{...defaultLayouts(['C1'],'wide')[0],view:'fear',blink:'sprite'}])).toThrow();
   });
   it('validates voice/provider pairing and applies non-recursive pronunciation corrections',()=>{
     expect(StudioVoiceSchema.safeParse({provider:'indic-parler',narrator:'default',emotion:'fear',pace:'slow'}).success).toBe(false);
@@ -51,6 +57,15 @@ g=Image.new('RGBA',s.size,(0,255,0,255));g.alpha_composite(s);g.convert('RGB').s
    const clip=await renderLayered(plan,root,false,async()=>false);
    expect(clip.mimeType).toBe('video/mp4');
    expect(await probeSceneVideo(path.join(root,clip.relativePath),2)).toMatchObject({width:960,height:540,fps:24,durationSeconds:2});
+ },60000);
+ it('renders atmospheric shots deterministically with real CPU/FFmpeg output',async()=>{
+   const before=await renderLayered(plan,root,true,async()=>false);
+   for(const atmosphere of ['fog','rain','dust','uneasy-light','night'] as const){
+     const after=await renderLayered({...plan,atmosphere,camera:'pan-right'},root,true,async()=>false);
+     expect(after.metadata.sha256).not.toBe(before.metadata.sha256);
+   }
+   const rain=await renderLayered({...plan,atmosphere:'rain',camera:'pan-right'},root,false,async()=>false);
+   expect(await probeSceneVideo(path.join(root,rain.relativePath),2)).toMatchObject({durationSeconds:2});
  },60000);
  it('uses the approved speaking sprite only on matching voice segments and retains a valid video',async()=>{
    execFileSync('python3',['-c',`from PIL import Image,ImageDraw

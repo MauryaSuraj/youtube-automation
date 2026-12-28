@@ -40,6 +40,10 @@ export class EpisodeController {
   approve(@CurrentUser() u:AuthenticatedUser,@Param('channelId',ParseUUIDPipe)c:string,@Param('projectId',ParseUUIDPipe)p:string,@Param('stage')s:string,@Body()b:unknown){return this.episodes.approve(u.id,c,p,s,b)}
   @Post('characters/use-library')
   useLibrary(@CurrentUser() u:AuthenticatedUser,@Param('channelId',ParseUUIDPipe)c:string,@Param('projectId',ParseUUIDPipe)p:string,@Body()b:unknown){return this.episodes.useLibraryCharacter(u.id,c,p,b)}
+  @Get('library/environments')
+  environments(@CurrentUser() u:AuthenticatedUser,@Param('channelId',ParseUUIDPipe)c:string,@Param('projectId',ParseUUIDPipe)p:string){return this.episodes.environmentLibrary(u.id,c,p)}
+  @Post('references/:key/reuse')
+  reuse(@CurrentUser() u:AuthenticatedUser,@Param('channelId',ParseUUIDPipe)c:string,@Param('projectId',ParseUUIDPipe)p:string,@Param('key')k:string,@Body()b:unknown){return this.episodes.reuseEnvironment(u.id,c,p,k,b)}
   @Post('references/:key/generate')
   generateReference(@CurrentUser() u:AuthenticatedUser,@Param('channelId',ParseUUIDPipe)c:string,@Param('projectId',ParseUUIDPipe)p:string,@Param('key')k:string,@Body()b:unknown){return this.episodes.generateReference(u.id,c,p,k,b)}
   @Post('references/:key/upload')

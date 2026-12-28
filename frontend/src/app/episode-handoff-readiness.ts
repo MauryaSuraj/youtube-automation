@@ -9,7 +9,7 @@ type HandoffPlan={
   content:{
     characters?:Entity[];
     environments?:Entity[];
-    shots?:{shots:{environmentId:string;characterIds:string[];engine?:string;layers?:{characterId:string;view?:string;lipSync?:string}[]}[]}[];
+    shots?:{shots:{environmentId:string;characterIds:string[];engine?:string;layers?:{characterId:string;view?:string;lipSync?:string;blink?:string}[]}[]}[];
   };
 };
 
@@ -39,7 +39,7 @@ export function episodeHandoffReadiness(plan:HandoffPlan|null){
     for(const shot of group.shots){
       add('environment',shot.environmentId);
       for(const id of shot.characterIds)add('character',id);
-      if(shot.engine==='layered-2d')for(const layer of shot.layers??[]){add('character',layer.characterId,layer.view);if(layer.lipSync==='amplitude')add('character',layer.characterId,'speaking');}
+      if(shot.engine==='layered-2d')for(const layer of shot.layers??[]){add('character',layer.characterId,layer.view);if(layer.lipSync==='amplitude')add('character',layer.characterId,'speaking');if(layer.blink==='sprite')add('character',layer.characterId,'blink');}
     }
   }
   const references=[...required.values()];

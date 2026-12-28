@@ -1,6 +1,7 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { createHash, randomBytes } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
+import { reportFields,retentionFields,secondsFromDuration,AudienceReportSchema } from './audience-insights';
 import { decryptSecret, encryptSecret } from './secret-box';
 
 const API = 'https://www.googleapis.com/youtube/v3';
@@ -11,6 +12,7 @@ export interface YoutubeVideo {
   snippet?: { channelId?: string; title?: string; publishedAt?: string };
   status?: { privacyStatus?: string; publishAt?: string; uploadStatus?: string };
   statistics?: Record<string, string>;
+  contentDetails?: {duration?:string};
 }
 @Injectable()
 export class YoutubeService {
@@ -31,7 +33,7 @@ export class YoutubeService {
     await this.prisma.youtubeOAuthState.create({ data: { stateHash, ownerId, channelId,
       verifierEncrypted: encryptSecret(verifier, stateHash), expiresAt: new Date(Date.now() + 10 * 60_000) } });
     const params = new URLSearchParams({ client_id: clientId, redirect_uri: redirect, response_type: 'code',
-      scope: 'https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.readonly',
+      scope: 'https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.readonly https://www.googleapis.com/auth/yt-analytics.readonly',
       access_type: 'offline', prompt: 'consent', state, code_challenge_method: 'S256',
       code_challenge: createHash('sha256').update(verifier).digest('base64url') });
     return { url: 'https://accounts.google.com/o/oauth2/v2/auth?' + params };
@@ -90,8 +92,18 @@ export class YoutubeService {
     return { token: token.access_token, youtubeChannelId: actual.id };
   }
   async getVideo(token: string, id: string): Promise<YoutubeVideo | undefined> {
-    const data = await this.json<{ items?: YoutubeVideo[] }>(API + '/videos?' + new URLSearchParams({ part: 'snippet,status,statistics', id }), token);
+    const data = await this.json<{ items?: YoutubeVideo[] }>(API + '/videos?' + new URLSearchParams({ part: 'snippet,status,statistics,contentDetails', id }), token);
     return data.items?.[0];
+  }
+  async audience(token:string,video:YoutubeVideo,startDate:string,endDate:string){
+    const common={ids:'channel==MINE',startDate,endDate,filters:'video=='+video.id};
+    const query=(params:Record<string,string>)=>'https://youtubeanalytics.googleapis.com/v2/reports?'+new URLSearchParams({...common,...params});
+    type Table={columnHeaders?:{name:string}[];rows?:unknown[][]};
+    const metrics=await this.json<Table>(query({metrics:'averageViewDuration,averageViewPercentage,estimatedMinutesWatched'}),token);
+    let curve:ReturnType<typeof retentionFields>={retention:[]},retentionUnavailable=false;
+    try{curve=retentionFields(await this.json<Table>(query({metrics:'audienceWatchRatio',dimensions:'elapsedVideoTimeRatio'}),token),secondsFromDuration(video.contentDetails?.duration));}
+    catch{retentionUnavailable=true;}
+    return AudienceReportSchema.parse({source:'youtube-analytics',observedAt:new Date().toISOString(),startDate,endDate,...reportFields(metrics),...curve,retentionUnavailable});
   }
   async json<T>(url: string, token: string): Promise<T> {
     const res = await fetch(url, { headers: { Authorization: 'Bearer ' + token }, signal: AbortSignal.timeout(30000) });
