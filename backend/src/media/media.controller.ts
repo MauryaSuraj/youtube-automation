@@ -33,6 +33,7 @@ import { GenerateVideoDto } from './dto/generate-video.dto';
 import { GpuSchedulerService } from '../redis/gpu-scheduler.service';
 import { HealthService } from '../health/health.service';
 import { OllamaTextProvider } from '../ai/ollama-text-provider';
+import { cutoutHealth } from '../episode/cutout-preparation';
 
 @ApiTags('Media Generation')
 @ApiCookieAuth()
@@ -58,6 +59,10 @@ export class MediaController {
     return {
       image,
       imageConfiguration: await this.comfyui.configurationCheck(image),
+      layered2dConfiguration:await this.comfyui.configurationCheck(image,false,undefined,false,false,true,'front'),
+      layered2dVariantConfiguration:await this.comfyui.configurationCheck(image,true,undefined,false,true,true,'front'),
+      layered2dBackgroundConfiguration:await this.comfyui.configurationCheck(image,false,undefined,false,false,true),
+      cutout:await cutoutHealth(),
       episodeReferenceConfiguration: await this.comfyui.configurationCheck(image,true),
       characterViewConfiguration: await this.comfyui.configurationCheck(image,true,'profile'),
       characterPoseConfiguration: await this.comfyui.configurationCheck(image,true,'back'),
@@ -86,6 +91,13 @@ export class MediaController {
       res.type('audio/wav').send(await fs.readFile(filename));
     }finally{this.voicePreviewInProgress=false;if(filename)await fs.rm(filename,{force:true})}
   }
+
+  @Get('channels/:channelId/production-studio')
+  studioDefaults(@CurrentUser() user:AuthenticatedUser,@Param('channelId',ParseUUIDPipe) channelId:string){return this.media.studioDefaults(user.id,channelId)}
+  @Post('channels/:channelId/production-studio')
+  saveStudio(@CurrentUser() user:AuthenticatedUser,@Param('channelId',ParseUUIDPipe) channelId:string,@Body() body:unknown){return this.media.saveStudioDefaults(user.id,channelId,body)}
+  @Post('channels/:channelId/production-studio/voice-preview')
+  async studioPreview(@CurrentUser() user:AuthenticatedUser,@Param('channelId',ParseUUIDPipe) channelId:string,@Body() body:unknown,@Res() res:Response){const bytes=await this.media.previewStudioVoice(user.id,channelId,body);res.setHeader('Cache-Control','private, no-store');res.type('audio/wav').send(bytes)}
 
   @Get('media/providers/gpu')
   gpuStatus() {
@@ -209,6 +221,11 @@ export class MediaController {
     @Param('assetId') assetId: string,
   ) {
     return this.media.approveAsset(user.id, channelId, assetId);
+  }
+
+  @Post('channels/:channelId/media/assets/:assetId/reject')
+  rejectAsset(@CurrentUser() user: AuthenticatedUser,@Param('channelId') channelId:string,@Param('assetId') assetId:string){
+    return this.media.approveAsset(user.id,channelId,assetId,false);
   }
 
   @Get('channels/:channelId/media/assets/:assetId/file')

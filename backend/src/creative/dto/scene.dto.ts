@@ -19,6 +19,18 @@ export class UpdateSceneDto {
   @IsIn(['still-motion'])
   shotEngine?: 'still-motion';
 
+  @ValidateIf((_object,value)=>value!==undefined)
+  @IsIn(['static','slow-push','slow-pull','pan-left','pan-right'])
+  layeredCamera?: 'static'|'slow-push'|'slow-pull'|'pan-left'|'pan-right';
+
+  @ValidateIf((_object,value)=>value!==undefined)
+  @IsIn(['none','fog','rain','dust','uneasy-light','night'])
+  layeredAtmosphere?: 'none'|'fog'|'rain'|'dust'|'uneasy-light'|'night';
+
+  @ValidateIf((_object,value)=>value!==undefined)
+  @IsIn(['auto','silence','calm','mystery','suspense','fear','chase','sadness','hope'])
+  musicMood?: 'auto'|'silence'|'calm'|'mystery'|'suspense'|'fear'|'chase'|'sadness'|'hope';
+
   @IsString()
   @IsOptional()
   @MaxLength(200)

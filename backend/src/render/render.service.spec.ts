@@ -4,6 +4,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { sceneRevision } from '../common/production-prerequisites';
 import { RenderService } from './render.service';
+import { freezeEditing } from './editing';
 
 describe('RenderService', () => {
   const service = Object.create(RenderService.prototype) as RenderService;
@@ -157,7 +158,7 @@ describe('RenderService', () => {
     const renderer = Object.create(RenderService.prototype) as RenderService;
     const scenes = [12, 45, 12].map((durationSeconds, index) => ({
       id: `scene-${index + 1}`, ownerId: 'owner', channelId: 'channel', scriptId: 'script',
-      sceneNumber: index + 1, sceneTitle: `Scene ${index + 1}`, durationSeconds,
+      sceneNumber: index + 1, sceneTitle: ['Mystery','Fear','Hope'][index], durationSeconds,
       narration: 'Narration', dialogues: [], characterIds: [], backgroundDescription: null,
       visualDescription: 'Visual', cameraDirection: null, animationDirection: null,
       soundEffects: [], subtitleText: null, imagePrompt: null, continuityNotes: null,
@@ -198,10 +199,11 @@ describe('RenderService', () => {
       await fs.writeFile(path.join(root, 'image.png'), 'image');
       await fs.writeFile(path.join(root, 'voice.wav'), 'audio');
       await expect(renderer['processRender']({
-        id: 'job', data: { projectId: 'project', ownerId: 'owner', channelId: 'channel' },
+        id: 'job', data: { projectId: 'project', ownerId: 'owner', channelId: 'channel',editing:await freezeEditing({musicMode:'adaptive'}) },
       } as never)).rejects.toThrow('Timeline captured');
       const timeline = capture.mock.calls[0][3];
       expect(timeline.map((scene: { durationSeconds: number }) => scene.durationSeconds)).toEqual([24, 45, 13]);
+      expect(timeline.map((scene:{musicMood:string;musicSource:string})=>[scene.musicMood,scene.musicSource])).toEqual([['mystery','Local ambient score'],['fear','Local ambient score'],['hope','Local ambient score']]);
       expect(renderer['buildSrt'](timeline)).toContain('00:00:24,000 --> 00:01:06,338'); // caption ends when measured narration ends, not at subsequent scene boundary
       expect(scenes.map((scene) => scene.durationSeconds)).toEqual([12, 45, 12]);
     } finally {

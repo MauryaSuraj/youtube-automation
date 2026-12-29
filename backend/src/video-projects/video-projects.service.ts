@@ -1,8 +1,10 @@
-import { episodeShot } from '../episode/episode-shot';
+import { shotTiming } from '../media/shot-timing';
+import { parseResearchStrategy } from '../research/content-intelligence';
+import { episodeShot, isGuidedEpisode } from '../episode/episode-shot';
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { isUUID } from 'class-validator';
-import { isApprovedAsset, sceneRevision } from '../common/production-prerequisites';
+import { isApprovedAsset, isCurrentAsset, isHumanApprovedAsset, sceneRevision } from '../common/production-prerequisites';
 import { VisualStoryboardSchema, mediaRequirement } from '../common/visual-story';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateVideoProjectDto, UpdateVideoProjectDto } from './dto/create-video-project.dto';
@@ -47,10 +49,9 @@ export class VideoProjectsService {
           throw new BadRequestException('The calendar entry belongs to a different idea');
         }
         const ideaId = dto.ideaId ?? calendar?.ideaId ?? undefined;
-        if (ideaId) {
-          const idea = await transaction.contentIdea.findFirst({ where: { id: ideaId, ownerId, channelId }, select: { id: true } });
-          if (!idea) throw new NotFoundException('Content idea not found');
-        }
+        const idea=ideaId?await transaction.contentIdea.findFirst({where:{id:ideaId,ownerId,channelId},select:{id:true,researchStrategy:true}}):null;
+        if(ideaId&&!idea)throw new NotFoundException('Content idea not found');
+        const strategy=parseResearchStrategy(idea?.researchStrategy);
         let productionMode = dto.productionMode ?? 'NARRATED_STORY';
         if (dto.scriptId) {
           const script = await transaction.script.findFirst({ where: { id: dto.scriptId, ownerId, channelId }, select: { id: true, productionMode: true } });
@@ -58,7 +59,7 @@ export class VideoProjectsService {
           productionMode = script.productionMode;
         }
         return transaction.videoProject.create({
-          data: { ownerId, channelId, title, ideaId, calendarId: dto.calendarId, scriptId: dto.scriptId, productionMode },
+          data: { ownerId, channelId, title, ideaId, calendarId: dto.calendarId, scriptId: dto.scriptId, productionMode,...(strategy?{researchStrategy:strategy}:{}) },
         });
       });
     } catch (error) {
@@ -74,8 +75,8 @@ export class VideoProjectsService {
     const story = validation.data;
     return this.prisma.$transaction(async transaction => {
       const locked = await transaction.videoProject.updateMany({
-        where: { id: projectId, ownerId, channelId, scriptId: null },
-        data: { updatedAt: new Date() },
+        where: { id: projectId, ownerId, channelId, scriptId: null,episodePlan:{is:null} },
+        data: { updatedAt: new Date(),contextVersion:{increment:1} },
       });
       if (!locked.count) throw new ConflictException('Project is unavailable or already has a script');
       const active = await transaction.productionWorkflow.findFirst({
@@ -147,11 +148,12 @@ export class VideoProjectsService {
           data: { updatedAt: new Date() },
         });
         if (!locked.count) throw new NotFoundException('Video project not found');
-        const project = await transaction.videoProject.findUniqueOrThrow({ where: { id: projectId } });
+        const project = await transaction.videoProject.findUniqueOrThrow({ where: { id: projectId },include:{episodePlan:{select:{projectId:true}}} });
         const calendarId = dto.calendarId === undefined ? project.calendarId : dto.calendarId;
         const ideaId = dto.ideaId === undefined ? project.ideaId : dto.ideaId;
         const ideaChanged = ideaId !== project.ideaId;
         const calendarChanged = calendarId !== project.calendarId;
+        let strategy=undefined as ReturnType<typeof parseResearchStrategy>;
         if (ideaChanged || calendarChanged) {
           const calendar = calendarId
             ? await transaction.contentCalendar.findFirst({ where: { id: calendarId, ownerId, channelId } })
@@ -161,21 +163,22 @@ export class VideoProjectsService {
             throw new BadRequestException('The calendar entry belongs to a different idea');
           }
           if (ideaId) {
-            const idea = await transaction.contentIdea.findFirst({ where: { id: ideaId, ownerId, channelId }, select: { id: true } });
+            const idea = await transaction.contentIdea.findFirst({ where: { id: ideaId, ownerId, channelId }, select: { id: true,researchStrategy:true } });
             if (!idea) throw new NotFoundException('Content idea not found');
+            strategy=parseResearchStrategy(idea.researchStrategy);
           }
         }
         if (ideaChanged) {
           const workflow = await transaction.productionWorkflow.findFirst({ where: { projectId }, select: { id: true } });
-          if (project.scriptId || workflow) {
-            throw new ConflictException('The idea cannot be changed after a script or workflow has been created');
+          if (project.scriptId || workflow || project.episodePlan) {
+            throw new ConflictException('The idea cannot be changed after an episode, script or workflow has been created');
           }
         }
         return transaction.videoProject.update({
           where: { id: projectId },
           data: {
             ...(title === undefined ? {} : { title }), ideaId, calendarId,
-            ...(ideaChanged ? { contextVersion: { increment: 1 } } : {}),
+            ...(ideaChanged ? { contextVersion: { increment: 1 },researchStrategy:strategy??Prisma.DbNull } : {}),
           },
         });
       });
@@ -202,7 +205,7 @@ export class VideoProjectsService {
       ? await this.prisma.contentIdea.findFirst({
         where: { id: project.ideaId, ownerId, channelId },
         select: {
-          id: true, title: true, description: true, rationale: true, researchRunId: true,
+          id: true, title: true, description: true, rationale: true, researchRunId: true,researchStrategy:true,
           keywords: { select: { id: true, term: true } },
         },
       })
@@ -232,7 +235,8 @@ export class VideoProjectsService {
       this.prisma.scriptScene.findMany({ where: { ownerId, channelId, scriptId: script.id }, orderBy: { sceneNumber: 'asc' } }),
       this.prisma.mediaAsset.findMany({
         where: { ownerId, channelId, scriptId: script.id, status: 'READY', kind: { in: ['SCENE_IMAGE', 'VOICE_AUDIO', 'SCENE_VIDEO'] } },
-        select: { sceneId: true, kind: true, metadata: true, relativePath: true },
+        select: { id:true,sceneId: true, kind: true, metadata: true, relativePath: true },
+        orderBy:[{createdAt:'desc'},{id:'desc'}],
       }),
       this.prisma.mediaJob.findMany({
         where: { ownerId, channelId, scriptId: script.id },
@@ -255,16 +259,29 @@ export class VideoProjectsService {
     ]);
     const sceneStates = scenes.map((scene) => {
       const revision = sceneRevision(scene);
-      const approved = (kind: 'SCENE_IMAGE' | 'VOICE_AUDIO' | 'SCENE_VIDEO') => assets.some(
-        (asset) => asset.sceneId === scene.id && asset.kind === kind && Boolean(asset.relativePath) &&
-          isApprovedAsset(asset.metadata, script.version, revision),
-      );
+      const currentApproved=(kind:string)=>assets.find(asset=>asset.sceneId===scene.id&&asset.kind===kind&&Boolean(asset.relativePath)&&(isGuidedEpisode(script.content)?isHumanApprovedAsset:isApprovedAsset)(asset.metadata,script.version,revision));
+      const image=currentApproved('SCENE_IMAGE'),voice=currentApproved('VOICE_AUDIO');
+      const video=assets.find(asset=>{
+        const metadata=asset.metadata as {referenceImageAssetId?:string;referenceVoiceAssetId?:string};
+        return asset.sceneId===scene.id&&asset.kind==='SCENE_VIDEO'&&Boolean(asset.relativePath)&&(isGuidedEpisode(script.content)?isHumanApprovedAsset:isApprovedAsset)(asset.metadata,script.version,revision)&&
+          (!metadata?.referenceImageAssetId||metadata.referenceImageAssetId===image?.id)&&(!metadata?.referenceVoiceAssetId||metadata.referenceVoiceAssetId===voice?.id);
+      });
+      const voiceDuration=(voice?.metadata as {durationSeconds?:number}|undefined)?.durationSeconds;
+      const timing=typeof voiceDuration==='number'&&Number.isFinite(voiceDuration)&&voiceDuration>0?shotTiming(scene.durationSeconds,voiceDuration,episodeShot(script.content,scene.id)?.engine):undefined;
       return {
         id: scene.id, revision, sceneNumber: scene.sceneNumber, title: scene.sceneTitle,
         narration: scene.narration, visualDescription: scene.visualDescription, durationSeconds: scene.durationSeconds,
         characterIds: scene.characterIds, animationDirection: scene.animationDirection,
         shotEngine: episodeShot(script.content,scene.id)?.engine,
-        imageApproved: approved('SCENE_IMAGE'), voiceApproved: approved('VOICE_AUDIO'), videoApproved: approved('SCENE_VIDEO'),
+        camera: episodeShot(script.content,scene.id)?.layeredPlan?.camera,
+        atmosphere: episodeShot(script.content,scene.id)?.layeredPlan?.atmosphere,
+        musicMood: episodeShot(script.content,scene.id)?.musicMood,
+        quality: assets.filter(a=>a.sceneId===scene.id&&isCurrentAsset(a.metadata,script.version,revision)).flatMap(a=>{
+          const q=(a.metadata as {quality?:{decision?:unknown;issues?:unknown}}|null)?.quality;
+          if(!q||typeof q.decision!=='string'||!['PASS','FAIL','REVIEW_REQUIRED'].includes(q.decision))return [];
+          return [{kind:a.kind,decision:q.decision,issues:Array.isArray(q.issues)?q.issues.filter((x):x is string=>typeof x==='string').slice(0,6):[]}];
+        }),
+        imageApproved: !!image, voiceApproved: !!voice, videoApproved: !!video,...(timing?{timing}:{}),
       };
     });
     const characterIds = [...new Set(scenes.flatMap(scene => scene.characterIds))];
@@ -285,7 +302,7 @@ export class VideoProjectsService {
     } else if (!sceneStates.length) {
       stage = 'STORYBOARD';
       blocker = 'Create scenes from the approved script.';
-    } else if (sceneStates.some((scene) => script.productionMode === 'VISUAL_STORY' ? !scene.videoApproved : !scene.imageApproved || !scene.voiceApproved || (scene.shotEngine==='ltx'&&!scene.videoApproved))) {
+    } else if (sceneStates.some((scene) => script.productionMode === 'VISUAL_STORY' ? !scene.videoApproved : !scene.imageApproved || !scene.voiceApproved || (['ltx','layered-2d'].includes(scene.shotEngine??'')&&!scene.videoApproved))) {
       stage = 'MEDIA_REVIEW';
       blocker = 'Provide and approve the current ' + mediaRequirement(script.productionMode) + ' for every scene.';
     }

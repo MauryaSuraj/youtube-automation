@@ -1,4 +1,5 @@
 import { Brief, Content, ContentSchema, partitionSpokenText, pruneAfter, validateStage } from './episode.schema';
+import { EpisodeService } from './episode.service';
 import { effectWav, soundCues } from './sound-cues';
 import { silentWav } from '../media/silent-shot';
 
@@ -16,6 +17,13 @@ const content:Content=ContentSchema.parse({
 describe('episode creative continuity',()=>{
   it('accepts a complete Hindi production plan',()=> {
     for(const s of ['story','characters','environments','screenplay','shots'] as const) expect(()=>validateStage(s,content,brief,true)).not.toThrow();
+  });
+  it('reports every unapproved storyboard reference before any handoff transaction',async()=>{
+    const plan={projectId:'project',revision:7,approvedStages:['story','characters','environments','screenplay','shots'],handoffScriptId:null,brief,content,references:{}};
+    const prisma={videoProject:{findFirst:jest.fn().mockResolvedValue({id:'project',channel:{language:brief.language,preferredAspectRatio:brief.aspectRatio},episodePlan:plan})},$transaction:jest.fn()};
+    const service=new EpisodeService(prisma as never,{} as never,{} as never,{} as never);
+    await expect(service.handoff('owner','channel','project',{revision:7})).rejects.toMatchObject({response:{statusCode:400,missingReferences:['environment:L01','character:C01']}});
+    expect(prisma.$transaction).not.toHaveBeenCalled();
   });
   it('rejects unknown cast, dropped dialogue, bad runtime and too-long LTX',()=>{
     const unknown=structuredClone(content);unknown.shots![0].shots[0].characterIds=['C99'];

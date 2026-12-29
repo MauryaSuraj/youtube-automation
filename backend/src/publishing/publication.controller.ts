@@ -51,6 +51,18 @@ export class PublicationController {
   edit(@CurrentUser() user: AuthenticatedUser, @Param('channelId', ParseUUIDPipe) channelId: string, @Param('projectId', ParseUUIDPipe) projectId: string, @Body() body: unknown) {
     return this.publications.edit(user.id, channelId, projectId, body);
   }
+  @Post('channels/:channelId/video-projects/:projectId/publication/thumbnail/preview')
+  previewThumbnail(@CurrentUser() user:AuthenticatedUser,@Param('channelId',ParseUUIDPipe)c:string,@Param('projectId',ParseUUIDPipe)p:string,@Body()body:unknown){return this.publications.previewThumbnail(user.id,c,p,body);}
+  @Post('channels/:channelId/video-projects/:projectId/publication/thumbnail/approve')
+  approveThumbnail(@CurrentUser() user:AuthenticatedUser,@Param('channelId',ParseUUIDPipe)c:string,@Param('projectId',ParseUUIDPipe)p:string,@Body()body:unknown){return this.publications.approveThumbnail(user.id,c,p,body);}
+  @Post('channels/:channelId/video-projects/:projectId/publication/thumbnail/reset')
+  resetThumbnail(@CurrentUser() user:AuthenticatedUser,@Param('channelId',ParseUUIDPipe)c:string,@Param('projectId',ParseUUIDPipe)p:string){return this.publications.resetThumbnail(user.id,c,p);}
+  @Get('channels/:channelId/video-projects/:projectId/publication/thumbnail')
+  async thumbnail(@CurrentUser() user:AuthenticatedUser,@Param('channelId',ParseUUIDPipe)c:string,@Param('projectId',ParseUUIDPipe)p:string,@Res()res:Response){
+    const bytes=await this.publications.getThumbnail(user.id,c,p);res.setHeader('Cache-Control','no-store');res.type('image/jpeg').send(bytes);
+  }
+  @Post('channels/:channelId/video-projects/:projectId/publication/approve-packaging')
+  approvePackaging(@CurrentUser() user:AuthenticatedUser,@Param('channelId',ParseUUIDPipe)c:string,@Param('projectId',ParseUUIDPipe)p:string){return this.publications.approvePackaging(user.id,c,p);}
   @Post('channels/:channelId/video-projects/:projectId/publication/queue')
   queue(@CurrentUser() user: AuthenticatedUser, @Param('channelId', ParseUUIDPipe) channelId: string, @Param('projectId', ParseUUIDPipe) projectId: string, @Body() body: unknown) {
     return this.publications.queue(user.id, channelId, projectId, body);
@@ -67,6 +79,10 @@ export class PublicationController {
   reconcile(@CurrentUser() user: AuthenticatedUser, @Param('channelId', ParseUUIDPipe) channelId: string, @Param('projectId', ParseUUIDPipe) projectId: string, @Body() body: { videoId: string }) {
     return this.publications.reconcile(user.id, channelId, projectId, body.videoId);
   }
+  @Post('channels/:channelId/video-projects/:projectId/publication/audience')
+  audience(@CurrentUser() user:AuthenticatedUser,@Param('channelId',ParseUUIDPipe)c:string,@Param('projectId',ParseUUIDPipe)p:string){return this.publications.audience(user.id,c,p)}
+  @Post('channels/:channelId/video-projects/:projectId/publication/audience/manual')
+  manualAudience(@CurrentUser() user:AuthenticatedUser,@Param('channelId',ParseUUIDPipe)c:string,@Param('projectId',ParseUUIDPipe)p:string,@Body()b:unknown){return this.publications.manualAudience(user.id,c,p,b)}
   @Post('channels/:channelId/video-projects/:projectId/publication/sync')
   sync(@CurrentUser() user: AuthenticatedUser, @Param('channelId', ParseUUIDPipe) channelId: string, @Param('projectId', ParseUUIDPipe) projectId: string) {
     return this.publications.sync(user.id, channelId, projectId);

@@ -3,8 +3,10 @@ import io
 import json
 import os
 import wave
+import threading
+import time
 from pathlib import Path
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from piper import PiperVoice
 
 root = Path("/voices").resolve()
@@ -29,6 +31,7 @@ if not hindi_model(default_path):
 models["default"] = default_path
 loaded = None
 loaded_path = None
+LOCK = threading.Lock()
 
 def load_voice(key):
     global loaded, loaded_path
@@ -45,15 +48,18 @@ load_voice("default")
 
 class Handler(BaseHTTPRequestHandler):
     def reply(self, status, mime, body):
-        self.send_response(status)
-        self.send_header("Content-Type", mime)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def do_GET(self):
         if self.path == "/health":
-            self.reply(200, "application/json", json.dumps({"language": "hi-IN", "model": default_path.name, "voices": list(models)}).encode())
+            self.reply(200, "application/json", json.dumps({"language": "hi-IN", "model": default_path.name, "voices": list(models), "busy": LOCK.locked()}).encode())
         else:
             self.reply(404, "text/plain", b"Not found")
 
@@ -73,6 +79,11 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, TypeError, AttributeError):
             self.reply(400, "text/plain", b"Invalid narration or unavailable voice")
             return
+        if not LOCK.acquire(blocking=False):
+            self.reply(409, "text/plain", b"Voice engine already recording")
+            return
+        started = time.monotonic()
+        print(f"Piper synthesis started: voice={key}, characters={len(text)}", flush=True)
         try:
             output = io.BytesIO()
             with wave.open(output, "wb") as wav:
@@ -81,5 +92,8 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as error:
             print("Synthesis failed:", type(error).__name__, flush=True)
             self.reply(500, "text/plain", b"Synthesis failed")
+        finally:
+            print(f"Piper synthesis ended after {time.monotonic()-started:.1f}s", flush=True)
+            LOCK.release()
 
-HTTPServer(("0.0.0.0", 5000), Handler).serve_forever()
+ThreadingHTTPServer(("0.0.0.0", 5000), Handler).serve_forever()

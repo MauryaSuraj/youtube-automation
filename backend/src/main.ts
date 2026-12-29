@@ -2,16 +2,19 @@ import { Logger, ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
 import { RequestHandler } from 'express';
+import { NestExpressApplication } from '@nestjs/platform-express';
 import { AppModule } from './app.module';
 
 async function bootstrap(): Promise<void> {
-  const app = await NestFactory.create(AppModule);
+  const app = await NestFactory.create<NestExpressApplication>(AppModule);
   app.enableShutdownHooks();
   const cookieParserMiddleware = require('cookie-parser') as () => RequestHandler;
   const helmetMiddleware = require('helmet') as () => RequestHandler;
   app.use(helmetMiddleware());
   app.use(cookieParserMiddleware());
   app.setGlobalPrefix('api/v1');
+  // Structured story packages may be larger than the default 100 KiB JSON limit.
+  app.useBodyParser('json',{limit:'2mb'});
   app.useGlobalPipes(
     new ValidationPipe({
       whitelist: true,

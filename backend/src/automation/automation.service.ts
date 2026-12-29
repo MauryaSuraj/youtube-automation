@@ -1,7 +1,10 @@
+import { EpisodeService } from '../episode/episode.service';
+import { StudioVoiceSchema } from '../episode/voice-direction';
 import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { AutomationRun, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { parseResearchStrategy } from '../research/content-intelligence';
 import { ResearchService } from '../research/research.service';
 import { ProductionWorkflowService } from '../video-projects/production-workflow.service';
 import { PublicationService } from '../publishing/publication.service';
@@ -17,7 +20,7 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
   private running?: Promise<void>;
   private stopping = false;
   constructor(private readonly prisma: PrismaService, private readonly research: ResearchService,
-    private readonly workflows: ProductionWorkflowService, private readonly publications: PublicationService) {}
+    private readonly workflows: ProductionWorkflowService, private readonly publications: PublicationService,private readonly episodes?:EpisodeService) {}
   onModuleInit(){ this.timer=setInterval(()=>this.wake(),30_000);this.timer.unref();this.wake(); }
   async onModuleDestroy(){this.stopping=true;clearInterval(this.timer);await this.running;}
   private wake(){
@@ -107,6 +110,10 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
       data: { status: 'QUEUED', preparationToken: null, preparationLeaseUntil: null, message: 'Interrupted research preparation; retrying safely' } });
     await this.prisma.automationRun.updateMany({ where: { ...expired, preparationAttempts: { gte: MAX_PREPARATION_ATTEMPTS } },
       data: { status: 'FAILED', preparationToken: null, preparationLeaseUntil: null, message: 'Research preparation interrupted twice; inspect and retry manually' } });
+    // A crash during operator retry can leave a project-bearing preparation.
+    // Never start duplicate work: inspect the existing workflow on the next scan.
+    await this.prisma.automationRun.updateMany({where:{status:'PREPARING',projectId:{not:null},preparationToken:null,updatedAt:{lt:new Date(Date.now()-15*60_000)}},
+      data:{status:'PRODUCING',message:'Recovered an interrupted retry; checking the existing production workflow.'}});
     // Do not accumulate a backlog of expired slots while the PC is switched off.
     const policies=await this.prisma.channelAutomation.findMany({where:{enabled:true,channel:{status:'ACTIVE'}},orderBy:{nextPublishAt:'asc'},take:100});
     for(const policy of policies){
@@ -175,7 +182,7 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
       const calendar=await tx.contentCalendar.create({data:{ownerId,channelId:run.channelId,ideaId:chosen.id,title:chosen.title,
         plannedDate:run.plannedDate,timezone,status:'IN_PRODUCTION',notes:'Created by channel automation; research score is an estimate.'}});
       const project=await tx.videoProject.create({data:{ownerId,channelId:run.channelId,title:chosen.title.slice(0,200),ideaId:chosen.id,
-        calendarId:calendar.id,productionMode:config.productionMode}});
+        calendarId:calendar.id,productionMode:config.productionMode,...(parseResearchStrategy(chosen.researchStrategy)?{researchStrategy:parseResearchStrategy(chosen.researchStrategy)!}:{})}});
       await tx.automationRun.update({where:{id:run.id},data:{projectId:project.id,status:'PRODUCING',preparationToken:null,preparationLeaseUntil:null,message:'Project created; production starting'}});
     },{isolationLevel:Prisma.TransactionIsolationLevel.Serializable});
   }
@@ -183,10 +190,23 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
     const config=AutomationConfigSchema.parse(run.config);
     if(!run.projectId)throw new Error('Automation project missing');
     const project=await this.prisma.videoProject.findFirst({where:{id:run.projectId,channelId:run.channelId},
-      include:{channel:true,publication:true,workflows:{take:1,orderBy:{createdAt:'desc'}}}});
+      include:{channel:{include:{settings:true}},episodePlan:true,publication:true,workflows:{take:1,orderBy:{createdAt:'desc'}}}});
     if(!run.projectId||!project)throw new Error('Automation project missing');
     const workflow=project.workflows[0];
-    if(!workflow){await this.workflows.start(project.ownerId,project.channelId,project.id,config.workflowMode);return;}
+    if(!workflow){
+      const studio=(project.channel?.settings?.aiPromptConfig as {productionStudio?:{visualMode?:string;voice?:unknown}}|null)?.productionStudio;
+      const layered=config.productionMode==='NARRATED_STORY'&&studio?.visualMode==='layered-2d';
+      if(!project.scriptId&&(project.episodePlan||layered)){
+        if(!project.episodePlan){
+          if(!this.episodes)throw new Error('Guided Episode Studio not available');
+          const voice=StudioVoiceSchema.safeParse(studio?.voice);
+          await this.episodes.start(project.ownerId,project.channelId,project.id,{premise:project.title,storyMode:'full-manuscript',genre:project.channel.niche||'Story',durationSeconds:Math.min(1800,Math.max(15,project.channel.defaultVideoDuration??60)),style:'Colored 2D graphic-novel animation, clean dark outlines, expressive faces, cel shading, detailed painted locations, no text',language:project.channel.language,aspectRatio:project.channel.preferredAspectRatio??"16:9",visualMode:'layered-2d',...(voice.success?{voice:voice.data}:{})});
+        }
+        await this.prisma.automationRun.update({where:{id:run.id},data:{message:'Open the guided episode project. Approve story, cast, backgrounds, dialogue and layer layouts, then send to production.'}});
+        return;
+      }
+      await this.workflows.start(project.ownerId,project.channelId,project.id,layered||project.episodePlan?'HYBRID':config.workflowMode);return;
+    }
     if(['FAILED','CANCELLED'].includes(workflow.status))throw new Error(workflow.message??'Production workflow did not complete');
     if(workflow.status!=='COMPLETED')return;
     const publication=project.publication;
@@ -205,9 +225,13 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
     if(!permitted){
       await this.prisma.automationRun.update({where:{id:run.id},data:{status:'COMPLETED',message:'Video and SEO ready; review or upload manually'}});return;
     }
+    if((config.requirePackagingReview||current?.requirePackagingReview)&&(!publication.packagingApprovedAt||publication.status!=='READY')){
+      await this.prisma.automationRun.update({where:{id:run.id},data:{message:'Final video and SEO ready. Review and approve the exact packaging in Publishing before automatic upload.'}});return;
+    }
     if(config.madeForKids===null)throw new Error('Audience selection required');
-    await this.publications.queue(project.ownerId,project.channelId,project.id,{madeForKids:config.madeForKids,
-      syntheticContent:config.syntheticContent,mode:config.publishMode,...(config.publishMode==='SCHEDULED'?{publishAt:run.plannedDate.toISOString()}:{})});
+    const request={madeForKids:config.madeForKids,syntheticContent:config.syntheticContent,mode:config.publishMode,...(config.publishMode==='SCHEDULED'?{publishAt:run.plannedDate.toISOString()}:{})};
+    if(config.requirePackagingReview||current?.requirePackagingReview)await this.publications.queue(project.ownerId,project.channelId,project.id,request,true);
+    else await this.publications.queue(project.ownerId,project.channelId,project.id,request);
     await this.prisma.automationRun.update({where:{id:run.id},data:{status:'PUBLISHING',message:'Upload queued'}});
   }
   private async fail(id:string,error:unknown){

@@ -2,6 +2,7 @@ import { characterFields, parseCharacterProfile, requireCompleteSheet } from './
 import * as path from 'node:path';
 import { sceneRevision } from '../common/production-prerequisites';
 import { reusedAssetMetadata } from '../episode/asset-reuse';
+import { LayeredPlanSchema } from '../episode/layered-shot';
 import { episodeShot } from '../episode/episode-shot';
 import {
   BadRequestException,
@@ -199,8 +200,9 @@ export class CreativeService {
     if (dto.characterIds?.length) {
       await this.validateCharacterIds(ownerId, channelId, dto.characterIds);
     }
-    const { expectedScriptVersion, shotEngine, ...changes } = dto;
-    if (!Object.keys(changes).length && !shotEngine) return scene;
+    const { expectedScriptVersion, shotEngine, layeredCamera, layeredAtmosphere, musicMood, ...changes } = dto;
+    const directorEdit=layeredCamera!==undefined||layeredAtmosphere!==undefined||musicMood!==undefined;
+    if (!Object.keys(changes).length && !shotEngine&&!directorEdit) return scene;
     try {
       return await this.prisma.$transaction(async (transaction) => {
         const script = await transaction.script.findFirst({ where: { id: scriptId, ownerId, channelId } });
@@ -209,6 +211,15 @@ export class CreativeService {
           throw new ConflictException('The script changed while editing; refresh the project and try again');
         }
         const cinematic = episodeShot(script.content, sceneId);
+        if(cinematic?.engine==='layered-2d'&&(!directorEdit||Object.keys(changes).length||shotEngine))throw new BadRequestException('2D cast, timing and speech remain locked. Edit camera, atmosphere or music in the timeline.');
+        if(directorEdit){
+          if(!cinematic||expectedScriptVersion===undefined||shotEngine||Object.keys(changes).length)throw new BadRequestException('Director edits require a current guided shot version and must be saved separately.');
+          if((layeredCamera!==undefined||layeredAtmosphere!==undefined)&&!cinematic.layeredPlan)throw new BadRequestException('Camera and atmospheric controls are for 2D shots.');
+          if(await transaction.productionWorkflow.findFirst({where:{project:{ownerId,channelId,scriptId},status:{in:['ACTIVE','WAITING_APPROVAL','WAITING_MANUAL','WAITING_RENDER']}}}))throw new ConflictException('Stop the production workflow before changing the timeline.');
+        }
+        const visualChange=!!cinematic?.layeredPlan&&((layeredCamera!==undefined&&layeredCamera!==cinematic.layeredPlan.camera)||(layeredAtmosphere!==undefined&&layeredAtmosphere!==(cinematic.layeredPlan.atmosphere??'none')));
+        const updatedLayered=visualChange?LayeredPlanSchema.parse({...cinematic!.layeredPlan,...(layeredCamera!==undefined?{camera:layeredCamera}:{}),...(layeredAtmosphere!==undefined?{atmosphere:layeredAtmosphere}:{})}):undefined;
+        if(directorEdit&&!visualChange&&(musicMood===undefined||musicMood===(cinematic?.musicMood??'auto')))return scene;
         if(shotEngine&&!cinematic)throw new BadRequestException('Still-motion fallback is only available for guided episode shots');
         const currentScene=cinematic?await transaction.scriptScene.findFirst({where:{id:sceneId,scriptId,ownerId,channelId}}):scene;
         if(!currentScene)throw new NotFoundException('Scene not found');
@@ -267,6 +278,8 @@ export class CreativeService {
             ...(episodeShot(previous,id)?{episodeShot:{
               ...episodeShot(previous,id),
               ...(id===sceneId&&shotEngine?{engine:shotEngine}:{}),
+              ...(id===sceneId&&updatedLayered?{layeredPlan:updatedLayered}:{}),
+              ...(id===sceneId&&musicMood!==undefined?{musicMood}:{}),
               ...(id===sceneId&&changes.narration!==undefined&&changes.narration!==currentScene.narration?{speech:changes.narration.trim()?[{speaker:'narrator',text:changes.narration}]:[]}:{}),
             } as unknown as Prisma.InputJsonObject}:{}),
             dialogues: dialogues as Prisma.InputJsonValue, characterIds, backgroundDescription,
@@ -286,6 +299,7 @@ export class CreativeService {
           for(const asset of assets){
             if(!asset.sceneId||!asset.relativePath||!oldRevisions.has(asset.sceneId)||!newRevisions.has(asset.sceneId))continue;
             if(shotEngine&&asset.sceneId===sceneId&&asset.kind==='SCENE_VIDEO')continue;
+            if(visualChange&&asset.sceneId===sceneId&&asset.kind!=='VOICE_AUDIO')continue;
             const metadata=reusedAssetMetadata(asset.metadata,script.version,version,oldRevisions.get(asset.sceneId)!,newRevisions.get(asset.sceneId)!);
             if(metadata)await transaction.mediaAsset.update({where:{id:asset.id},data:{metadata}});
           }

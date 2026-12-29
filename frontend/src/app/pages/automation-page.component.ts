@@ -9,7 +9,7 @@ import { ChannelContextService } from '../channel-context.service';
 
 interface Policy {
   enabled:boolean; nextPublishAt:string; intervalHours:number; leadHours:number; lastError:string|null;
-  config:{ productionMode:string;workflowMode:string;researchPrompt:string;useYoutubeEvidence:boolean;autoUpload:boolean;publishMode:string;madeForKids:boolean|null;syntheticContent:boolean };
+  config:{ productionMode:string;workflowMode:string;researchPrompt:string;useYoutubeEvidence:boolean;autoUpload:boolean;requirePackagingReview?:boolean;autoAudienceSync?:boolean;publishMode:string;madeForKids:boolean|null;syntheticContent:boolean };
 }
 interface Run {
   id:string;plannedDate:string;updatedAt:string;status:string;message:string|null;
@@ -32,8 +32,10 @@ interface AutomationState { policy:Policy|null;runs:Run[] }
       <label>Approval mode<select formControlName="workflowMode"><option value="HYBRID">Hybrid – review checkpoints</option><option value="AUTOMATIC">Automatic – validated assets only</option></select></label></div>
     <label>Research directions<textarea rows="3" formControlName="researchPrompt" maxlength="1500"></textarea></label>
     <label class="check"><input type="checkbox" formControlName="useYoutubeEvidence"> Use current YouTube evidence (requires API key)</label>
+    <label class="check"><input type="checkbox" formControlName="autoAudienceSync"> Refresh own-channel watch reports daily for future research (requires Analytics OAuth access)</label>
     <label class="check"><input type="checkbox" formControlName="autoUpload"> Automatically upload to connected YouTube channel</label>
     @if(form.controls.autoUpload.value){
+      <label class="check"><input type="checkbox" formControlName="requirePackagingReview"> Require final packaging approval before automatic upload</label>
       <div class="fields"><label>Upload visibility<select formControlName="publishMode"><option value="PRIVATE">Private (recommended for first runs)</option><option value="SCHEDULED">Schedule public publishing</option></select></label>
       <label>Audience<select formControlName="audience"><option value="">Choose explicitly</option><option value="yes">Made for kids</option><option value="no">Not made for kids</option></select></label></div>
       <label class="check"><input type="checkbox" formControlName="syntheticContent"> Disclose realistic synthetic content</label>
@@ -61,7 +63,7 @@ export class AutomationPageComponent {
   private readonly http=inject(HttpClient);private readonly fb=inject(FormBuilder);
   readonly state=signal<AutomationState|null>(null);readonly error=signal('');readonly busy=signal(false);
   private generation=0;
-  readonly form=this.fb.nonNullable.group({enabled:[false],nextPublishAt:['',Validators.required],intervalHours:[24,[Validators.min(6),Validators.max(720)]],leadHours:[12,[Validators.min(1),Validators.max(168)]],productionMode:['VISUAL_STORY'],workflowMode:['HYBRID'],researchPrompt:['Find original short visual stories relevant to the channel, with a strong opening and clear payoff.',[Validators.required,Validators.minLength(3)]],useYoutubeEvidence:[false],autoUpload:[false],publishMode:['PRIVATE'],audience:[''],syntheticContent:[true]});
+  readonly form=this.fb.nonNullable.group({enabled:[false],nextPublishAt:['',Validators.required],intervalHours:[24,[Validators.min(6),Validators.max(720)]],leadHours:[12,[Validators.min(1),Validators.max(168)]],productionMode:['VISUAL_STORY'],workflowMode:['HYBRID'],researchPrompt:['Find original short visual stories relevant to the channel, with a strong opening and clear payoff.',[Validators.required,Validators.minLength(3)]],useYoutubeEvidence:[false],autoUpload:[false],requirePackagingReview:[true],autoAudienceSync:[false],publishMode:['PRIVATE'],audience:[''],syntheticContent:[true]});
   constructor(){
     effect(()=>{this.context.channelVersion();const id=this.context.selectedChannelId();this.generation++;this.state.set(null);this.error.set('');this.reset(null);if(id)this.refresh(true);});
     interval(8000).pipe(takeUntilDestroyed()).subscribe(()=>{if(this.context.selectedChannelId()&&!this.busy())this.refresh(false);});
@@ -70,8 +72,8 @@ export class AutomationPageComponent {
   private options(){return {withCredentials:true,headers:new HttpHeaders({'X-CSRF-Token':this.context.csrfToken()})};}
   private dateValue(date:string){const d=new Date(date);return new Date(d.getTime()-d.getTimezoneOffset()*60_000).toISOString().slice(0,16);}
   private reset(p:Policy|null){
-    if(p){const {madeForKids,...config}=p.config;this.form.reset({...config,enabled:p.enabled,nextPublishAt:this.dateValue(p.nextPublishAt),intervalHours:p.intervalHours,leadHours:p.leadHours,audience:madeForKids===null?'':madeForKids?'yes':'no'});}
-    else this.form.reset({enabled:false,nextPublishAt:this.dateValue(new Date(Date.now()+24*3600_000).toISOString()),intervalHours:24,leadHours:12,productionMode:'VISUAL_STORY',workflowMode:'HYBRID',researchPrompt:'Find original short visual stories relevant to the channel, with a strong opening and clear payoff.',useYoutubeEvidence:false,autoUpload:false,publishMode:'PRIVATE',audience:'',syntheticContent:true});
+    if(p){const {madeForKids,...config}=p.config;this.form.reset({...config,requirePackagingReview:config.requirePackagingReview??false,autoAudienceSync:config.autoAudienceSync??false,enabled:p.enabled,nextPublishAt:this.dateValue(p.nextPublishAt),intervalHours:p.intervalHours,leadHours:p.leadHours,audience:madeForKids===null?'':madeForKids?'yes':'no'});}
+    else this.form.reset({enabled:false,nextPublishAt:this.dateValue(new Date(Date.now()+24*3600_000).toISOString()),intervalHours:24,leadHours:12,productionMode:'VISUAL_STORY',workflowMode:'HYBRID',researchPrompt:'Find original short visual stories relevant to the channel, with a strong opening and clear payoff.',useYoutubeEvidence:false,autoUpload:false,requirePackagingReview:true,autoAudienceSync:false,publishMode:'PRIVATE',audience:'',syntheticContent:true});
   }
   private refresh(reset:boolean){const g=this.generation;this.http.get<AutomationState>(this.url(),{withCredentials:true}).subscribe({next:s=>{if(g!==this.generation)return;this.state.set(s);if(reset||!this.form.dirty)this.reset(s.policy);},error:e=>{if(g===this.generation)this.error.set(e.error?.message??'Could not load automation');}});}
   private request(path:string,body:object){const g=this.generation;this.error.set('');this.busy.set(true);this.http.post<AutomationState>(this.url()+path,body,this.options()).pipe(finalize(()=>this.busy.set(false))).subscribe({next:s=>{if(g===this.generation){this.state.set(s);this.reset(s.policy);}},error:e=>{if(g===this.generation)this.error.set(e.error?.message??'Automation action failed');}});}

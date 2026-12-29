@@ -34,6 +34,7 @@ interface RenderProject {
   errorMessage: string | null;
   outputs: RenderOutput[];
   renderJobs: Array<{ id: string; status: string; attempts: number; progress: number; errorMessage: string | null }>;
+  timeline?: Array<{sceneNumber:number;sceneTitle:string;durationSeconds:number;musicMood?:string;musicSource?:string;plannedDurationSeconds?:number;audioDuration?:number;captionTiming?:string;timingWarning?:string;soundCueWarnings?:string[]}>;
   qualityChecks: Array<{ passed: boolean; durationSeconds: number | null; hasVideo: boolean; hasAudio: boolean }>;
 }
 
@@ -42,7 +43,7 @@ interface RenderProject {
   imports: [ReactiveFormsModule, RouterLink],
   template: `
     <div class="page">
-      <header><p>VIDEO PRODUCTION</p><h1>Render Studio</h1><a [routerLink]="['/channels',context.selectedChannelId(),'render-settings']">Channel editing preferences</a></header>
+      <header><p>VIDEO PRODUCTION</p><h1>Render Studio</h1><a [routerLink]="['/channels',context.selectedChannelId(),'render-settings']">Music & editing preferences</a></header>
       @if (selectedProject(); as selected) {
         <p>Project: <a [routerLink]="['/channels',context.selectedChannelId(),'video-projects']" [queryParams]="{ projectId: selected.id }">{{ selected.title }}</a></p>
         @if (!selected.scriptId) { <p>This project has no script to render.</p> }
@@ -119,6 +120,19 @@ interface RenderProject {
                     </a>
                   }
                 </div>
+                @if (musicTimeline(project).length) {
+                  <details class="score-plan"><summary>Background music plan</summary>
+                    @for(shot of musicTimeline(project);track shot.sceneNumber){
+                      <div>{{shot.sceneNumber}}. {{shot.sceneTitle}} · {{shot.durationSeconds}}s · <strong>{{shot.musicMood}}</strong> · {{shot.musicSource}}</div>
+                    }
+                  </details>
+                }
+                @if(project.timeline?.length){<details class="score-plan"><summary>Shot timing, subtitles and sound checks</summary>
+                  @for(shot of project.timeline;track shot.sceneNumber){<div><strong>{{shot.sceneNumber}}. {{shot.sceneTitle}}</strong> · {{shot.durationSeconds}}s
+                    @if(shot.audioDuration!==undefined){<small>Planned {{shot.plannedDurationSeconds??shot.durationSeconds}}s · voice {{shot.audioDuration.toFixed(1)}}s · caption timing {{shot.captionTiming??'estimated'}}</small>}
+                    @if(shot.timingWarning){<small class="error">{{shot.timingWarning}}</small>}
+                    @for(warning of shot.soundCueWarnings??[];track $index){<small class="error">{{warning}}</small>}</div>}
+                </details>}
                 @if (project.qualityChecks[0]; as quality) {
                   <div class="quality">
                     Quality: {{ quality.passed ? 'Passed' : 'Failed' }}
@@ -145,10 +159,12 @@ interface RenderProject {
     .project-heading{display:flex;justify-content:space-between}.project-heading strong,.project-heading small{display:block}
     .project-heading small{color:#738096;margin-top:3px}.project-heading button{border-radius:8px;padding:8px 12px}
     .outputs{display:flex;gap:7px;margin-top:10px}.outputs a{border:1px solid #ddd6fb;border-radius:8px;padding:7px 9px;color:#6258c9;font-size:12px}
+    .score-plan{margin-top:12px;color:#536076;font-size:13px}.score-plan div{padding:6px 0;border-bottom:1px solid #eef0f5}.score-plan summary{cursor:pointer;font-weight:600}
     .quality{margin-top:8px;color:#738096;font-size:11px}.error{color:#c64444}.empty{background:#fff;border:1px solid #e7ebf2;border-radius:10px;padding:18px}
   `],
 })
 export class ProductionPageComponent {
+  musicTimeline(project:RenderProject){return Array.isArray(project.timeline)?project.timeline.filter(shot=>!!shot.musicMood):[];}
   private readonly http = inject(HttpClient);
   private readonly fb = inject(FormBuilder);
   private readonly route = inject(ActivatedRoute);

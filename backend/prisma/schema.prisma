@@ -294,6 +294,7 @@ model ResearchRun {
   status        ResearchRunStatus @default(PENDING)
   modelName     String?           @map("model_name")
   errorMessage  String?           @map("error_message")
+  generationState Json?           @map("generation_state")
   completedAt   DateTime?         @map("completed_at")
   createdAt     DateTime          @default(now()) @map("created_at")
   updatedAt     DateTime          @updatedAt @map("updated_at")
@@ -329,6 +330,7 @@ model ContentIdea {
   title         String
   description   String
   rationale     String
+  researchStrategy Json? @map("research_strategy")
   language      String     @default("en")
   status        IdeaStatus @default(SUGGESTED)
   productionComplexity Int @default(3) @map("production_complexity")
@@ -409,10 +411,12 @@ model VideoProject {
   script     Script?          @relation(fields: [scriptId], references: [id], onDelete: SetNull)
   productionMode ProductionMode @default(NARRATED_STORY) @map("production_mode")
   contextVersion Int          @default(0) @map("context_version")
+  researchStrategy Json? @map("research_strategy")
   automationRun AutomationRun?
   publication ProjectPublication?
   workflows  ProductionWorkflow[]
   episodePlan EpisodePlan?
+  episodeImport EpisodeImport?
   createdAt  DateTime         @default(now()) @map("created_at")
   updatedAt  DateTime         @updatedAt @map("updated_at")
 
@@ -440,6 +444,7 @@ enum WorkflowStageName {
   SCRIPT
   STORYBOARD
   MEDIA
+  CLIPS
   RENDER
   FINAL_RENDER
   SEO
@@ -888,9 +893,13 @@ model ProjectPublication {
   uploadSessionEncrypted String? @map("upload_session_encrypted")
   errorMessage String? @map("error_message")
   thumbnailStatus String? @map("thumbnail_status")
+  thumbnailDesign Json? @map("thumbnail_design")
+  packagingApprovedAt DateTime? @map("packaging_approved_at")
   statistics Json @default("{}")
+  audienceInsights Json @default("{}") @map("audience_insights")
   lastSyncedAt DateTime? @map("last_synced_at")
   lastSyncAttemptAt DateTime? @map("last_sync_attempt_at")
+  lastAudienceSyncAttemptAt DateTime? @map("last_audience_sync_attempt_at")
   remotePublishedAt DateTime? @map("remote_published_at")
   metricSnapshots PublicationMetricSnapshot[]
   createdAt DateTime @default(now()) @map("created_at")
@@ -979,4 +988,44 @@ model EpisodeRevision {
   createdAt DateTime @default(now()) @map("created_at")
   @@id([projectId, revision])
   @@map("episode_revisions")
+}
+
+// Durable file-removal journal: metadata deletion and journal creation commit together.
+model MediaCleanupFile {
+  id              String    @id @default(uuid()) @db.Uuid
+  ownerId         String    @map("owner_id") @db.Uuid
+  channelId       String    @map("channel_id") @db.Uuid
+  relativePath    String    @map("relative_path")
+  byteSize        Float     @map("byte_size")
+  fingerprint     String
+  referenceTokens String[]  @map("reference_tokens")
+  removedAt       DateTime? @map("removed_at")
+  errorMessage    String?   @map("error_message")
+  createdAt       DateTime  @default(now()) @map("created_at")
+  updatedAt       DateTime  @updatedAt @map("updated_at")
+
+  @@unique([relativePath, fingerprint])
+  @@index([ownerId, channelId, removedAt])
+  @@map("media_cleanup_files")
+}
+
+
+// Persistent, one-unit-at-a-time external story preparation.
+model EpisodeImport {
+  projectId String @id @map("project_id") @db.Uuid
+  project VideoProject @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  source Json
+  analysis Json @default("[]")
+  mode String
+  status String @default("QUEUED")
+  step String @default("Importing story")
+  message String?
+  error String?
+  pauseRequested Boolean @default(false) @map("pause_requested")
+  heartbeat DateTime?
+  claimToken String? @map("claim_token") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+  @@index([status, updatedAt])
+  @@map("episode_imports")
 }

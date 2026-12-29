@@ -16,6 +16,15 @@ describe('automation flow',()=>{
     expect(f.workflows.start).toHaveBeenCalledWith('owner','channel','project','AUTOMATIC');
     expect(f.publications.queue).not.toHaveBeenCalled();
   });
+  it('routes a 2D research project to human-reviewed guided production instead of legacy 3D',async()=>{
+    const f=setup();f.project.workflows=[];
+    Object.assign(f.project,{title:'2D story',scriptId:null,channel:{language:'hi-IN',preferredAspectRatio:'16:9',defaultVideoDuration:30,niche:'Horror',settings:{aiPromptConfig:{productionStudio:{visualMode:'layered-2d'}}}}});
+    const episodes={start:jest.fn().mockResolvedValue({})};Object.assign(f.service,{episodes});
+    await f.service['advance']({...run,config:{...config,productionMode:'NARRATED_STORY'}} as any);
+    expect(episodes.start).toHaveBeenCalledWith('owner','channel','project',expect.objectContaining({visualMode:'layered-2d'}));
+    expect(f.workflows.start).not.toHaveBeenCalled();
+    expect(f.publications.queue).not.toHaveBeenCalled();
+  });
   it('does not queue upload until production and SEO are finished',async()=>{
     const f=setup();f.project.workflows=[{status:'WAITING_APPROVAL'}];
     await f.service['advance'](run as any);
@@ -25,6 +34,15 @@ describe('automation flow',()=>{
     const f=setup();await f.service['advance'](run as any);
     expect(f.publications.queue).toHaveBeenCalledWith('owner','channel','project',{madeForKids:false,syntheticContent:true,mode:'PRIVATE'});
     expect(f.prisma.automationRun.update).toHaveBeenCalledWith(expect.objectContaining({data:expect.objectContaining({status:'PUBLISHING'})}));
+  });
+  it('requires explicit packaging approval when configured, and accepts it after review',async()=>{
+    const f=setup();const gated={...config,requirePackagingReview:true};
+    f.prisma.channelAutomation.findUnique.mockResolvedValue({enabled:true,config:gated} as any);
+    await f.service['advance']({...run,config:gated} as any);
+    expect(f.publications.queue).not.toHaveBeenCalled();
+    Object.assign(f.project.publication,{packagingApprovedAt:new Date()});
+    await f.service['advance']({...run,config:gated} as any);
+    expect(f.publications.queue).toHaveBeenCalledWith('owner','channel','project',{madeForKids:false,syntheticContent:true,mode:'PRIVATE'},true);
   });
   it('does not upload when recurrence was disabled or audience changed',async()=>{
     const f=setup();f.prisma.channelAutomation.findUnique.mockResolvedValue({enabled:false,config});

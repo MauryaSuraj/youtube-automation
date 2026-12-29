@@ -145,10 +145,10 @@ other visual stories, after separately validating its local model and graph.
 The .env default remains ComfyUI to avoid silently changing existing workflows.
 Switch providers only for new scripts, not mid-production.
 
-In **Render Studio → Editing preferences**, choose captions,
+In **Render Studio → Music & editing preferences**, choose captions,
 transitions and optional music/cut cues. Put only audio files you own or have
 appropriate rights to use in the local `editing-audio/` directory; this is
-mounted read-only. There is no bundled music. Preview and final render use the
+mounted read-only. There are no third-party bundled tracks. Opt in to [adaptive scoring](AdaptiveMusic.md) for locally synthesized ambient beds or your own licensed per-mood tracks. Preview and final render use the
 same saved editing configuration and check file hashes to detect changes.
 Narrated captions are approximately timed over measured speech duration, not
 word-aligned. Silent visual stories remain silent unless music/cues are selected.

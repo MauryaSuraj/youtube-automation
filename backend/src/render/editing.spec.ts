@@ -14,6 +14,13 @@ describe('editing preferences and real audio mixing',()=>{
    const cues=captionCues('एक दो तीन चार पांच छह सात आठ नौ दस',4);
    expect(cues).toEqual([{text:'एक दो तीन चार पांच छह',start:0,end:2.4},{text:'सात आठ नौ दस',start:2.4,end:4}]);
  });
+ it('prefers Hindi sentence boundaries and preserves every approved word',()=>{
+   const text='अरविंद अकेला था। तभी ट्रेन आई। वह डर गया।';
+   const cues=captionCues(text,5);
+   expect(cues.map(x=>x.text)).toEqual(['अरविंद अकेला था। तभी ट्रेन आई।','वह डर गया।']);
+   expect(cues.map(x=>x.text).join(' ')).toBe(text);
+   expect(cues.at(-1)?.end).toBe(5);
+ });
  const mediaTest=spawnSync('ffmpeg',['-version']).status===0?it:it.skip;
  mediaTest('mixes a real music track and cut cue without changing video duration, and refuses changed tracks',async()=>{
    const root=await fs.mkdtemp(path.join(os.tmpdir(),'creator-mix-'));const prior=process.env.EDITING_AUDIO_PATH;process.env.EDITING_AUDIO_PATH=root;

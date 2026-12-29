@@ -5,6 +5,8 @@ export const AutomationConfigSchema = z.object({
   researchPrompt: z.string().trim().min(3).max(1500),
   useYoutubeEvidence: z.boolean(),
   autoUpload: z.boolean(),
+  requirePackagingReview: z.boolean().optional(),
+  autoAudienceSync: z.boolean().optional(),
   publishMode: z.enum(['PRIVATE','SCHEDULED']),
   madeForKids: z.boolean().nullable(),
   syntheticContent: z.boolean(),

@@ -1,7 +1,9 @@
-import type { CharacterDerivedView } from './character-view';
+import type { CharacterDerivedView, LayeredPoseView } from './character-view';
 
 export interface ImageGenerationRequest {
   prompt: string;
+  layered2d?: boolean;
+  layeredPose?: LayeredPoseView;
   negativePrompt?: string;
   width?: number;
   height?: number;
@@ -10,6 +12,7 @@ export interface ImageGenerationRequest {
   wardrobeReferencePath?:string;
   wardrobeFilename?:string;
   freshReference?:boolean;
+  referenceSubject?:'character'|'environment';
   characterView?: CharacterDerivedView;
   poseFilename?: string;
   requireReference?: boolean;
@@ -29,6 +32,8 @@ export interface VoiceGenerationRequest {
   language: string;
   voiceModelPath?: string;
   speaker?: string;
+  emotion?:string;
+  pace?:string;
 }
 
 export interface VoiceGenerationResult {

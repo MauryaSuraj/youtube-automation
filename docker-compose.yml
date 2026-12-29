@@ -50,16 +50,25 @@ services:
       COMFYUI_EPISODE_REFERENCE_WORKFLOW_PATH: ${COMFYUI_EPISODE_REFERENCE_WORKFLOW_PATH:-/data/comfyui/workflows/episode-reference-img2img.json}
       COMFYUI_CHARACTER_VIEW_WORKFLOW_PATH: ${COMFYUI_CHARACTER_VIEW_WORKFLOW_PATH:-/data/comfyui/workflows/character-view-ipadapter.json}
       COMFYUI_CHARACTER_POSE_WORKFLOW_PATH: ${COMFYUI_CHARACTER_POSE_WORKFLOW_PATH:-/data/comfyui/workflows/character-view-pose.json}
+      CUTOUT_SERVICE_URL: ${CUTOUT_SERVICE_URL-http://cutout:5003}
+      CUTOUT_TIMEOUT_MS: ${CUTOUT_TIMEOUT_MS:-600000}
       EPISODE_ALLOW_PREVIEW_VOICE: ${EPISODE_ALLOW_PREVIEW_VOICE:-false}
       COMFYUI_CHECKPOINT: ${COMFYUI_CHECKPOINT:-}
+      COMFYUI_LAYERED_2D_CHECKPOINT: ${COMFYUI_LAYERED_2D_CHECKPOINT:-arthemy-comics-v07baked.safetensors}
+      COMFYUI_LAYERED_2D_STEPS: ${COMFYUI_LAYERED_2D_STEPS:-28}
       COMFYUI_SAMPLER: ${COMFYUI_SAMPLER:-}
       COMFYUI_STEPS: ${COMFYUI_STEPS:-}
       ESPEAK_EXECUTABLE_PATH: ${ESPEAK_EXECUTABLE_PATH:-espeak-ng}
       ESPEAK_WORDS_PER_MINUTE: ${ESPEAK_WORDS_PER_MINUTE:-150}
       VOICE_PROVIDER: ${VOICE_PROVIDER:-espeak-ng}
+      INDIC_PARLER_HTTP_URL: ${INDIC_PARLER_HTTP_URL:-http://indic-parler:5002}
+      INDIC_PARLER_TIMEOUT_MS: ${INDIC_PARLER_TIMEOUT_MS:-900000}
+      PIPER_TIMEOUT_MS: ${PIPER_TIMEOUT_MS:-180000}
+      VOICE_HTTP_HEALTH_TIMEOUT_MS: ${VOICE_HTTP_HEALTH_TIMEOUT_MS:-10000}
       PIPER_HTTP_URL: ${PIPER_HTTP_URL:-}
       PIPER_EXECUTABLE_PATH: ${PIPER_EXECUTABLE_PATH:-}
       PIPER_VOICE_MODEL_PATH: ${PIPER_VOICE_MODEL_PATH:-}
+      NARRATED_RENDER_ENGINE: ${NARRATED_RENDER_ENGINE:-ffmpeg}
       EDITING_AUDIO_PATH: /data/editing-audio
       MEDIA_STORAGE_PATH: /data/storage
       CORS_ORIGIN: ${CORS_ORIGIN:-http://127.0.0.1:4200,http://localhost:4200}
@@ -80,6 +89,8 @@ services:
         condition: service_healthy
       ollama:
         condition: service_healthy
+      cutout:
+        condition: service_started
     healthcheck:
       test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:3000/api/v1/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
       interval: 15s
@@ -190,6 +201,33 @@ services:
       retries: 5
       start_period: 90s
 
+  indic-parler:
+    build: ./services/indic-parler
+    profiles: ["expressive-voice"]
+    restart: unless-stopped
+    environment:
+      HF_TOKEN: ${HF_TOKEN:-}
+      PARLER_THREADS: ${PARLER_THREADS:-4}
+      INDIC_PARLER_TIMEOUT_MS: ${INDIC_PARLER_TIMEOUT_MS:-900000}
+    volumes:
+      - indic_parler_models:/models
+    networks: [creator-net]
+
+  cutout:
+    build: ./services/cutout
+    restart: unless-stopped
+    environment:
+      CUTOUT_MODEL: ${CUTOUT_MODEL:-u2net}
+      CUTOUT_CPU_THREADS: ${CUTOUT_CPU_THREADS:-2}
+    volumes:
+      - cutout_models:/models
+    networks: [creator-net]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5003/health',timeout=3)"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+
   speech-review:
     build: ./services/speech-review
     profiles: ["speech-review"]
@@ -211,3 +249,5 @@ volumes:
   comfyui_data:
   media_storage:
   whisper_models:
+  indic_parler_models:
+  cutout_models:

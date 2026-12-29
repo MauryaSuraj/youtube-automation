@@ -37,6 +37,20 @@ describe('publication metric sync', () => {
     await expect(f.service.sync('owner','channel','project')).rejects.toThrow('Video not found');
     expect(f.tx.publicationMetricSnapshot.create).not.toHaveBeenCalled();
   });
+  it('claims an automatic report once and preserves prior insights when remote retrieval fails',async()=>{
+    const f=setup();
+    const findFirst=jest.fn().mockResolvedValue({...row,project:{ownerId:'owner',channelId:'channel'}});
+    Object.assign(f.prisma.projectPublication,{findFirst});
+    const audience=jest.fn().mockRejectedValue(new Error('Missing Analytics scope')),saveAudiencePart=jest.fn();
+    Object.assign(f.service,{audience,saveAudiencePart});
+    f.updateMany.mockResolvedValueOnce({count:0});
+    await f.service['syncAudienceIfDue']();
+    expect(audience).not.toHaveBeenCalled();
+    await f.service['syncAudienceIfDue']();
+    expect(audience).toHaveBeenCalledWith('owner','channel','project');
+    expect(saveAudiencePart).toHaveBeenCalledWith('project',video.id,'sync',expect.objectContaining({status:'failed'}));
+    expect(findFirst).toHaveBeenCalledWith(expect.objectContaining({where:expect.objectContaining({status:'PUBLISHED',project:{channel:{status:'ACTIVE',youtubeConnection:{isNot:null},automation:{is:{config:{path:['autoAudienceSync'],equals:true}}}}}})}));
+  });
   it('throttles repeated snapshots to protect storage', async () => {
     const f = setup(); f.tx.publicationMetricSnapshot.findFirst.mockResolvedValue({ observedAt: new Date() });
     await f.service.sync('owner','channel','project');

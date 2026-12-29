@@ -27,7 +27,7 @@ describe('Phase 6 media providers', () => {
     const provider = new ComfyUiImageProvider({} as never);
     const connected = { status: 'healthy' as const };
     const objectInfo = () => ({
-      KSampler: { input: { required: { sampler_name: [['euler', 'heun']] } } },
+      KSampler: { input: { required: { sampler_name: [['euler', 'heun','dpmpp_2m']] } } },
       CheckpointLoaderSimple: { input: { required: { ckpt_name: [['v1-5-pruned-emaonly.safetensors']] } } },
       EmptyLatentImage: {},
       CLIPTextEncode: {},
@@ -43,6 +43,7 @@ describe('Phase 6 media providers', () => {
         COMFYUI_WORKFLOW_PATH: path.resolve(process.cwd(), '..', 'comfyui-workflows', 'scene-image.json'),
       };
       delete process.env.COMFYUI_CHECKPOINT;
+      delete process.env.COMFYUI_LAYERED_2D_CHECKPOINT;
       delete process.env.COMFYUI_SAMPLER;
       delete process.env.COMFYUI_STEPS;
     });
@@ -62,6 +63,20 @@ describe('Phase 6 media providers', () => {
       expect(fetch.mock.calls[0][0]).toContain('/object_info');
     });
 
+    it('checks the illustrated checkpoint independently of cinematic images',async()=>{
+      process.env.COMFYUI_LAYERED_2D_CHECKPOINT='illustration.safetensors';
+      const info=objectInfo();
+      info.CheckpointLoaderSimple.input.required.ckpt_name[0].push('illustration.safetensors');
+      jest.spyOn(global,'fetch').mockImplementation(async()=>new Response(JSON.stringify(info)));
+      await expect(provider.configurationCheck(connected)).resolves.toMatchObject({state:'checks_passed',checkpoint:'v1-5-pruned-emaonly.safetensors'});
+      await expect(provider.configurationCheck(connected,false,undefined,false,false,true)).resolves.toMatchObject({state:'checks_passed',checkpoint:'illustration.safetensors'});
+    });
+    it('blocks the stock checkpoint and does not silently use it for layered generation',async()=>{
+      jest.spyOn(global,'fetch').mockImplementation(async()=>new Response(JSON.stringify(objectInfo())));
+      await expect(provider.configurationCheck(connected,false,undefined,false,false,true)).resolves.toMatchObject({state:'blocked',checkpoint:'arthemy-comics-v07baked.safetensors'});
+      process.env.COMFYUI_LAYERED_2D_CHECKPOINT='v1-5-pruned-emaonly.safetensors';
+      await expect(provider.configurationCheck(connected,false,undefined,false,false,true)).resolves.toMatchObject({state:'blocked',detail:expect.stringContaining('illustration-trained')});
+    });
     it('reports disabled, missing and malformed workflows without contacting ComfyUI', async () => {
       const fetch = jest.spyOn(global, 'fetch');
       process.env.COMFYUI_ENABLED = 'false';

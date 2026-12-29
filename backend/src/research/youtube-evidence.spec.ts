@@ -25,6 +25,23 @@ describe('native YouTube research integration',()=>{
     expect(evidence[1]).toMatchObject({sourceType:'youtube-most-popular',verified:true,metadata:{views:null,likes:null}});
     expect(fetch).toHaveBeenCalledTimes(4);
   });
+  it('searches the niche over a recent window rather than using unrelated regional popular videos',async()=>{
+    process.env.YOUTUBE_API_KEY='offline-fixture';
+    const id='abcdefghijk';
+    const fetch=jest.spyOn(global,'fetch').mockImplementation(async input=>{
+      const url=new URL(String(input));
+      if(url.pathname.endsWith('/search')){
+        expect(url.searchParams.get('q')).toBe('Hindi railway horror');expect(url.searchParams.get('relevanceLanguage')).toBe('hi');
+        expect(url.searchParams.get('type')).toBe('video');expect(url.searchParams.get('publishedAfter')).toBeTruthy();
+        return new Response(JSON.stringify({items:[{id:{videoId:id}}]}));
+      }
+      expect(url.searchParams.get('id')).toBe(id);expect(url.searchParams.get('chart')).toBeNull();
+      return new Response(JSON.stringify({items:[{id,snippet:{title:'Railway mystery'},statistics:{viewCount:'12000'},contentDetails:{duration:'PT10M'}}]}));
+    });
+    const rows=await collectYoutubeEvidence([],'IN',{query:'Hindi railway horror',language:'hi-IN'});
+    expect(rows).toEqual([expect.objectContaining({verified:true,sourceType:'youtube-niche-search',metadata:expect.objectContaining({query:'Hindi railway horror',views:'12000'})})]);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
   it('surfaces quota errors without silently substituting fabricated sources',async()=>{
     process.env.YOUTUBE_API_KEY='offline-fixture';
     jest.spyOn(global,'fetch').mockResolvedValue(new Response('',{status:403}));

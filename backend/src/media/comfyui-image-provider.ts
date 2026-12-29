@@ -1,4 +1,4 @@
-import { CHARACTER_VIEW_SETTINGS, CharacterDerivedView, characterPosePng } from './character-view';
+import { CHARACTER_VIEW_SETTINGS, CharacterDerivedView, LayeredPoseView, characterPosePng } from './character-view';
 import { ConflictException, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
@@ -15,6 +15,7 @@ import { resolveVideoPreset, VideoPreset } from './video-preset';
 import { createHash } from 'node:crypto';
 import { GpuExecutionFinishedError, GpuSchedulerService } from '../redis/gpu-scheduler.service';
 
+export const DEFAULT_LAYERED_CHECKPOINT='arthemy-comics-v07baked.safetensors';
 export interface ComfyUiConfigurationCheck {
   state: 'checks_passed' | 'blocked' | 'unknown';
   detail: string;
@@ -102,8 +103,15 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     }
   }
 
-  private imageWorkflowPath(episodeReference:boolean,view?:CharacterDerivedView,dual=false,fresh=false):string|undefined{
+  private imageWorkflowPath(episodeReference:boolean,view?:CharacterDerivedView,dual=false,fresh=false,layered2d=false,layeredPose?:LayeredPoseView):string|undefined{
     const base=process.env.COMFYUI_WORKFLOW_PATH;
+    if(layered2d){
+      if(!base)return undefined;
+      // Explicit layered graphs; do not reuse a cinematic workflow or silently
+      // drop the pose / approved reference when an asset requires one.
+      const name=layeredPose?(episodeReference?'layered-2d-character-reference.json':'layered-2d-character.json'):'layered-2d-background.json';
+      return path.join(path.dirname(base),name);
+    }
     if(view){
       const pose=CHARACTER_VIEW_SETTINGS[view].pose;
       if(dual)return base?path.join(path.dirname(base),'character-dual-pose.json'):undefined;
@@ -120,17 +128,19 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     characterView?:CharacterDerivedView,
     dual=!!characterView&&characterView!=='front',
     fresh=false,
+    layered2d=false,
+    layeredPose?:LayeredPoseView,
   ): Promise<ComfyUiConfigurationCheck> {
     if ((process.env.COMFYUI_ENABLED ?? 'false').toLowerCase() !== 'true') {
       return { state: 'blocked', detail: 'ComfyUI is disabled' };
     }
-    const workflowPath=this.imageWorkflowPath(episodeReference,characterView,dual,fresh);
+    const workflowPath=this.imageWorkflowPath(episodeReference,characterView,dual,fresh,layered2d,layeredPose);
     if (!workflowPath) return { state: 'blocked', detail: 'COMFYUI_WORKFLOW_PATH is not configured' };
 
     let prepared: ReturnType<ComfyUiImageProvider['prepareWorkflow']>;
     try {
       const raw = await fs.readFile(workflowPath, 'utf8');
-      prepared = this.prepareWorkflow(JSON.parse(raw), { prompt: 'Configuration check',referenceFilename:'reference.png',poseFilename:'pose.png',wardrobeFilename:dual?'wardrobe.png':undefined,requireReference:episodeReference||!!characterView,characterView,freshReference:fresh });
+      prepared = this.prepareWorkflow(JSON.parse(raw), { prompt: 'Configuration check',layered2d,layeredPose,referenceFilename:'reference.png',poseFilename:'pose.png',wardrobeFilename:dual?'wardrobe.png':undefined,requireReference:episodeReference||!!characterView,characterView,freshReference:fresh });
       if(episodeReference&&!prepared.settings.referenceConditioning)throw new Error('Episode reference graph does not connect the image to the sampler');
     } catch (error) {
       return {
@@ -179,7 +189,7 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
       return { ...settings, state: 'unknown', detail: 'ComfyUI did not provide checkpoint or sampler choices' };
     }
     if (!checkpointChoices.includes(settings.checkpoint)) {
-      return { ...settings, state: 'blocked', detail: `Configured checkpoint is not available: ${settings.checkpoint}` };
+      return { ...settings, state: 'blocked', detail: `Configured checkpoint is not available: ${settings.checkpoint}`+(layered2d?'. Run scripts/setup-layered-2d.ps1 or install an SD 1.5 illustration checkpoint and set COMFYUI_LAYERED_2D_CHECKPOINT.':'') };
     }
     if (!samplerChoices.includes(settings.sampler)) {
       return { ...settings, state: 'blocked', detail: `Configured sampler is not available: ${settings.sampler}` };
@@ -289,7 +299,11 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
       throw new ServiceUnavailableException(health.detail ?? 'ComfyUI unavailable');
     }
 
-    const workflowPath = this.imageWorkflowPath(!!request.requireReference, request.characterView,!!request.wardrobeReferencePath,!!request.freshReference);
+    if(request.layered2d){
+      const check=await this.configurationCheck(health,!!request.requireReference,undefined,false,!!request.freshReference,true,request.layeredPose);
+      if(check.state!=='checks_passed')throw new ServiceUnavailableException('Layered 2D generation setup: '+check.detail);
+    }
+    const workflowPath = this.imageWorkflowPath(!!request.requireReference, request.characterView,!!request.wardrobeReferencePath,!!request.freshReference,!!request.layered2d,request.layeredPose);
     if (!workflowPath) {
       throw new ServiceUnavailableException(
         'COMFYUI_WORKFLOW_PATH is required to submit a scene image workflow',
@@ -315,8 +329,8 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
         wardrobeFilename=await this.uploadImage(wardrobe);
       }
       let poseFilename:string|undefined;
-      const pose=request.characterView?CHARACTER_VIEW_SETTINGS[request.characterView].pose:undefined;
-      if(pose)poseFilename=await this.uploadImageBytes(characterPosePng(pose,request.width??448,request.height??672),'.png');
+      const pose=request.layeredPose??(request.characterView?CHARACTER_VIEW_SETTINGS[request.characterView].pose:undefined);
+      if(pose)poseFilename=await this.uploadImageBytes(characterPosePng(pose,request.width??(request.layered2d?512:448),request.height??(request.layered2d?768:672),request.layered2d ? .82 : 1),'.png');
       ({ workflow, settings } = this.prepareWorkflow(JSON.parse(raw), {...request,referenceFilename,poseFilename,wardrobeFilename}));
     } catch (error) {
       throw new ServiceUnavailableException(
@@ -339,6 +353,7 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
       mimeType: 'image/png',
       metadata: {
         promptId: submitted.prompt_id,
+        workflow: path.basename(workflowPath),
         ...settings,
         referenceConditioning: settings.referenceConditioning === true,
       },
@@ -564,7 +579,9 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     if(request.freshReference){
       const adapter=nodes.find(n=>n.type==='IPAdapterAdvanced');
       if(!references.length||encoded||sampler.denoise!==1||!adapter||JSON.stringify(sampler.model)!==JSON.stringify([adapter.id,0])||JSON.stringify(adapter.inputs.image)!==JSON.stringify([references[0].id,0]))throw new Error('Cinematic shot requires a fresh reference adapter graph');
-      Object.assign(adapter.inputs,{weight:.55,end_at:.75});
+      // Empty/object shots use the location as a soft style/layout reference,
+      // not a near-copy of the original establishing image.
+      Object.assign(adapter.inputs,request.referenceSubject==='environment'?{weight:.35,end_at:.55}:{weight:.55,end_at:.75});
     }
     let characterReferenceWeight:number|undefined;
     if(request.characterView){
@@ -605,6 +622,34 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
         poseGuided=true;
       }else if(poses.length)throw new Error('Expression/angle graph must not use a body pose placeholder');
     }
+    if(request.layeredPose){
+      if(!request.layered2d||request.characterView||encoded||sampler.denoise!==1||latentNodes.length!==1)throw new Error('Layered sprites require a dedicated fresh-latent pose workflow');
+      const link=(value:unknown,id:string,index=0)=>Array.isArray(value)&&value.length===2&&value[0]===id&&value[1]===index;
+      const poses=nodes.filter(n=>n.type==='LoadImage'&&n.inputs.image==='{{pose_image}}');
+      const control=nodes.find(n=>n.type==='ControlNetApplyAdvanced'),loader=nodes.find(n=>n.type==='ControlNetLoader');
+      const positive=nodes.find(n=>n.type==='CLIPTextEncode'&&n.inputs.text==='{{prompt}}'),negative=nodes.find(n=>n.type==='CLIPTextEncode'&&n.inputs.text==='{{negative_prompt}}');
+      const checkpoint=nodes.find(n=>n.type==='CheckpointLoaderSimple');
+      if(poses.length!==1||!request.poseFilename||!loader||!control||!positive||!negative||!checkpoint||
+        !link(sampler.latent_image,latentNodes[0].id)||!link(control.inputs.control_net,loader.id)||!link(control.inputs.image,poses[0].id)||
+        !link(control.inputs.positive,positive.id)||!link(control.inputs.negative,negative.id)||
+        !link(sampler.positive,control.id)||!link(sampler.negative,control.id,1)){
+        throw new Error('Layered full-body pose guide must be connected through ControlNet to both sampler conditionings');
+      }
+      if(request.requireReference){
+        const adapter=nodes.find(n=>n.type==='IPAdapterAdvanced');
+        const adapterLoader=nodes.find(n=>n.type==='IPAdapterModelLoader');
+        const vision=nodes.find(n=>n.type==='CLIPVisionLoader');
+        if(references.length!==1||!adapter||!adapterLoader||!vision||!link(sampler.model,adapter.id)||!link(adapter.inputs.model,checkpoint.id)||!link(adapter.inputs.image,references[0].id)||!link(adapter.inputs.ipadapter,adapterLoader.id)||!link(adapter.inputs.clip_vision,vision.id))throw new Error('Layered variant requires both the approved identity adapter and a connected body pose');
+        Object.assign(adapter.inputs,{weight:.65,end_at:.78});
+      }else if(references.length||!link(sampler.model,checkpoint.id)){
+        throw new Error('Initial layered sprite must use the illustration checkpoint and an independent pose, not an existing portrait');
+      }
+      poses[0].inputs.image=request.poseFilename;
+      Object.assign(control.inputs,{strength:.95,start_percent:0,end_percent:.85});
+      poseGuided=true;
+    }else if(request.layered2d&&(request.requireReference||references.length||nodes.some(n=>n.type==='LoadImage'&&n.inputs.image==='{{pose_image}}'))){
+      throw new Error('Layered character references require a body pose; use the dedicated character graph');
+    }
     const checkpoint = one('CheckpointLoaderSimple');
     const positive = nodes.filter((node) => node.type === 'CLIPTextEncode' && node.inputs.text === '{{prompt}}');
     const negative = nodes.filter((node) => node.type === 'CLIPTextEncode' && node.inputs.text === '{{negative_prompt}}');
@@ -613,10 +658,14 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     negative[0].inputs.text = request.negativePrompt ?? '';
     const width = request.width ?? 768;
     const height = request.height ?? 432;
-    const steps = process.env.COMFYUI_STEPS ? Number(process.env.COMFYUI_STEPS) : sampler.steps;
+    const stepOverride=request.layered2d?process.env.COMFYUI_LAYERED_2D_STEPS:process.env.COMFYUI_STEPS;
+    const steps = stepOverride?.trim() ? Number(stepOverride) : sampler.steps;
     const seed = request.seed ?? randomInt(0, 2 ** 48 - 1);
-    const samplerName = process.env.COMFYUI_SAMPLER?.trim() || sampler.sampler_name;
-    const checkpointName = process.env.COMFYUI_CHECKPOINT?.trim() || checkpoint.ckpt_name;
+    const samplerName = (request.layered2d?undefined:process.env.COMFYUI_SAMPLER?.trim()) || sampler.sampler_name;
+    const checkpointName = request.layered2d
+      ?process.env.COMFYUI_LAYERED_2D_CHECKPOINT?.trim()||DEFAULT_LAYERED_CHECKPOINT
+      :process.env.COMFYUI_CHECKPOINT?.trim()||checkpoint.ckpt_name;
+    if(request.layered2d&&checkpointName==='v1-5-pruned-emaonly.safetensors')throw new Error('Select an illustration-trained SD 1.5 checkpoint for Layered 2D; the stock checkpoint is not supported for this art direction');
     if (!Number.isInteger(width) || !Number.isInteger(height) || width < 64 || height < 64 ||
         width > 4096 || height > 4096 || width % 8 !== 0 || height % 8 !== 0 ||
         typeof steps !== 'number' || !Number.isInteger(steps) || steps < 1 || steps > 200 ||
@@ -630,7 +679,7 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
     checkpoint.ckpt_name = checkpointName;
     return {
       workflow,
-      settings: { width, height, seed, steps, sampler: samplerName, checkpoint: checkpointName, referenceConditioning:references.length===1, referenceMethod:encoded?'img2img':references.length?'adapter':'none',...(request.characterView?{characterView:request.characterView,poseGuided,wardrobeConditioned,characterReferenceWeight:characterReferenceWeight!}: {}) },
+      settings: { width, height, seed, steps, sampler: samplerName, checkpoint: checkpointName, referenceConditioning:references.length===1, referenceMethod:encoded?'img2img':references.length?'adapter':'none',...(request.characterView?{characterView:request.characterView,poseGuided,wardrobeConditioned,characterReferenceWeight:characterReferenceWeight!}: {}),...(request.layeredPose?{layeredPose:request.layeredPose,poseGuided}: {}) },
       nodeTypes: [...new Set(nodes.map((node) => node.type))],
     };
   }
