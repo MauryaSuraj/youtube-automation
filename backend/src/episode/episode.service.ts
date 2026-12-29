@@ -8,7 +8,7 @@ import { generateStoryboard } from './storyboard-generator';
 import { generateEpisodeStory,generateEpisodeManuscriptScene } from './story-generator';
 import { characterFields, parseCharacterProfile, requireCompleteSheet, assetMeta } from '../creative/character-sheet';
 import { assignSpeech, VoiceModel } from './speech';
-import { storyAssets,manuscriptSpeech,screenplaySpeech,projectManuscript,nameKey } from './manuscript';
+import { storyAssets,manuscriptSpeech,screenplaySpeech,projectManuscript,nameKey,characterAssetIssue } from './manuscript';
 import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { CutoutInvalidError, CutoutServiceUnavailableError, prepareCutout, validateCutout } from './cutout-preparation';
 import { EpisodePlan, Prisma } from '@prisma/client';
@@ -219,10 +219,10 @@ export class EpisodeService {
     let schema:z.ZodType<unknown>=StageSchemas[stage] as z.ZodType<unknown>;
     let instruction:string,context:unknown;
     if(stage==='characters'){
-      instruction='Identify all distinct speaking and relevant recurring characters in the story. Use CHAR001 etc. Describe visually distinct fixed appearances, clothing, voice, personality, poses and emotions. Do not add characters without a narrative reason. Visual descriptions in English. For Hindi, choose a distinct voiceModel per speaking character from the selected provider choices, when available.';
+      instruction='Identify all distinct speaking and relevant recurring characters in the story. Use CHAR001 etc. Describe visually distinct fixed appearances, clothing, voice, personality, poses and emotions. Only people, animals or visibly embodied acting beings belong in the cast. Never convert doors, walls, furniture, props, places or environmental effects into people. Preserve explicit story roles, time period and clothing. Do not add characters without a narrative reason. Visual descriptions in English. For Hindi, choose a distinct voiceModel per speaking character from the selected provider choices, when available.';
       const story=content.story!;
       if(story.scenes.some(s=>s.assets)){
-        instruction+=' Extract every named character and visually important entity from the approved inventory, using their EXACT names (including Devanagari names). Lock age, proportions, face, hair, outfit, shoes and accessories for clean 2D front/back/profile and close-up references. Entity designs belong in the cast when visually depicted. Do not create unrelated characters.';
+        instruction+=' Extract every named character and visibly embodied supernatural being from the approved inventory, using their EXACT names (including Devanagari names). Lock age, proportions, face, hair, outfit, shoes and accessories for clean 2D front/back/profile and close-up references. Inanimate haunted objects belong in location props or detail shots; do not cast them as human figures. Do not create unrelated characters.';
         context={brief,plot:story.scenes.map(({id,title,event})=>({id,title,event:event.slice(0,180)})),assetInventory:storyAssets(story)};
       }else context={brief,story};
       schema=z.object({items:StageSchemas.characters});
@@ -370,6 +370,11 @@ export class EpisodeService {
     if(createHash('sha256').update(buffer).digest('hex')!==ref.sha256)throw new ConflictException('Source background changed; review it again');
     return this.storeReference(plan,key,buffer);
   }
+  private requireCharacterAsset(content:Content,key:string){
+    const c=content.characters?.find(x=>x.id===key.split(':')[1]);
+    const issue=c&&characterAssetIssue(c.name,content.story);
+    if(issue)throw new BadRequestException(issue);
+  }
   private referenceEntity(content:Content,key:string,layered=false){
     const [kind,id,view,...extra]=key.split(':');
     if(extra.length||(view&&(kind!=='character'||!SpriteViewSchema.safeParse(view).success||view==='base')))throw new BadRequestException('Unknown character sprite view');
@@ -378,7 +383,7 @@ export class EpisodeService {
       if(c){
         const directions:Record<string,string>={fear:'frightened facial expression, standing',anger:'angry facial expression, standing',profile:'strict side profile, standing',back:'full rear view facing away',seated:'seated in neutral position',speaking:'same neutral standing pose and framing as base, mouth slightly open while speaking, no other change',blink:'exactly the same standing pose and framing as base, both eyes gently closed for a blink, no other change'};
         if(layered){
-          const details=[c.age,c.appearance,c.clothing,c.hairstyle,c.skinTone].map(v=>v.replace(/\b(?:photo[- ]?realistic|photorealism|photograph(?:ic|y)?|head[- ]and[- ]shoulders|headshot|close[- ]?up|half[- ]body|portrait|pencil sketch|charcoal drawing|graphite drawing|3d render|cgi|studio portrait|studio lighting|background|watermark)\b/gi,'').replace(/ {2,}/g,' ').trim()).filter(Boolean);
+          const details=[c.age,c.appearance,c.clothing,c.hairstyle,c.skinTone,c.role].map(v=>v.replace(/\b(?:photo[- ]?realistic|photorealism|photograph(?:ic|y)?|head[- ]and[- ]shoulders|headshot|close[- ]?up|half[- ]body|portrait|pencil sketch|charcoal drawing|graphite drawing|3d render|cgi|studio portrait|studio lighting|background|watermark)\b/gi,'').replace(/ {2,}/g,' ').trim()).filter(Boolean);
           // Retain the age, facial features, clothes and hairstyle; do not let
           // portrait-oriented descriptions imported from prior stories instruct framing.
           return {prompt:[directions[view??'']??'neutral standing pose',...details].join(', ').slice(0,2000)};
@@ -423,7 +428,9 @@ export class EpisodeService {
     const {revision}=parse(z.object({revision:revisionSchema}).strict(),body);
     const {plan}=await this.plan(ownerId,channelId,projectId);this.writable(plan,revision);
     const brief=parse(BriefSchema,plan.brief),layered=brief.visualMode==='layered-2d',character=key.startsWith('character:');
-    const entity=this.referenceEntity(parse(ContentSchema,plan.content),key,layered);
+    const content=parse(ContentSchema,plan.content);
+    if(character)this.requireCharacterAsset(content,key);
+    const entity=this.referenceEntity(content,key,layered);
     const parts=key.split(':'),variant=parts[2];
     if(variant&&!layered)throw new BadRequestException('Sprite variations are available only for layered episodes');
     let conditioning:{characterReferencePaths:string[];requireReference:true;freshReference:true;referenceSubject:'character'}|undefined;
@@ -439,10 +446,10 @@ export class EpisodeService {
     // CLIP prompt; character and location identity come from the structured bible.
     const pose:LayeredPoseView|undefined=layered&&character?(variant==='back'?'back':variant==='seated'?'pose':variant==='profile'?'side-full':'front'):undefined;
     const layeredPrompt=character
-      ? '(colored 2D graphic novel animated film:1.35), (full body, entire figure head to toe, shoes visible:1.35), one person, clean bold dark outlines, flat color fills, cel shading, solid bright green studio backdrop, clear space around the figure. '+entity.prompt
+      ? '(full body, entire figure head to toe, shoes visible:1.4), (plain solid bright green studio backdrop:1.35), centered single character, generous blank space above head and below feet, mature colored 2D graphic novel animated film, realistic proportions, bold ink contours, matte flat natural colors, cel shading. '+entity.prompt
       : 'Wide establishing background for a colored 2D graphic novel animated film, detailed digitally painted architecture and vegetation, clean dark contour lines, rich natural colors, cinematic light and shadow, depth through foreground middle ground and far background, no people. '+entity.prompt;
     const result=await this.images.generate({...conditioning,layered2d:layered,...(pose?{layeredPose:pose}:{}),prompt:layered?layeredPrompt:entity.prompt+', '+brief.style,
-      negativePrompt:'deformed face, overlapping faces, duplicate characters, malformed limbs, watermark, text'+(layered?', pencil sketch, graphite, charcoal drawing, monochrome, sepia, line art without color, vintage engraving, colored pencil, photorealistic, 3D render, CGI, plastic skin, chibi, rough doodle'+(character?', headshot, portrait, close-up, cropped body, cut off feet, missing legs, half body, bust, green clothing, room, furniture, landscape, gradient background, cast shadow, character sheet, split panels':''):''),width:layered&&!character? (brief.aspectRatio==='16:9'?768:448):layered?512:768,height:layered&&!character?(brief.aspectRatio==='16:9'?448:768):768});
+      negativePrompt:'deformed face, overlapping faces, duplicate characters, malformed limbs, watermark, text'+(layered?', pencil sketch, graphite, charcoal drawing, monochrome, sepia, line art without color, vintage engraving, colored pencil, photorealistic, 3D render, CGI, plastic skin, chibi, rough doodle'+(character?', headshot, portrait, close-up, cropped body, cut off feet, missing legs, half body, bust, green clothing, room, furniture, landscape, gradient background, sky, clouds, decorative background, aura, glow, neon, rim light, cast shadow, character sheet, split panels, oversized anime eyes, superhero costume':''):''),width:layered&&!character? (brief.aspectRatio==='16:9'?768:448):layered?512:768,height:layered&&!character?(brief.aspectRatio==='16:9'?448:768):768});
     // The provider owns GPU scheduling; retain only the validated reference copy.
     const filename=await resolveStorageFile(storageRoot(),result.relativePath);
     try{
@@ -466,6 +473,7 @@ export class EpisodeService {
     const {plan}=await this.plan(ownerId,channelId,projectId);this.writable(plan,revision);
     this.referenceEntity(parse(ContentSchema,plan.content),key);
     if(!key.startsWith('character:')||parse(BriefSchema,plan.brief).visualMode!=='layered-2d')throw new BadRequestException('Cutout preparation is only available for layered 2D character references.');
+    this.requireCharacterAsset(parse(ContentSchema,plan.content),key);
     const ref=parse(ReferenceSchema,plan.references)[key];
     if(!ref)throw new NotFoundException('Generate or upload a reference first');
     if(ref.approved)throw new ConflictException('Revoke approval before replacing a reviewed character reference.');
@@ -489,7 +497,9 @@ export class EpisodeService {
     this.referenceEntity(parse(ContentSchema,plan.content),key);
     const refs=parse(ReferenceSchema,plan.references);
     if(!refs[key])throw new NotFoundException('Generate or upload a reference first');
+    if(approved&&key.startsWith('character:'))this.requireCharacterAsset(parse(ContentSchema,plan.content),key);
     if(approved&&key.startsWith('character:')&&parse(BriefSchema,plan.brief).visualMode==='layered-2d'){
+      if(refs[key].cutoutIssue)throw new BadRequestException('Resolve the cutout issue before approving this image. Prepare the cutout again or replace it.');
       const source=await resolveStorageFile(storageRoot(),refs[key].path);
       if(createHash('sha256').update(await fs.readFile(source)).digest('hex')!==refs[key].sha256)throw new ConflictException('Reference changed on disk; upload again');
       try{await validateCutout(source)}

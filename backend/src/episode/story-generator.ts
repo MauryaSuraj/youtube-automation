@@ -3,7 +3,7 @@ import { BadRequestException } from '@nestjs/common';
 import { z } from 'zod';
 import { TextGenerationRequest, TextGenerationResult } from '../ai/text-generation-provider.interface';
 import { Brief, StorySchema, validateStage } from './episode.schema';
-import { ManuscriptSchema,SceneAssetsSchema,nameKey,wordCount } from './manuscript';
+import { ManuscriptSchema,SceneAssetsSchema,nameKey,wordCount,classifySceneAssets } from './manuscript';
 
 type Story = z.infer<typeof StorySchema>;
 type Writer = { generate(request: TextGenerationRequest): Promise<TextGenerationResult> };
@@ -194,7 +194,7 @@ export async function generateEpisodeManuscriptScene(writer:Writer,request:Story
       const earlierNames=[...new Set(scenes.slice(0,i).flatMap(s=>[...(s.assets?.characters??[]),...(s.assets?.entities??[])].map(a=>a.name)))];
       const previous=scenes[i-1];
       const value=await draft(writer,request,'full manuscript '+target.id,schema,
-        'Write the FINISHED spoken story passage for exactly this plot scene, not a synopsis, outline or visual prompt. Target '+Math.round(target.durationSeconds*2.0)+' spoken words (minimum '+min+', maximum '+max+'). Render vivid concrete actions, sensory details, natural dialogue, a new question or payoff, and cause and effect. Use chronological alternating narrator and character dialogue entries, speaker "narrator" for narration, exact stable character names otherwise. Text fields are only words actually spoken, no directions or stage labels. Start the first scene with the strongest disturbing hook before background. In horror, escalate from believable to disturbing, delay the truth, then deliver the approved clues/twist and memorable final line. Use the established ending only at the right time. No padding, repetitive scares, or new unrelated characters. Give asset notes ONLY for visually important named characters, distinct locations, important objects and supernatural entities actually in this passage; use exact recurring names, including every dialogue speaker. Short asset descriptions in English. Return the entire passage in order.',
+        'Write the FINISHED spoken story passage for exactly this plot scene, not a synopsis, outline or visual prompt. Target '+Math.round(target.durationSeconds*2.0)+' spoken words (minimum '+min+', maximum '+max+'). Render vivid concrete actions, sensory details, natural dialogue, a new question or payoff, and cause and effect. Use chronological alternating narrator and character dialogue entries, speaker "narrator" for narration, exact stable character names otherwise. Text fields are only words actually spoken, no directions or stage labels. Start the first scene with the strongest disturbing hook before background. In horror, escalate from believable to disturbing, delay the truth, then deliver the approved clues/twist and memorable final line. Use the established ending only at the right time. No padding, repetitive scares, or new unrelated characters. Give asset notes ONLY for visually important named characters, distinct locations, important objects and supernatural entities actually in this passage; use exact recurring names, including every dialogue speaker. Doors, walls, furniture, haunted objects and environmental phenomena belong in objects/locations, not characters/entities. Entities must be distinct visible beings. Short asset descriptions in English. Return the entire passage in order.',
         {foundation,scene:{id:target.id,title:target.title,event:target.event,purpose:target.purpose,emotion:target.emotion,durationSeconds:target.durationSeconds},previous:previous?{event:previous.event,lastSpoken:previous.manuscript?.slice(-2)}:null,nextBeat:scenes[i+1]?.event??null,knownNames:earlierNames},
         Math.min(4200,Math.max(1500,Math.ceil(target.durationSeconds*19)+650)),v=>{
           if(v.id!==target.id)throw new Error('Wrong manuscript scene ID');
@@ -204,7 +204,7 @@ export async function generateEpisodeManuscriptScene(writer:Writer,request:Story
           const names=new Set([...v.assets.characters,...v.assets.entities].map(a=>nameKey(a.name)));
           if(v.manuscript.some(p=>nameKey(p.speaker)!=='narrator'&&!names.has(nameKey(p.speaker))))throw new Error('List every dialogue speaker with the exact name in scene asset notes');
         });
-  return {...target,manuscript:value.manuscript,assets:value.assets};
+  return {...target,manuscript:value.manuscript,assets:classifySceneAssets(value.assets,value.manuscript)};
 }
 
 class StoryDraftValidationError extends BadRequestException {}

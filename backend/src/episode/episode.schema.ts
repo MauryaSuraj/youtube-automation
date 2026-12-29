@@ -5,7 +5,7 @@ import { MusicMoodSchema } from '../render/adaptive-music';
 import { VisualModeSchema,AtmosphereSchema,LayerLayoutsSchema,defaultLayouts,validateLayouts } from './layered-shot';
 import { StudioVoiceSchema,EmotionSchema,PaceSchema } from './voice-direction';
 import { VoiceModelSchema, assignSpeech } from './speech';
-import { ManuscriptSchema,SceneAssetsSchema,manuscriptSpeech,screenplaySpeech,projectManuscript,wordCount } from './manuscript';
+import { ManuscriptSchema,SceneAssetsSchema,manuscriptSpeech,screenplaySpeech,projectManuscript,wordCount,characterAssetIssue } from './manuscript';
 
 const text = (max = 2000) => z.string().trim().min(1).max(max);
 const list = (max = 30) => z.array(text()).max(max);
@@ -85,6 +85,7 @@ export function validateStage(stage: Stage, content: Content, brief: Brief, comp
   }
   if(stage==='characters'){
     unique((content.characters??[]).map(x=>x.id),'character IDs');
+    for(const c of content.characters??[]){const issue=characterAssetIssue(c.name,story);if(issue)throw new Error(issue);}
     if(complete&&story?.scenes.some(s=>s.manuscript))for(const scene of story.scenes)if(scene.manuscript)manuscriptSpeech(scene.manuscript,content.characters??[]);
     if(brief.voice?.provider==='indic-parler'&&(content.characters??[]).some(c=>!c.voiceModel?.startsWith('parler-')))throw new Error('Select an Indic Parler voice for every character.');
     if(brief.voice?.provider==='piper'&&(content.characters??[]).some(c=>c.voiceModel?.startsWith('parler-')))throw new Error('Select a Piper voice for every character.');

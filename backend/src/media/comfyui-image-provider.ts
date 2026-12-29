@@ -330,7 +330,7 @@ export class ComfyUiImageProvider implements ImageGenerationProvider {
       }
       let poseFilename:string|undefined;
       const pose=request.layeredPose??(request.characterView?CHARACTER_VIEW_SETTINGS[request.characterView].pose:undefined);
-      if(pose)poseFilename=await this.uploadImageBytes(characterPosePng(pose,request.width??(request.layered2d?512:448),request.height??(request.layered2d?768:672)),'.png');
+      if(pose)poseFilename=await this.uploadImageBytes(characterPosePng(pose,request.width??(request.layered2d?512:448),request.height??(request.layered2d?768:672),request.layered2d ? .82 : 1),'.png');
       ({ workflow, settings } = this.prepareWorkflow(JSON.parse(raw), {...request,referenceFilename,poseFilename,wardrobeFilename}));
     } catch (error) {
       throw new ServiceUnavailableException(

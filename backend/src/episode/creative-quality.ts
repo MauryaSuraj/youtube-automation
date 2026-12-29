@@ -1,7 +1,7 @@
 import type { Brief, Content, Stage } from './episode.schema';
 import type { TextGenerationRequest, TextGenerationResult } from '../ai/text-generation-provider.interface';
 import { z } from 'zod';
-import { screenplaySpeech } from './manuscript';
+import { screenplaySpeech,characterAssetIssue } from './manuscript';
 
 export type CreativeIssue={stage:Stage;severity:'blocker'|'warning';location:string;message:string};
 const words=(value:string)=>value.normalize('NFC').trim().split(/\s+/u).filter(Boolean);
@@ -38,6 +38,7 @@ export function creativeIssues(content:Content,brief:Brief,stage?:Stage):Creativ
       if(brief.durationSeconds>60&&story.scenes.length===1)add('story','warning','Plot','A long episode has only one event. Break it into setup, escalation and resolution.');
     }
   }
+  if(!stage||stage==='characters')for(const c of content.characters??[]){const issue=characterAssetIssue(c.name,content.story);if(issue)add('characters','blocker',c.id,issue);}
   if(!stage||stage==='screenplay'){
     const scenes=content.screenplay??[];
     duplicate('screenplay',scenes.map(s=>({id:s.sceneId,text:s.narration})),'Narration');

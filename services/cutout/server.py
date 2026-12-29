@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageChops, UnidentifiedImageError
+from PIL import Image, ImageChops, ImageFilter, UnidentifiedImageError
 
 MODELS = {
     "u2net": ("60024c5c889badc19c04ad937298a77b", 200 * 1024 * 1024),
@@ -93,6 +93,33 @@ def decode(body):
         raise BadImage("Cannot decode the reference image.") from error
 
 
+def refine_matte(image, predicted):
+    """Suppress low-confidence background leakage and gently decontaminate
+    partially transparent edges using nearby opaque subject colors.
+    Do not recolor opaque blue/green clothing or restore original alpha.
+    Keep the canvas and the model's main silhouette unchanged."""
+    alpha = predicted.point(lambda a: max(0, min(255, round((a - 24) * 255 / (232 - 24)))))
+    result = image.copy()
+    if image.width * image.height <= 2048 * 2048:
+        core = alpha.point(lambda a: 255 if a == 255 else 0)
+        core = ImageChops.multiply(core, image.getchannel("A"))
+        weight = np.asarray(core.filter(ImageFilter.GaussianBlur(2)), dtype=np.float32)
+        matte = np.asarray(alpha, dtype=np.float32)
+        edge = (matte > 0) & (matte < 255) & (weight >= 8)
+        if edge.any():
+            fraction = (1 - matte[edge] / 255) * .85
+            channels = []
+            for channel in image.convert("RGB").split():
+                pixels = np.array(channel)
+                nearby = np.asarray(ImageChops.multiply(channel, core).filter(ImageFilter.GaussianBlur(2)), dtype=np.float32)
+                foreground = np.clip(nearby[edge] * 255 / weight[edge], 0, 255)
+                pixels[edge] = np.rint(pixels[edge] * (1 - fraction) + foreground * fraction).astype(np.uint8)
+                channels.append(Image.fromarray(pixels))
+            result = Image.merge("RGB", channels).convert("RGBA")
+    alpha = ImageChops.multiply(alpha, image.getchannel("A"))
+    result.putalpha(alpha)
+    return result
+
 def segment(image, session):
     # Normalize RGB to the model's 320x320 ImageNet-normalized tensor.
     sample = np.asarray(image.convert("RGB").resize((320, 320), Image.Resampling.LANCZOS), dtype=np.float32)
@@ -109,7 +136,8 @@ def segment(image, session):
         raise BadImage("AI could not confidently separate a subject from this background.")
     mask = np.clip((prediction - low) / (high - low) * 255, 0, 255).astype(np.uint8)
     alpha = Image.fromarray(mask).resize(image.size, Image.Resampling.LANCZOS)
-    alpha = ImageChops.multiply(alpha, image.getchannel("A"))
+    result = refine_matte(image, alpha)
+    alpha = result.getchannel("A")
     # Use the same visibility bounds as the compositor; also require a substantial opaque core.
     histogram = alpha.histogram()
     pixels = image.width * image.height
@@ -118,8 +146,6 @@ def segment(image, session):
     box = alpha.point(lambda v: 255 if v >= 128 else 0).getbbox()
     if not box or box[0] == 0 or box[1] == 0 or box[2] == image.width or box[3] == image.height:
         raise BadImage("The foreground is clipped by an image edge. Regenerate with space around the full body.")
-    result = image.copy()
-    result.putalpha(alpha)
     return result
 
 

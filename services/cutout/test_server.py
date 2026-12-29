@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import numpy as np
 from PIL import Image, ImageDraw
 
-from server import BadImage, decode, segment
+from server import BadImage, decode, segment, refine_matte
 
 
 class FakeSession:
@@ -50,6 +50,18 @@ class CutoutTests(unittest.TestCase):
             segment(self.image, FakeSession(self.mask))
         with self.assertRaises(BadImage):
             segment(Image.new("RGBA", self.image.size, "white"), FakeSession(self.mask))
+
+    def test_matte_refinement_removes_low_confidence_noise_without_recoloring_core(self):
+        image = Image.new("RGBA", (32, 32), (50, 235, 245, 255))
+        ImageDraw.Draw(image).rectangle((8, 8, 23, 23), fill=(20, 80, 150, 255))
+        alpha = Image.new("L", image.size, 8)
+        ImageDraw.Draw(alpha).rectangle((7, 7, 24, 24), fill=100)
+        ImageDraw.Draw(alpha).rectangle((8, 8, 23, 23), fill=250)
+        output = refine_matte(image, alpha)
+        self.assertEqual(output.getpixel((0, 0))[3], 0)
+        self.assertEqual(output.getpixel((15, 15)), (20, 80, 150, 255))
+        self.assertLess(output.getpixel((7, 15))[1], image.getpixel((7, 15))[1])
+        self.assertTrue(0 < output.getpixel((7, 15))[3] < 255)
 
     def test_invalid_image_rejected(self):
         with self.assertRaises(BadImage):

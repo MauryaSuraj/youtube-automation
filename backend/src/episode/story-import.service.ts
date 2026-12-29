@@ -12,7 +12,7 @@ import { StudioVoiceSchema } from './voice-direction';
 import { spriteReferenceKey } from './layered-shot';
 import { extractStoryFiles, type Upload } from './story-import-extractor';
 import { ImportOptionsSchema, SourceSchema, splitManuscript, validatePackage } from './story-import-source';
-import { nameKey, storyAssets } from './manuscript';
+import { nameKey, storyAssets, characterAssetIssue, classifySceneAssets } from './manuscript';
 import { analyzeSegment, assembleStory, planImportedAsset, type Notes } from './story-import-planning';
 const json=(x:unknown)=>x as Prisma.InputJsonValue;
 const publicFields={projectId:true,status:true,mode:true,step:true,message:true,error:true,pauseRequested:true,updatedAt:true,heartbeat:true} as const;
@@ -130,6 +130,8 @@ export class StoryImportService implements OnModuleInit,OnModuleDestroy {
       await this.episodes.save(owner,channel,p,'story',{revision:plan.revision,data:story});
       return queued('Story imported','Original spoken text preserved. Preparing the production plan.');
     }
+    const badCast=content.characters?.map(c=>characterAssetIssue(c.name,content.story)).filter(Boolean)??[];
+    if(badCast.length)return review('characters',badCast.join(' '));
     for(const stage of STAGES){
       if(plan.approvedStages.includes(stage))continue;
       await mark('Preparing '+stage);
@@ -150,7 +152,7 @@ export class StoryImportService implements OnModuleInit,OnModuleDestroy {
           while(existing.some(x=>x.id===prefix+String(index).padStart(3,'0')))index++;
           await mark('Preparing '+stage+': '+asset.name);
           const model=await this.models.resolve('script',channel);
-          const context=content.story.scenes.filter(s=>s.assets&&[...s.assets.characters,...s.assets.entities,...s.assets.locations].some(a=>nameKey(a.name)===nameKey(asset.name))).slice(0,5).map(s=>({event:s.event,objects:s.assets?.objects}));
+          const context=content.story.scenes.filter(s=>s.assets&&[...s.assets.characters,...s.assets.entities,...s.assets.locations].some(a=>nameKey(a.name)===nameKey(asset.name))).slice(0,5).map(s=>({event:s.event,objects:s.assets?classifySceneAssets(s.assets,s.manuscript).objects:[]}));
           const profile=await planImportedAsset(this.writer,model,stage,asset,prefix+String(index).padStart(3,'0'),brief.style,context);
           await this.episodes.save(owner,channel,p,stage,{revision:plan.revision,data:[...existing,profile]});
           return queued(stage,'Saved '+asset.name+' ('+(existing.length+1)+' of '+assets.length+').');

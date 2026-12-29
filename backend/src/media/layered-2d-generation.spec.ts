@@ -53,7 +53,7 @@ describe('layered 2D generation setup and pose conditioning',()=>{
   it('uploads a real head-to-toe guide and submits the dedicated illustrated workflow',async()=>{
     const root=await fs.mkdtemp(path.join(tmpdir(),'layered-pose-'));
     process.env.MEDIA_STORAGE_PATH=root;
-    const guide=characterPosePng('front',512,768);
+    const guide=characterPosePng('front',512,768,.82);
     const graph=await load('layered-2d-character.json');
     const info:Record<string,unknown>=Object.fromEntries(Object.values(graph).map((node:any)=>[node.class_type,{}]));
     info.CheckpointLoaderSimple=options('ckpt_name',[DEFAULT_LAYERED_CHECKPOINT]);

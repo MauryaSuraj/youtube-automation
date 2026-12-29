@@ -118,6 +118,18 @@ assert im.getpixel((85,260))[3]==255
       expect(storeReference.mock.calls[1][3]).toMatchObject({cutoutIssue:expect.any(String)});
     }finally{if(before===undefined)delete process.env.MEDIA_STORAGE_PATH;else process.env.MEDIA_STORAGE_PATH=before;}
   });
+  it('rejects legacy non-character sprites before making an image request and rejects failed cutout approvals',async()=>{
+    const generate=jest.fn();
+    const key='character:CHAR01';
+    const base={id:'CHAR01',name:'Door',role:'Haunted object',age:'Unknown',appearance:'Wooden door',clothing:'None',hairstyle:'None',skinTone:'None',personality:'None',voice:'None',expressions:[],poses:[]};
+    const plan:any={projectId:'project',revision:3,brief:{premise:'Story',genre:'horror',durationSeconds:60,style:'2D',visualMode:'layered-2d',language:'hi',aspectRatio:'16:9'},content:{characters:[base]},references:{[key]:{path:'bad.png',mimeType:'image/png',sha256:'a'.repeat(64),approved:false,cutoutIssue:'Clipped'}}};
+    const service=new EpisodeService({videoProject:{findFirst:jest.fn().mockResolvedValue({episodePlan:plan})}} as never,{} as never,{} as never,{generate} as never);
+    await expect(service.generateReference('owner','channel','project',key,{revision:3})).rejects.toThrow('object or location');
+    expect(generate).not.toHaveBeenCalled();
+    await expect(service.reviewReference('owner','channel','project',key,{revision:3,approved:true})).rejects.toThrow('object or location');
+    base.name='Arvind';
+    await expect(service.reviewReference('owner','channel','project',key,{revision:3,approved:true})).rejects.toThrow('Resolve the cutout issue');
+  });
   it('prepares an unapproved replacement through the scoped service and refuses approved or modified references',async()=>{
     const before=process.env.MEDIA_STORAGE_PATH;process.env.MEDIA_STORAGE_PATH=root;
     const key='character:CHAR01',sha256=createHash('sha256').update(await fs.readFile(path.join(root,'white.png'))).digest('hex');

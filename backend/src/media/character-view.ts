@@ -36,9 +36,10 @@ function crc32(data:Buffer){let crc=0xffffffff;for(const byte of data){crc^=byte
 function chunk(type:string,data:Buffer){const name=Buffer.from(type),payload=Buffer.concat([name,data]);const len=Buffer.alloc(4),checksum=Buffer.alloc(4);len.writeUInt32BE(data.length);checksum.writeUInt32BE(crc32(payload));return Buffer.concat([len,payload,checksum]);}
 
 /** A valid RGB pose-conditioning PNG at exactly the sampler canvas size. */
-export function characterPosePng(view:CharacterPoseView,width:number,height:number):Buffer{
+export function characterPosePng(view:CharacterPoseView,width:number,height:number,scale=1):Buffer{
   if(!Number.isInteger(width)||!Number.isInteger(height)||width<64||height<64||width>1024||height>1536)throw new Error('Unsupported character pose canvas');
-  const p=POSES[view].map(j=>j?[Math.round(j[0]*width),Math.round(j[1]*height)] as [number,number]:null);
+  if(!Number.isFinite(scale)||scale<.7||scale>1)throw new Error('Unsupported pose scale');
+  const p=POSES[view].map(j=>j?[Math.round((.5+(j[0]-.5)*scale)*width),Math.round((.5+(j[1]-.5)*scale)*height)] as [number,number]:null);
   const raster=Buffer.alloc(height*(1+width*3)),stride=1+width*3,radius=Math.max(3,Math.round(width/128));
   function dot(x:number,y:number,r:number,color:RGB){
     for(let yy=Math.max(0,y-r);yy<=Math.min(height-1,y+r);yy++)for(let xx=Math.max(0,x-r);xx<=Math.min(width-1,x+r);xx++){

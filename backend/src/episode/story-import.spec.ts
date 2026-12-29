@@ -3,7 +3,7 @@ import { analyzeSegment, assembleStory } from './story-import-planning';
 import { requiredImportReferences, StoryImportService } from './story-import.service';
 import { type Brief, type Content, validateStage } from './episode.schema';
 import { extractStoryFiles } from './story-import-extractor';
-import { manuscriptSpeech, projectManuscript } from './manuscript';
+import { manuscriptSpeech, projectManuscript, storyAssets, characterAssetIssue } from './manuscript';
 const text='The night guard walked through the silent station and found a sealed envelope beside the ticket machine. He opened it slowly and recognized his own handwriting.';
 const notes={title:'Envelope',event:'The guard finds an envelope containing his handwriting.',purpose:'Introduce the central mystery',emotion:'Unease',assets:{characters:[{name:'Guard',description:'Night guard'}],locations:[{name:'Station',description:'Empty station'}],objects:[{name:'Envelope',description:'Sealed envelope'}],entities:[]}};
 const brief:Brief={premise:'Envelope',genre:'horror',style:'2D',language:'en',aspectRatio:'16:9',visualMode:'layered-2d',storyMode:'full-manuscript',durationSeconds:15};
@@ -56,6 +56,32 @@ describe('external story import',()=>{
     expect(result.assets.characters[0].name).toBe('Guard');
     expect(assembleStory('Envelope',[passage],[result]).scenes[0].manuscript).toEqual(passage.manuscript);
   });
+  it('keeps doors and walls as objects, including legacy supernatural inventories, without rewriting the story',async()=>{
+    const passage=splitManuscript('The guard walked to the door, which rattled against the wall. He kept watching the shadow in the dark corridor.',false)[0];
+    const door={name:'Door',description:'Haunted wooden door'},wall={name:'Wall',description:'Cracked wall'},shadow={name:'Shadow creature',description:'A visible humanoid apparition'};
+    const raw={...notes,assets:{...notes.assets,characters:[...notes.assets.characters,door],entities:[wall,shadow]}};
+    const writer={generate:jest.fn().mockResolvedValue(response(raw))};
+    const analyzed=await analyzeSegment(writer,'local',passage,[],undefined);
+    expect(analyzed.assets.characters.map(a=>a.name)).toEqual(['Guard']);
+    expect(analyzed.assets.entities.map(a=>a.name)).toEqual(['Shadow creature']);
+    expect(analyzed.assets.objects).toEqual(expect.arrayContaining([door,wall]));
+    const legacy=assembleStory('Envelope',[passage],[raw]);
+    expect(storyAssets(legacy).objects).toEqual(expect.arrayContaining([door,wall]));
+    expect(legacy.scenes[0].manuscript).toEqual(passage.manuscript);
+    expect(characterAssetIssue('दरवाज़ा',legacy)).toContain('object or location');
+    expect(characterAssetIssue('Wall',legacy)).toContain('object or location');
+    expect(characterAssetIssue('Shadow creature',legacy)).toBeUndefined();
+    const invalid={story:legacy,characters:[character,{...character,id:'CHAR002',name:'Door'}]};
+    expect(()=>validateStage('characters',invalid,brief)).toThrow('object or location');
+  });
+  it('never silently discards an explicitly labelled supernatural speaker',async()=>{
+    const passage=splitManuscript('Narrator: The door rattled inside the corridor and slowly came to life.\nDoor: Do not open the other door or you will never escape.',true)[0];
+    const writer={generate:jest.fn().mockResolvedValue(response({...notes,assets:{...notes.assets,characters:[{name:'Door',description:'Speaking enchanted door'}]}}))};
+    const result=await analyzeSegment(writer,'local',passage,[],undefined);
+    expect(result.assets.characters.map(a=>a.name)).toContain('Door');
+    const imported=assembleStory('Envelope',[passage],[result]);
+    expect(characterAssetIssue('Door',imported)).toBeUndefined();
+  });
   it('validates interleaved narration and dialogue when storyboard shots preserve the original chronology',()=>{
     const source=splitManuscript('Narrator: The guard walks carefully down the station platform in silence.\nGuard: Who has put my name on this letter?\nNarrator: He slowly turns towards the railway clock.',true)[0];
     const s=assembleStory('Envelope',[source],[notes]);
@@ -65,6 +91,17 @@ describe('external story import',()=>{
     const content:Content={story:s,characters:[character],environments:[env],screenplay:[screenplay],shots:[{sceneId:source.id,shots:[base]}]};
     expect(()=>validateStage('shots',content,{...brief,durationSeconds:source.durationSeconds},true)).not.toThrow();
     expect(requiredImportReferences(content)).toEqual(['environment:ENV001','character:CHAR001']);
+  });
+  it('pauses automatic preparation before GPU requests for a legacy approved incorrect cast',async()=>{
+    const run={projectId:'project',mode:'automatic',source:{source:{format:'package',package:{story},files:['package.json']},segments:[]},analysis:[],claimToken:'token'};
+    const plan={revision:3,brief,content:{story,characters:[{...character,name:'Wall'}]},references:{},approvedStages:['story','characters','environments','screenplay','shots'],handoffScriptId:null};
+    const episodes={generateReference:jest.fn(),generate:jest.fn(),save:jest.fn(),handoff:jest.fn()};
+    const prisma={episodePlan:{findUniqueOrThrow:jest.fn().mockResolvedValue(plan)}};
+    const service=new StoryImportService(prisma as never,episodes as never,{} as never,{} as never,{} as never);
+    const outcome=await (service as any).unit(run,'owner','channel');
+    expect(outcome).toMatchObject({status:'WAITING_REVIEW',step:'characters',message:expect.stringContaining('object or location')});
+    expect(episodes.generateReference).not.toHaveBeenCalled();
+    expect(episodes.handoff).not.toHaveBeenCalled();
   });
   it('reuses an imported bible before generating and starts production only after handoff',async()=>{
     const run={projectId:'project',mode:'automatic',source:{source:{format:'package',package:{story,characters:[character]},files:['package.json']},segments:[]},analysis:[],claimToken:'token'};
